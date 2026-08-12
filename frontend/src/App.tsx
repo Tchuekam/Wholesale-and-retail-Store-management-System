@@ -20,6 +20,7 @@ import Settings from './pages/admin/Settings';
 import POSLayout from './pages/pos/POSLayout';
 import POS from './pages/pos/POS';
 import MySales from './pages/pos/MySales';
+import SellerSettings from './pages/pos/SellerSettings';
 
 function HomeRedirect() {
   const { user, loading } = useAuth();
@@ -108,7 +109,8 @@ export default function App() {
                   }
                 >
                   <Route index element={<POS />} />
-                  <Route path="sales" element={<MySales />} />
+                  <Route path="my-sales" element={<MySales />} />
+                  <Route path="settings" element={<SellerSettings />} />
                 </Route>
 
                 <Route path="/" element={<HomeRedirect />} />

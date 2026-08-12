@@ -23,6 +23,7 @@ export interface StoreProfile {
   receipt_footer: string | null;
   momo_number?: string | null;
   om_number?: string | null;
+  logo_url?: string | null;
 }
 
 interface AuthContextValue {

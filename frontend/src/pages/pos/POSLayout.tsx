@@ -1,6 +1,6 @@
 import React from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
-import { Store, LogOut, ShoppingCart, Receipt } from 'lucide-react';
+import { Store, LogOut, ShoppingCart, Receipt, Settings as SettingsIcon } from 'lucide-react';
 import { useAuth } from '../../lib/auth';
 import { SyncIndicator } from '../../components/SyncIndicator';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
@@ -10,7 +10,8 @@ import { useT } from '../../lib/i18n';
 
 const TABS = [
   { to: '/pos', end: true, icon: ShoppingCart, labelKey: 'nav.sell' },
-  { to: '/pos/sales', end: false, icon: Receipt, labelKey: 'nav.mySales' },
+  { to: '/pos/my-sales', end: false, icon: Receipt, labelKey: 'nav.mySales' },
+  { to: '/pos/settings', end: false, icon: SettingsIcon, labelKey: 'settings.title' },
 ] as const;
 
 export default function POSLayout() {

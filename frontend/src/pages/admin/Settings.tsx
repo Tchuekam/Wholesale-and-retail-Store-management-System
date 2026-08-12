@@ -114,6 +114,7 @@ function StoreForm({
         receipt_footer: form.receipt_footer.trim() || null,
         momo_number: form.momo_number.trim() || null,
         om_number: form.om_number.trim() || null,
+        logo_url: form.logo_url.trim() || null,
       });
       // Currency is formatted everywhere from this one value.
       setCurrency(form.currency);
@@ -136,6 +137,11 @@ function StoreForm({
       </div>
 
       <div className="p-4 sm:p-5 space-y-3.5">
+        <ImageUploader
+          value={form.logo_url}
+          onChange={(url) => update('logo_url', url || '')}
+          label="Logo de l'entreprise (Imprimé sur les reçus)"
+        />
         <div>
           <label className="label">{t('settings.storeName')}</label>
           <input className="input" value={form.name} onChange={(e) => update('name', e.target.value)} />

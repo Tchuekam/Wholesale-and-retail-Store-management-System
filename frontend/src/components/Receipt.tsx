@@ -16,6 +16,13 @@ export function ReceiptSheet({ receipt }: { receipt: ReceiptData }) {
   return (
     <div className="print-area font-mono text-[13px] leading-relaxed text-ink">
       <div className="text-center">
+        {store?.logo_url && (
+          <img
+            src={store.logo_url}
+            alt="Logo"
+            className="w-16 h-16 object-contain mx-auto mb-2 print:w-14 print:h-14"
+          />
+        )}
         {receipt.is_proforma && (
           // Printers drop background colour, so the stamp is carried by a border
           // and dark text — it has to be unmistakable on the paper handed over.

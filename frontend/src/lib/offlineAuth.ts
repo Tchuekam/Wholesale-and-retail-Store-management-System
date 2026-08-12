@@ -23,6 +23,7 @@ export interface OfflineUser {
   name: string;
   email: string;
   max_discount_percent: number;
+  avatar_url?: string | null;
 }
 
 interface StoredCredential {
