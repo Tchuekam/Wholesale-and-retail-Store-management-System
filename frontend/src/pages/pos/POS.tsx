@@ -1,0 +1,1091 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import {
+  Search, Plus, Minus, Trash2, ShoppingCart, X, PackageX, ScanLine,
+  Percent, CircleAlert, Loader2, Camera, Pencil, ArrowUp, ArrowDown, ChevronRight, Check, FileText,
+} from 'lucide-react';
+import {
+  db, getJsonMeta, setJsonMeta, getDeviceId, nextReceiptNumber, nextProformaNumber, META,
+  type Product, type PaymentMethod,
+} from '../../db/dexie';
+import { formatMoney, uuid } from '../../lib/format';
+import { useAuth } from '../../lib/auth';
+import { useT } from '../../lib/i18n';
+import { runSync, refreshPendingCount } from '../../lib/sync';
+import { ReceiptModal } from '../../components/Receipt';
+import { useConfirm } from '../../components/ui/ConfirmDialog';
+import { SkeletonTiles } from '../../components/ui/Skeleton';
+import { ProductImage } from '../../components/ui/ProductImage';
+import { EmptyState } from '../../components/ui/Surface';
+import { BarcodeScanner, scannerSupported } from '../../components/BarcodeScanner';
+import { proformaValidUntil, type ReceiptData } from '../../lib/receipt';
+import { MoMoQRCode } from '../../components/MoMoQRCode';
+
+interface CartLine {
+  product_id: number;
+  product_name: string;
+  category_name: string | null;
+  /** What this line actually sells for. A seller may have moved it off the shelf price. */
+  unit_price: number;
+  /** Shelf price captured when the line was added — the baseline an override is measured against. */
+  list_price: number;
+  /** Hard floor from the catalog. A seller may price above it, never under. */
+  min_price: number;
+  cost_price: number;
+  quantity: number;
+  unit: string;
+  max_stock: number;
+}
+
+/** Which line is being repriced, and whether the last entry had to be snapped up. */
+interface PriceEdit {
+  product_id: number;
+  value: string;
+  clamped: boolean;
+}
+
+/** The cart that survives a reload — lines plus whoever the basket is being built for. */
+interface CartDraft {
+  lines: CartLine[];
+  customer_name?: string;
+  customer_phone?: string;
+}
+
+const PAYMENT_ORDER: PaymentMethod[] = ['cash', 'momo', 'om', 'card', 'other'];
+
+/**
+ * Bounds on what the till will accept for a customer. The server caps these too;
+ * this keeps the queued sale, the printed receipt and the sync payload the same
+ * size the database will store, so nothing is silently truncated after the fact.
+ */
+const CUSTOMER_NAME_MAX = 60;
+const CUSTOMER_PHONE_MAX = 25;
+
+/** Collapse the whitespace a phone keyboard leaves behind, and keep it in bounds. */
+function cleanCustomerField(value: string, max: number): string {
+  return value.replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+/**
+ * A floor above the shelf price would make an ordinary sale impossible, so a
+ * mis-keyed catalog value is capped at the shelf price rather than allowed to
+ * block the till.
+ */
+function priceFloor(shelfPrice: number, minPrice: unknown): number {
+  const floor = Number(minPrice);
+  if (!Number.isFinite(floor) || floor < 0) return shelfPrice;
+  return Math.min(floor, shelfPrice);
+}
+
+export default function POS() {
+  const { user, store } = useAuth();
+  const confirm = useConfirm();
+  const t = useT();
+
+  // The catalog lives in IndexedDB; `undefined` means Dexie has not answered yet.
+  const allProducts = useLiveQuery(() => db.products.toArray(), []);
+  const categories = useLiveQuery(() => db.categories.toArray(), []) ?? [];
+
+  const [search, setSearch] = useState('');
+  const [activeCategory, setActiveCategory] = useState<number | 'all'>('all');
+  const [cart, setCart] = useState<CartLine[]>([]);
+  const [cartRestored, setCartRestored] = useState(false);
+  const [cartOpen, setCartOpen] = useState(false);
+  const [payment, setPayment] = useState<PaymentMethod>('cash');
+  const [amountPaid, setAmountPaid] = useState('');
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [discountInput, setDiscountInput] = useState('');
+  const [showDiscount, setShowDiscount] = useState(false);
+  const [checkingOut, setCheckingOut] = useState(false);
+  const [quoting, setQuoting] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<ReceiptData | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [priceEdit, setPriceEdit] = useState<PriceEdit | null>(null);
+  const [maxDiscountPercent, setMaxDiscountPercent] = useState(user?.max_discount_percent ?? 0);
+  const [qrModal, setQrModal] = useState<'momo' | 'om' | null>(null);
+
+  const searchRef = useRef<HTMLInputElement>(null);
+  const list = allProducts ?? [];
+
+  // The permitted discount can be changed by an admin at any time; the value
+  // refreshed by sync wins over whatever was in the login token.
+  useEffect(() => {
+    getJsonMeta<{ max_discount_percent: number }>(META.permissions).then((perms) => {
+      if (perms) setMaxDiscountPercent(Number(perms.max_discount_percent) || 0);
+    });
+  }, [allProducts]);
+
+  // Restore a cart left behind by a crash, a reload, or a phone that killed the
+  // tab in the background. Losing a half-scanned basket at a busy till is worse
+  // than any other failure in this app.
+  useEffect(() => {
+    let cancelled = false;
+    getJsonMeta<CartDraft | CartLine[]>(META.cart).then((saved) => {
+      if (!cancelled) {
+        // Drafts written before the customer fields existed are a bare array of
+        // lines. Read both shapes so an upgrade mid-shift keeps the basket.
+        const draft: CartDraft = Array.isArray(saved) ? { lines: saved } : (saved ?? { lines: [] });
+        // A cart written before per-line pricing existed carries neither a
+        // baseline nor a floor. Treating the saved price as both keeps the floor
+        // unbreachable rather than defaulting it to zero.
+        if (draft.lines?.length) {
+          setCart(
+            draft.lines.map((l) => ({
+              ...l,
+              list_price: Number.isFinite(Number(l.list_price)) ? Number(l.list_price) : Number(l.unit_price),
+              min_price: Number.isFinite(Number(l.min_price)) ? Number(l.min_price) : Number(l.unit_price),
+            }))
+          );
+          // The customer typed at the counter is part of the basket. Restoring
+          // the lines but not the name would have the seller ask for it twice.
+          if (draft.customer_name) setCustomerName(draft.customer_name);
+          if (draft.customer_phone) setCustomerPhone(draft.customer_phone);
+        }
+        setCartRestored(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!cartRestored) return;
+    if (cart.length) {
+      setJsonMeta(META.cart, {
+        lines: cart,
+        customer_name: customerName || undefined,
+        customer_phone: customerPhone || undefined,
+      } satisfies CartDraft);
+    } else {
+      db.meta.delete(META.cart);
+    }
+  }, [cart, customerName, customerPhone, cartRestored]);
+
+  // A line can vanish while its price editor is open — removed, or stepped down
+  // to zero. Dropping the id stops the editor reappearing if the same product is
+  // scanned again later.
+  useEffect(() => {
+    if (priceEdit && !cart.some((l) => l.product_id === priceEdit.product_id)) setPriceEdit(null);
+  }, [cart, priceEdit]);
+
+  const flash = useCallback((message: string) => {
+    setNotice(message);
+    setTimeout(() => setNotice((current) => (current === message ? null : current)), 2200);
+  }, []);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return list.filter((p) => {
+      if (!p.active) return false;
+      if (activeCategory !== 'all' && p.category_id !== activeCategory) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        (p.sku ?? '').toLowerCase().includes(q) ||
+        (p.barcode ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [list, search, activeCategory]);
+
+  const subtotal = cart.reduce((s, l) => s + l.unit_price * l.quantity, 0);
+  const itemCount = cart.reduce((s, l) => s + l.quantity, 0);
+
+  const maxDiscountValue = (subtotal * maxDiscountPercent) / 100;
+  const requestedDiscount = Math.max(0, Number(discountInput) || 0);
+  const discount = Math.min(requestedDiscount, maxDiscountValue, subtotal);
+  const discountCapped = requestedDiscount > discount + 0.001;
+  const total = Math.max(0, subtotal - discount);
+
+  // Sanitised only where the value is committed — cleaning on every keystroke
+  // would swallow the space between a first and a last name as it is typed.
+  const buyerName = cleanCustomerField(customerName, CUSTOMER_NAME_MAX);
+  const buyerPhone = cleanCustomerField(customerPhone, CUSTOMER_PHONE_MAX);
+
+  const paid = payment === 'cash' ? Number(amountPaid || total) : total;
+  const change = Math.max(0, paid - total);
+  const shortPaid = payment === 'cash' && amountPaid !== '' && Number(amountPaid) < total;
+
+  function addToCart(p: Product) {
+    if (p.stock_quantity <= 0) {
+      flash(t('pos.outOfStockToast', { name: p.name }));
+      return;
+    }
+    setCart((prev) => {
+      const existing = prev.find((l) => l.product_id === p.id);
+      if (existing) {
+        if (existing.quantity >= p.stock_quantity) {
+          flash(t('pos.onlyLeft', { count: p.stock_quantity, unit: p.unit, name: p.name }));
+          return prev;
+        }
+        // Only the quantity moves — re-scanning an item must not silently undo a
+        // price the seller has already agreed with the customer.
+        return prev.map((l) => (l.product_id === p.id ? { ...l, quantity: l.quantity + 1 } : l));
+      }
+      const shelf = Number(p.price) || 0;
+      return [
+        ...prev,
+        {
+          product_id: p.id,
+          product_name: p.name,
+          category_name: p.category_name,
+          unit_price: shelf,
+          list_price: shelf,
+          min_price: priceFloor(shelf, p.min_price),
+          cost_price: Number(p.cost) || 0,
+          quantity: 1,
+          unit: p.unit,
+          max_stock: Number(p.stock_quantity),
+        },
+      ];
+    });
+  }
+
+  function changeQty(productId: number, delta: number) {
+    setCart((prev) =>
+      prev
+        .map((l) =>
+          l.product_id === productId
+            ? { ...l, quantity: Math.min(l.max_stock, Math.max(0, l.quantity + delta)) }
+            : l
+        )
+        .filter((l) => l.quantity > 0)
+    );
+  }
+
+  function setQty(productId: number, value: string) {
+    const parsed = Math.floor(Number(value));
+    if (!Number.isFinite(parsed)) return;
+    setCart((prev) =>
+      prev
+        .map((l) => (l.product_id === productId ? { ...l, quantity: Math.min(l.max_stock, Math.max(0, parsed)) } : l))
+        .filter((l) => l.quantity > 0)
+    );
+  }
+
+  function removeLine(productId: number) {
+    setCart((prev) => prev.filter((l) => l.product_id !== productId));
+  }
+
+  /* ---- Per-line price override ----
+     A seller may negotiate a line up or down, but `min_price` is the margin the
+     shop cannot survive going under, so it is enforced here rather than trusted
+     to the person at the keypad. */
+
+  function openPriceEditor(line: CartLine) {
+    setPriceEdit((current) =>
+      current?.product_id === line.product_id
+        ? null
+        : { product_id: line.product_id, value: String(line.unit_price), clamped: false }
+    );
+  }
+
+  function applyLinePrice(productId: number, price: number) {
+    setCart((prev) => prev.map((l) => (l.product_id === productId ? { ...l, unit_price: price } : l)));
+  }
+
+  /**
+   * A value under the floor is snapped up to it and the editor stays open with
+   * the reason on screen — a seller must never walk away believing a price they
+   * typed was accepted.
+   */
+  function commitPrice(line: CartLine) {
+    const raw = (priceEdit?.value ?? '').trim();
+    if (raw === '') {
+      setPriceEdit(null);
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      setPriceEdit(null);
+      return;
+    }
+    if (parsed < line.min_price - 0.001) {
+      applyLinePrice(line.product_id, line.min_price);
+      setPriceEdit({ product_id: line.product_id, value: String(line.min_price), clamped: true });
+      return;
+    }
+    applyLinePrice(line.product_id, parsed);
+    setPriceEdit(null);
+  }
+
+  function resetPrice(line: CartLine) {
+    applyLinePrice(line.product_id, line.list_price);
+    setPriceEdit(null);
+  }
+
+  async function clearCart() {
+    if (cart.length === 0) return;
+    const ok = await confirm({
+      title: t('pos.clearCartTitle'),
+      message: t('pos.clearCartBody', { count: itemCount, amount: formatMoney(total) }),
+      confirmLabel: t('pos.clearCartConfirm'),
+      destructive: true,
+    });
+    if (!ok) return;
+    setCart([]);
+    setDiscountInput('');
+    setAmountPaid('');
+    setCustomerName('');
+    setCustomerPhone('');
+    setCartOpen(false);
+  }
+
+  /**
+   * A barcode scanner types the code and presses Enter. Match on the exact
+   * barcode first, then fall back to a unique text match so a partly-typed name
+   * still works.
+   */
+  function handleSearchKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key !== 'Enter') return;
+    const q = search.trim().toLowerCase();
+    if (!q) return;
+
+    const byCode = list.find(
+      (p) => p.active && ((p.barcode ?? '').toLowerCase() === q || (p.sku ?? '').toLowerCase() === q)
+    );
+    if (byCode) {
+      addToCart(byCode);
+      setSearch('');
+      return;
+    }
+    if (filtered.length === 1) {
+      addToCart(filtered[0]);
+      setSearch('');
+      return;
+    }
+    flash(t('pos.noProductMatches', { query: search.trim() }));
+  }
+
+  /**
+   * A camera scan behaves exactly like a hardware scanner: match the code, add
+   * the product, stay open for the next item.
+   */
+  const handleScan = useCallback(
+    (code: string) => {
+      const normalised = code.trim().toLowerCase();
+      const match = list.find(
+        (p) => p.active && ((p.barcode ?? '').toLowerCase() === normalised || (p.sku ?? '').toLowerCase() === normalised)
+      );
+      if (match) {
+        addToCart(match);
+        flash(t('pos.added', { name: match.name }));
+      } else {
+        flash(t('pos.noBarcodeMatch', { code }));
+      }
+      return true; // keep the camera running for the next item
+    },
+    // addToCart only reads state through the setState updater, so it is stable enough here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [list, flash, t]
+  );
+
+  /**
+   * Issue a quote for the basket as it stands.
+   *
+   * Nothing is sold: no queue entry, no stock movement, no receipt number, and
+   * the cart is left exactly as it is so the customer can come back and the
+   * seller can take payment on the same basket.
+   */
+  async function handleProforma() {
+    if (cart.length === 0 || quoting || checkingOut) return;
+    setQuoting(true);
+    try {
+      const createdAt = new Date().toISOString();
+      const quoteNumber = await nextProformaNumber();
+      setReceipt({
+        receipt_number: quoteNumber,
+        created_at: createdAt,
+        seller_name: user?.name || '',
+        customer_name: buyerName || undefined,
+        customer_phone: buyerPhone || undefined,
+        is_proforma: true,
+        valid_until: proformaValidUntil(createdAt),
+        items: cart.map((l) => ({
+          product_name: l.product_name,
+          quantity: l.quantity,
+          unit_price: l.unit_price,
+          subtotal: l.unit_price * l.quantity,
+        })),
+        subtotal,
+        discount,
+        total,
+        payment_method: payment,
+        // No amount_paid, no change, no sync state — none of them exist yet.
+      });
+    } catch (err) {
+      console.error('Pro forma failed', err);
+      flash(t('pos.proformaFailed'));
+    } finally {
+      setQuoting(false);
+    }
+  }
+
+  async function checkout() {
+    if (cart.length === 0 || checkingOut) return;
+    if (shortPaid) {
+      flash(t('pos.shortPaidToast'));
+      return;
+    }
+    setCheckingOut(true);
+    try {
+      const [deviceId, receiptNumber] = await Promise.all([getDeviceId(), nextReceiptNumber()]);
+      const localId = uuid();
+      const createdAt = new Date().toISOString();
+
+      const items = cart.map((l) => ({
+        product_id: l.product_id,
+        product_name: l.product_name,
+        category_name: l.category_name,
+        quantity: l.quantity,
+        unit_price: l.unit_price,
+        cost_price: l.cost_price,
+        subtotal: l.unit_price * l.quantity,
+      }));
+
+      // The queue write and the local stock decrement happen in one Dexie
+      // transaction, so the device can never show stock it has not sold.
+      await db.transaction('rw', db.salesQueue, db.products, db.meta, async () => {
+        await db.salesQueue.add({
+          local_id: localId,
+          receipt_number: receiptNumber,
+          device_id: deviceId,
+          seller_id: user?.id ?? 0,
+          seller_name: user?.name || '',
+          customer_name: buyerName || undefined,
+          customer_phone: buyerPhone || undefined,
+          items,
+          subtotal,
+          discount,
+          total,
+          payment_method: payment,
+          amount_paid: paid,
+          created_at: createdAt,
+          status: 'pending',
+          attempts: 0,
+        });
+
+        for (const line of cart) {
+          const product = await db.products.get(line.product_id);
+          if (product) {
+            await db.products.update(line.product_id, {
+              stock_quantity: Math.max(0, Number(product.stock_quantity) - line.quantity),
+            });
+          }
+        }
+
+        await db.meta.delete(META.cart);
+      });
+
+      setReceipt({
+        receipt_number: receiptNumber,
+        created_at: createdAt,
+        seller_name: user?.name || '',
+        customer_name: buyerName || undefined,
+        customer_phone: buyerPhone || undefined,
+        items: items.map((i) => ({
+          product_name: i.product_name,
+          quantity: i.quantity,
+          unit_price: i.unit_price,
+          subtotal: i.subtotal,
+        })),
+        subtotal,
+        discount,
+        total,
+        payment_method: payment,
+        amount_paid: paid,
+        change,
+        synced: false,
+      });
+
+      setCart([]);
+      setAmountPaid('');
+      setDiscountInput('');
+      setCustomerName('');
+      setCustomerPhone('');
+      setShowDiscount(false);
+      setCartOpen(false);
+      refreshPendingCount();
+      runSync(); // fire and forget — the sale is already safe on this device
+    } catch (err) {
+      console.error('Checkout failed', err);
+      flash(t('pos.saveFailed'));
+    } finally {
+      setCheckingOut(false);
+    }
+  }
+
+  const cartPanel = (
+    <>
+      <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-3 border-b border-royal-100/70">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-royal-50 text-royal-600 flex items-center justify-center shrink-0">
+            <ShoppingCart size={17} />
+          </div>
+          <div className="min-w-0">
+            <div className="section-title truncate">{t('pos.cart')}</div>
+            {itemCount > 0 && (
+              <div className="text-[11px] text-ink-400 leading-tight tabular-nums">
+                {t(itemCount === 1 ? 'pos.item' : 'pos.items', { count: itemCount })}
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          {cart.length > 0 && (
+            <button
+              onClick={clearCart}
+              className="inline-flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-xl text-xs font-semibold
+                         text-danger transition active:scale-95 hover:bg-danger-soft"
+            >
+              <Trash2 size={14} /> {t('pos.clear')}
+            </button>
+          )}
+          <button
+            onClick={() => setCartOpen(false)}
+            className="md:hidden w-11 h-11 -mr-2 rounded-xl flex items-center justify-center text-ink-400 active:scale-95"
+            aria-label="Close cart"
+          >
+            <X size={20} />
+          </button>
+        </div>
+      </div>
+
+      {/* One scroller for the lines plus the summary, so the total bar sticks to
+          the bottom while the basket scrolls underneath it. */}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+        <div className="min-h-full flex flex-col">
+          {cart.length === 0 ? (
+            <EmptyState icon={ShoppingCart} title={t('pos.cart')} body={t('pos.cartEmpty')} />
+          ) : (
+            <ul className="divide-y divide-royal-100/70">
+              {cart.map((l) => {
+                const editing = priceEdit && priceEdit.product_id === l.product_id ? priceEdit : null;
+                const overridden = Math.abs(l.unit_price - l.list_price) > 0.001;
+                const raised = l.unit_price > l.list_price;
+                return (
+                  <li key={l.product_id} className="px-4 py-3">
+                    <div className="flex items-start gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-semibold text-ink-900 leading-snug">{l.product_name}</div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          <button
+                            onClick={() => openPriceEditor(l)}
+                            className={`chip-off !px-2.5 tabular-nums ${
+                              overridden ? '!bg-royal-50 !border-royal-200 !text-royal-700' : ''
+                            } ${editing ? '!border-royal-400' : ''}`}
+                            aria-expanded={Boolean(editing)}
+                          >
+                            <Pencil size={11} className="opacity-60" />
+                            {formatMoney(l.unit_price)}
+                            <span className="font-medium text-ink-400">/ {l.unit}</span>
+                          </button>
+                          {overridden && (
+                            <span className={raised ? 'badge-info' : 'badge-warning'}>
+                              {raised ? <ArrowUp size={9} /> : <ArrowDown size={9} />}
+                              <span className="tabular-nums line-through">{formatMoney(l.list_price)}</span>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => removeLine(l.product_id)}
+                        className="shrink-0 w-11 h-11 -mr-2 -mt-1.5 rounded-xl flex items-center justify-center
+                                   text-ink-300 transition active:scale-95 hover:text-danger hover:bg-danger-soft"
+                        aria-label={`Remove ${l.product_name}`}
+                      >
+                        <Trash2 size={16} />
+                      </button>
+                    </div>
+
+                    {editing && (
+                      <div className="mt-2.5 rounded-xl border border-royal-100 bg-royal-50/60 p-2.5 animate-fade-in">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            autoFocus
+                            value={editing.value}
+                            onChange={(e) =>
+                              setPriceEdit({ product_id: l.product_id, value: e.target.value, clamped: false })
+                            }
+                            onFocus={(e) => e.currentTarget.select()}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') commitPrice(l);
+                              if (e.key === 'Escape') setPriceEdit(null);
+                            }}
+                            className="input flex-1 min-w-0 tabular-nums font-semibold"
+                            aria-label={`Unit price for ${l.product_name}`}
+                          />
+                          <button onClick={() => commitPrice(l)} className="btn-primary shrink-0">
+                            <Check size={16} /> {t('common.done')}
+                          </button>
+                        </div>
+                        <div className="mt-2 flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-ink-500 tabular-nums">
+                            Minimum {formatMoney(l.min_price)}
+                          </span>
+                          {overridden && (
+                            <button onClick={() => resetPrice(l)} className="link-action tabular-nums">
+                              Reset {formatMoney(l.list_price)}
+                            </button>
+                          )}
+                        </div>
+                        {editing.clamped && (
+                          <div className="mt-1.5 flex items-start gap-1.5 text-[11px] font-semibold text-danger">
+                            <CircleAlert size={13} className="shrink-0 mt-px" />
+                            <span className="tabular-nums">
+                              Below the minimum — set to {formatMoney(l.min_price)}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="mt-2.5 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => changeQty(l.product_id, -1)}
+                          className="w-11 h-11 rounded-xl border border-royal-100 bg-white text-ink-700
+                                     flex items-center justify-center transition active:scale-95 hover:border-royal-200"
+                          aria-label="Decrease quantity"
+                        >
+                          <Minus size={16} />
+                        </button>
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          value={l.quantity}
+                          onChange={(e) => setQty(l.product_id, e.target.value)}
+                          className="w-14 h-11 text-center text-base sm:text-sm font-bold tabular-nums text-ink-900
+                                     rounded-xl border border-royal-100 outline-none transition focus:border-royal-400"
+                          aria-label={`Quantity of ${l.product_name}`}
+                        />
+                        <button
+                          onClick={() => changeQty(l.product_id, 1)}
+                          disabled={l.quantity >= l.max_stock}
+                          className="w-11 h-11 rounded-xl border border-royal-100 bg-white text-ink-700
+                                     flex items-center justify-center transition active:scale-95 hover:border-royal-200
+                                     disabled:opacity-30 disabled:pointer-events-none"
+                          aria-label="Increase quantity"
+                        >
+                          <Plus size={16} />
+                        </button>
+                      </div>
+                      <div className="font-display font-bold text-[15px] tabular-nums text-ink-900">
+                        {formatMoney(l.unit_price * l.quantity)}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          <div className="flex-1" />
+
+          {cart.length > 0 && (
+            <div className="sticky bottom-0 glass border-x-0 border-b-0 border-t-royal-100 px-4 pt-3.5 pb-safe space-y-3">
+              <div className="flex items-center justify-between text-[13px]">
+                <span className="text-ink-500">{t('pos.subtotal')}</span>
+                <span className="font-semibold tabular-nums text-ink-700">{formatMoney(subtotal)}</span>
+              </div>
+
+              {maxDiscountPercent > 0 &&
+                (showDiscount ? (
+                  <div>
+                    <label className="label flex items-center justify-between gap-2">
+                      <span>{t('pos.discount')}</span>
+                      <span className="normal-case tracking-normal text-ink-400 font-medium tabular-nums">
+                        {t('pos.discountLimit', { percent: maxDiscountPercent, amount: formatMoney(maxDiscountValue) })}
+                      </span>
+                    </label>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      className="input tabular-nums"
+                      placeholder="0"
+                      value={discountInput}
+                      onChange={(e) => setDiscountInput(e.target.value)}
+                    />
+                    {discountCapped && (
+                      <div className="mt-1.5 flex items-center gap-1 text-xs font-medium text-warning">
+                        <CircleAlert size={12} /> {t('pos.discountCapped', { percent: maxDiscountPercent })}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <button onClick={() => setShowDiscount(true)} className="link-action">
+                    <Percent size={13} /> {t('pos.applyDiscount')}
+                  </button>
+                ))}
+
+              {discount > 0 && (
+                <div className="flex items-center justify-between text-[13px]">
+                  <span className="text-ink-500">{t('pos.discount')}</span>
+                  <span className="font-semibold tabular-nums text-royal-600">− {formatMoney(discount)}</span>
+                </div>
+              )}
+
+              {/* The dashed rule is the receipt motif — it marks where the tally ends. */}
+              <div className="ticket-edge h-0.5" aria-hidden="true" />
+
+              <div className="flex items-end justify-between gap-3">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-ink-500 pb-1">
+                  {t('pos.total')}
+                </span>
+                <span className="font-display font-extrabold text-[26px] leading-none tracking-tight tabular-nums text-royal-700">
+                  {formatMoney(total)}
+                </span>
+              </div>
+
+              {/* Optional on a walk-in sale, required in practice on a quote —
+                  a pro forma with no name on it is of no use to the customer. */}
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="label" htmlFor="customer-name">
+                    {t('pos.customerName')}
+                  </label>
+                  <input
+                    id="customer-name"
+                    type="text"
+                    className="input text-xs"
+                    placeholder={t('pos.customerNamePlaceholder')}
+                    value={customerName}
+                    onChange={(e) => setCustomerName(e.target.value)}
+                    maxLength={CUSTOMER_NAME_MAX}
+                    autoComplete="off"
+                    autoCapitalize="words"
+                    enterKeyHint="next"
+                  />
+                </div>
+                <div>
+                  <label className="label" htmlFor="customer-phone">
+                    {t('pos.customerPhone')}
+                  </label>
+                  <input
+                    id="customer-phone"
+                    type="tel"
+                    inputMode="tel"
+                    className="input text-xs"
+                    placeholder={t('pos.customerPhonePlaceholder')}
+                    value={customerPhone}
+                    onChange={(e) => setCustomerPhone(e.target.value)}
+                    maxLength={CUSTOMER_PHONE_MAX}
+                    autoComplete="off"
+                    enterKeyHint="done"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="label">{t('pos.paymentMethod')}</label>
+                <div className="grid grid-cols-5 gap-1">
+                  {PAYMENT_ORDER.map((m) => (
+                    <button
+                      key={m}
+                      onClick={() => {
+                        setPayment(m);
+                        if ((m === 'momo' || m === 'om') && cart.length > 0) {
+                          setQrModal(m);
+                        }
+                      }}
+                      className={`min-h-[44px] rounded-xl px-1 py-2 text-[10px] sm:text-[11px] font-semibold leading-tight
+                                  transition active:scale-95 flex flex-col items-center justify-center gap-0.5 ${
+                                    payment === m
+                                      ? m === 'momo'
+                                        ? 'bg-amber-600 text-white shadow-amber-500/20'
+                                        : m === 'om'
+                                        ? 'bg-orange-600 text-white shadow-orange-500/20'
+                                        : 'bg-royal-600 text-white shadow-royal-glow'
+                                      : 'bg-white text-ink-500 border border-royal-100 hover:border-royal-200'
+                                  }`}
+                    >
+                      <span>{t(`payment.${m}`)}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {(payment === 'momo' || payment === 'om') && (
+                <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                    <span>{payment === 'momo' ? 'MTN Mobile Money' : 'Orange Money'}</span>
+                    <button
+                      type="button"
+                      onClick={() => setQrModal(payment)}
+                      className="text-xs font-bold text-royal-600 hover:underline flex items-center gap-1"
+                    >
+                      📱 Scanner QR / USSD
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {payment === 'cash' && (
+                <div>
+                  <label className="label">{t('pos.amountReceived')}</label>
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    className="input tabular-nums"
+                    placeholder={String(Math.round(total))}
+                    value={amountPaid}
+                    onChange={(e) => setAmountPaid(e.target.value)}
+                  />
+                  {change > 0 && (
+                    <div className="mt-1.5 text-[13px] font-semibold text-royal-600 tabular-nums">
+                      {t('pos.changeDue', { amount: formatMoney(change) })}
+                    </div>
+                  )}
+                  {shortPaid && (
+                    <div className="field-error tabular-nums">
+                      {t('pos.shortBy', { amount: formatMoney(total - Number(amountPaid)) })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleProforma}
+                  disabled={cart.length === 0 || checkingOut || quoting}
+                  className="min-h-[52px] rounded-2xl border border-royal-200 bg-white text-royal-700 hover:bg-royal-50 font-semibold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition active:scale-[0.98] disabled:opacity-40 disabled:pointer-events-none"
+                >
+                  {quoting ? <Loader2 size={16} className="animate-spin" /> : <FileText size={16} />}
+                  {t('pos.proforma')}
+                </button>
+                <button
+                  type="button"
+                  onClick={checkout}
+                  disabled={checkingOut || shortPaid || cart.length === 0}
+                  className="btn-primary w-full !min-h-[52px] !rounded-2xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5"
+                >
+                  {checkingOut ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
+                  {checkingOut ? t('common.saving') : t('pos.completeSale', { amount: formatMoney(total) })}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+
+  return (
+    <div className="flex flex-col md:flex-row h-full min-h-0">
+      {/* ---- Product browser ----
+           min-w-0 matters: without it a flex child refuses to shrink below its
+           content width and shoves the cart column off the right edge on tablets. */}
+      <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain">
+        {/* The only frosted surface over the grid — the tiles scroll beneath it. */}
+        <div className="sticky top-0 z-20 glass border-x-0 border-t-0 border-b-royal-100/70 px-3 sm:px-4 py-3 space-y-2.5">
+          <div className="flex gap-2">
+            <div className="relative flex-1 min-w-0">
+              <ScanLine
+                className="absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-300 pointer-events-none"
+                size={18}
+              />
+              <input
+                ref={searchRef}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={handleSearchKeyDown}
+                placeholder={t('pos.searchPlaceholder')}
+                className="input h-12 rounded-2xl pl-11 pr-12 text-base font-medium"
+                autoComplete="off"
+                enterKeyHint="search"
+              />
+              {search && (
+                <button
+                  onClick={() => {
+                    setSearch('');
+                    searchRef.current?.focus();
+                  }}
+                  className="absolute right-0.5 top-1/2 -translate-y-1/2 w-11 h-11 rounded-xl
+                             flex items-center justify-center text-ink-400 active:scale-95"
+                  aria-label="Clear search"
+                >
+                  <X size={16} />
+                </button>
+              )}
+            </div>
+            {scannerSupported() && (
+              <button
+                onClick={() => setScanning(true)}
+                className="shrink-0 w-12 h-12 rounded-2xl bg-royal-600 text-white shadow-royal-glow
+                           flex items-center justify-center transition active:scale-95 hover:bg-royal-700"
+                title={t('pos.scanWithCamera')}
+                aria-label={t('pos.scanWithCamera')}
+              >
+                <Camera size={20} />
+              </button>
+            )}
+          </div>
+
+          {categories.length > 0 && (
+            <div className="flex gap-1.5 overflow-x-auto scrollbar-none -mx-3 px-3 sm:-mx-4 sm:px-4 pb-0.5">
+              <button
+                onClick={() => setActiveCategory('all')}
+                className={activeCategory === 'all' ? 'chip-on' : 'chip-off'}
+              >
+                {t('common.all')}
+              </button>
+              {categories.map((c) => (
+                <button
+                  key={c.id}
+                  onClick={() => setActiveCategory(c.id)}
+                  className={activeCategory === c.id ? 'chip-on' : 'chip-off'}
+                >
+                  {c.name}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="p-3 sm:p-4 pb-28 md:pb-6">
+          {allProducts === undefined ? (
+            <SkeletonTiles count={10} />
+          ) : list.length === 0 ? (
+            <EmptyState icon={PackageX} title={t('pos.noCatalogTitle')} body={t('pos.noCatalogBody')} />
+          ) : filtered.length === 0 ? (
+            <EmptyState
+              icon={Search}
+              title={t('pos.noMatch')}
+              action={
+                search || activeCategory !== 'all' ? (
+                  <button
+                    onClick={() => {
+                      setSearch('');
+                      setActiveCategory('all');
+                    }}
+                    className="btn-secondary"
+                  >
+                    {t('common.clearFilters')}
+                  </button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5 sm:gap-3">
+              {filtered.map((p) => {
+                const inCart = cart.find((l) => l.product_id === p.id);
+                const outOfStock = p.stock_quantity <= 0;
+                const lowStock = !outOfStock && p.stock_quantity <= p.low_stock_threshold;
+                return (
+                  <button
+                    key={p.id}
+                    onClick={() => addToCart(p)}
+                    disabled={outOfStock}
+                    className={`card p-2 text-left flex flex-col transition disabled:pointer-events-none
+                      ${outOfStock ? 'opacity-55' : 'card-hover active:scale-[0.97]'}
+                      ${inCart ? 'ring-2 ring-royal-500 border-royal-300' : ''}`}
+                  >
+                    <div className="relative">
+                      <ProductImage
+                        name={p.name}
+                        src={p.image_url}
+                        rounded="rounded-xl"
+                        className={`w-full h-20 sm:h-24 text-lg ${outOfStock ? 'grayscale' : ''}`}
+                      />
+                      {lowStock && <span className="badge-warning absolute top-1.5 left-1.5">{t('pos.low')}</span>}
+                      {inCart && (
+                        <span
+                          className="absolute -bottom-1 -right-1 min-w-[24px] h-6 px-1.5 rounded-full
+                                     bg-royal-600 text-white text-xs font-bold tabular-nums
+                                     flex items-center justify-center shadow-royal-glow animate-pop-in"
+                        >
+                          {inCart.quantity}
+                        </span>
+                      )}
+                    </div>
+                    <div className="px-1 pt-2 flex flex-col flex-1">
+                      <div className="text-[13px] font-semibold leading-snug text-ink-900 line-clamp-2">{p.name}</div>
+                      <div className="mt-auto pt-1.5 font-display font-bold text-[15px] leading-tight tabular-nums text-ink-900">
+                        {formatMoney(p.price)}
+                      </div>
+                      <div className="mt-1">
+                        {outOfStock ? (
+                          <span className="badge-danger">{t('pos.outOfStock')}</span>
+                        ) : (
+                          <span
+                            className={`text-[11px] tabular-nums ${
+                              lowStock ? 'text-warning font-semibold' : 'text-ink-400'
+                            }`}
+                          >
+                            {t('pos.left', { count: p.stock_quantity, unit: p.unit })}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* ---- Floating cart bar (phones) ---- */}
+      {cart.length > 0 && !cartOpen && (
+        <button
+          onClick={() => setCartOpen(true)}
+          className="md:hidden fixed bottom-safe left-3 right-3 z-30 glass-royal rounded-2xl
+                     px-3.5 min-h-[60px] flex items-center justify-between gap-3
+                     transition active:scale-[0.99] animate-pop-in"
+        >
+          <span className="flex items-center gap-2.5 font-semibold text-sm min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+              <ShoppingCart size={17} />
+            </span>
+            <span className="truncate">{t(itemCount === 1 ? 'pos.item' : 'pos.items', { count: itemCount })}</span>
+          </span>
+          <span className="flex items-center gap-1 shrink-0">
+            <span className="font-display font-extrabold text-lg tabular-nums">{formatMoney(total)}</span>
+            <ChevronRight size={18} className="opacity-70" />
+          </span>
+        </button>
+      )}
+
+      {/* ---- Cart: docked column on desktop, full-screen sheet on phones ---- */}
+      <div className="hidden md:flex md:w-[380px] lg:w-[420px] md:shrink-0 flex-col min-h-0 bg-white border-l border-royal-100/70">
+        {cartPanel}
+      </div>
+      {cartOpen && (
+        <div className="md:hidden fixed inset-0 z-40 bg-white flex flex-col pt-safe animate-fade-in">{cartPanel}</div>
+      )}
+
+      {/* ---- Transient feedback ---- */}
+      {notice && (
+        <div
+          className="fixed left-1/2 -translate-x-1/2 top-20 z-50 max-w-[90vw] rounded-full
+                     bg-ink-900 text-white text-xs font-semibold px-4 py-2.5 shadow-float text-center animate-pop-in"
+        >
+          {notice}
+        </div>
+      )}
+
+      {scanning && <BarcodeScanner onDetected={handleScan} onClose={() => setScanning(false)} />}
+
+      {qrModal && (
+        <MoMoQRCode
+          provider={qrModal}
+          amount={total}
+          merchantNumber={qrModal === 'momo' ? store?.momo_number : store?.om_number}
+          storeName={store?.name}
+          onClose={() => setQrModal(null)}
+          onConfirmPayment={() => {
+            setQrModal(null);
+            checkout();
+          }}
+        />
+      )}
+
+      {receipt && <ReceiptModal receipt={receipt} onClose={() => setReceipt(null)} closeLabel={t('receipt.newSale')} />}
+    </div>
+  );
+}

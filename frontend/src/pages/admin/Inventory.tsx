@@ -1,0 +1,587 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Boxes, AlertTriangle, PackageX, History, Plus, Minus, X, Loader2, Search, ArrowDownUp,
+} from 'lucide-react';
+import { api } from '../../lib/api';
+import { formatMoney, formatNumber, formatDateTime } from '../../lib/format';
+import { useToast } from '../../components/ui/Toast';
+import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
+import type { ProductRow } from './Products';
+import { useT } from '../../lib/i18n';
+
+interface Movement {
+  id: number;
+  type: string;
+  quantity: string;
+  note: string | null;
+  created_at: string;
+  balance_after: string | null;
+  product_id: number;
+  product_name: string;
+  unit: string;
+  created_by_name: string | null;
+}
+
+interface Summary {
+  product_count: number;
+  total_units: number;
+  cost_value: number;
+  retail_value: number;
+  potential_margin: number;
+  low_stock: { id: number; name: string; stock_quantity: string; low_stock_threshold: string; unit: string; supplier: string | null }[];
+  out_of_stock: { id: number; name: string; unit: string; supplier: string | null }[];
+}
+
+const MOVEMENT_META: Record<string, { label: string; tone: string }> = {
+  initial: { label: 'Opening stock', tone: 'bg-ink/[0.06] text-ink/60' },
+  restock: { label: 'Restock', tone: 'bg-royal-100 text-royal-600' },
+  sale: { label: 'Sale', tone: 'bg-royal-100 text-royal-600' },
+  damage: { label: 'Damaged', tone: 'bg-danger/10 text-danger' },
+  loss: { label: 'Lost', tone: 'bg-danger/10 text-danger' },
+  adjustment: { label: 'Adjustment', tone: 'bg-amber-400/15 text-amber-600' },
+  return: { label: 'Return', tone: 'bg-amber-400/15 text-amber-600' },
+};
+
+export default function Inventory() {
+  const toast = useToast();
+  const t = useT();
+  const [tab, setTab] = useState<'attention' | 'history'>('attention');
+
+  const tabs = [
+    { key: 'attention', label: t('inv.needsAttention') },
+    { key: 'history', label: t('inv.stockHistory') },
+  ] as const;
+
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [movements, setMovements] = useState<Movement[]>([]);
+  const [products, setProducts] = useState<ProductRow[]>([]);
+  const [typeFilter, setTypeFilter] = useState<string>('all');
+  const [loading, setLoading] = useState(true);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [adjusting, setAdjusting] = useState<ProductRow | null>(null);
+  const [picking, setPicking] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [s, p] = await Promise.all([
+        api.get<Summary>('/inventory/summary'),
+        api.get<ProductRow[]>('/products'),
+      ]);
+      setSummary(s);
+      setProducts(p);
+    } catch (err: any) {
+      setError(err.message || 'Could not load inventory');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const loadHistory = useCallback(async () => {
+    setLoadingHistory(true);
+    try {
+      const query = typeFilter === 'all' ? '' : `?type=${typeFilter}`;
+      setMovements(await api.get<Movement[]>(`/inventory/movements${query}`));
+    } catch (err: any) {
+      setError(err.message || 'Could not load stock history');
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, [typeFilter]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    if (tab === 'history') loadHistory();
+  }, [tab, loadHistory]);
+
+  if (loading) {
+    return (
+      <div className="space-y-4 max-w-5xl">
+        <Skeleton className="h-7 w-36" />
+        <SkeletonStats />
+        <SkeletonList rows={6} />
+      </div>
+    );
+  }
+
+  if (error && !summary) {
+    return (
+      <div className="card p-8 text-center max-w-md mx-auto mt-6">
+        <div className="font-semibold mb-1">{t('common.retry')}</div>
+        <p className="text-sm text-ink/50 mb-4">{error}</p>
+        <button onClick={load} className="btn-primary mx-auto">
+          {t('common.retry')}
+        </button>
+      </div>
+    );
+  }
+  if (!summary) return null;
+
+  return (
+    <div className="space-y-4 max-w-5xl">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h1 className="font-display font-extrabold text-xl sm:text-2xl">{t('inv.title')}</h1>
+          <p className="text-xs text-ink/40 mt-0.5">
+            {t('inv.summary', { products: summary.product_count, units: formatNumber(summary.total_units, 0) })}
+          </p>
+        </div>
+        <button onClick={() => setPicking(true)} className="btn-primary shrink-0">
+          <ArrowDownUp size={15} /> {t('inv.adjustStock')}
+        </button>
+      </div>
+
+      {/* Valuation */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
+        <ValueCard label={t('inv.stockAtCost')} value={formatMoney(summary.cost_value)} icon={Boxes} />
+        <ValueCard label={t('inv.stockAtRetail')} value={formatMoney(summary.retail_value)} icon={Boxes} />
+        <ValueCard label={t('inv.potentialMargin')} value={formatMoney(summary.potential_margin)} icon={Boxes} />
+        <ValueCard
+          label="Needs attention"
+          value={String(summary.low_stock.length + summary.out_of_stock.length)}
+          icon={AlertTriangle}
+          tone="danger"
+        />
+      </div>
+
+      {/* Tabs */}
+      <div className="flex gap-1 border-b border-black/5 -mx-3 px-3 sm:mx-0 sm:px-0 overflow-x-auto scrollbar-none">
+        {tabs.map((item) => (
+          <button
+            key={item.key}
+            onClick={() => setTab(item.key)}
+            className={`px-3.5 py-2.5 text-sm font-semibold border-b-2 whitespace-nowrap transition ${
+              tab === item.key ? 'border-royal-600 text-royal-600' : 'border-transparent text-ink/50'
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'attention' ? (
+        <div className="space-y-4">
+          <Section
+            title="Out of stock"
+            icon={<PackageX size={15} className="text-danger" />}
+            count={summary.out_of_stock.length}
+            empty="Nothing is out of stock."
+          >
+            {summary.out_of_stock.map((p) => (
+              <AttentionRow
+                key={p.id}
+                name={p.name}
+                detail={p.supplier ? `Supplier: ${p.supplier}` : 'No supplier recorded'}
+                status={<span className="text-danger font-bold text-sm">Out</span>}
+                onAdjust={() => {
+                  const full = products.find((x) => x.id === p.id);
+                  if (full) setAdjusting(full);
+                }}
+              />
+            ))}
+          </Section>
+
+          <Section
+            title="Running low"
+            icon={<AlertTriangle size={15} className="text-amber-600" />}
+            count={summary.low_stock.length}
+            empty="Nothing is running low."
+          >
+            {summary.low_stock.map((p) => (
+              <AttentionRow
+                key={p.id}
+                name={p.name}
+                detail={`Reorder at ${formatNumber(p.low_stock_threshold)} ${p.unit}${
+                  p.supplier ? ` · ${p.supplier}` : ''
+                }`}
+                status={
+                  <span className="text-amber-600 font-semibold text-sm">
+                    {formatNumber(p.stock_quantity)} {p.unit}
+                  </span>
+                }
+                onAdjust={() => {
+                  const full = products.find((x) => x.id === p.id);
+                  if (full) setAdjusting(full);
+                }}
+              />
+            ))}
+          </Section>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          <div className="flex gap-1.5 overflow-x-auto scrollbar-none -mx-1 px-1 pb-0.5">
+            <button onClick={() => setTypeFilter('all')} className={typeFilter === 'all' ? 'chip-on' : 'chip-off'}>
+              All
+            </button>
+            {Object.entries(MOVEMENT_META).map(([key, meta]) => (
+              <button key={key} onClick={() => setTypeFilter(key)} className={typeFilter === key ? 'chip-on' : 'chip-off'}>
+                {meta.label}
+              </button>
+            ))}
+          </div>
+
+          {loadingHistory ? (
+            <div className="flex justify-center py-12 text-ink/40">
+              <Loader2 size={20} className="animate-spin" />
+            </div>
+          ) : movements.length === 0 ? (
+            <div className="card p-10 text-center flex flex-col items-center gap-2">
+              <History size={26} className="text-ink/20" />
+              <div className="font-semibold text-sm">No stock movements yet</div>
+              <p className="text-sm text-ink/40 max-w-xs">
+                Deliveries, sales and corrections all appear here so you can trace how stock changed.
+              </p>
+            </div>
+          ) : (
+            <div className="card divide-y divide-black/5">
+              {movements.map((m) => {
+                const meta = MOVEMENT_META[m.type] ?? { label: m.type, tone: 'bg-ink/[0.06] text-ink/60' };
+                const qty = Number(m.quantity);
+                return (
+                  <div key={m.id} className="px-3.5 py-3 flex items-start gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-semibold text-sm truncate">{m.product_name}</span>
+                        <span className={`text-[10px] font-bold uppercase rounded-full px-2 py-0.5 ${meta.tone}`}>
+                          {meta.label}
+                        </span>
+                      </div>
+                      <div className="text-xs text-ink/40 mt-0.5">
+                        {formatDateTime(m.created_at)}
+                        {m.created_by_name && ` · ${m.created_by_name}`}
+                      </div>
+                      {m.note && <div className="text-xs text-ink/50 mt-1 italic">{m.note}</div>}
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div
+                        className={`font-bold text-sm tabular-nums ${qty >= 0 ? 'text-royal-600' : 'text-danger'}`}
+                      >
+                        {qty >= 0 ? '+' : ''}
+                        {formatNumber(qty)} {m.unit}
+                      </div>
+                      {m.balance_after != null && (
+                        <div className="text-[11px] text-ink/40 tabular-nums">
+                          → {formatNumber(m.balance_after)} {m.unit}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {picking && (
+        <ProductPicker
+          products={products}
+          onClose={() => setPicking(false)}
+          onPick={(p) => {
+            setPicking(false);
+            setAdjusting(p);
+          }}
+        />
+      )}
+
+      {adjusting && (
+        <AdjustModal
+          product={adjusting}
+          onClose={() => setAdjusting(null)}
+          onDone={(label) => {
+            toast.success(`${label} recorded for ${adjusting.name}`);
+            setAdjusting(null);
+            load();
+            if (tab === 'history') loadHistory();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+
+function ValueCard({
+  label,
+  value,
+  icon: Icon,
+  tone = 'default',
+}: {
+  label: string;
+  value: string;
+  icon: typeof Boxes;
+  tone?: 'default' | 'danger';
+}) {
+  return (
+    <div className="card p-3.5 sm:p-4">
+      <div
+        className={`w-8 h-8 rounded-lg flex items-center justify-center mb-2 ${
+          tone === 'danger' ? 'bg-danger/10 text-danger' : 'bg-royal-100 text-royal-600'
+        }`}
+      >
+        <Icon size={16} />
+      </div>
+      <div className="text-xs text-ink/50">{label}</div>
+      <div className="font-display font-extrabold text-lg sm:text-xl tabular-nums break-words">{value}</div>
+    </div>
+  );
+}
+
+function Section({
+  title,
+  icon,
+  count,
+  empty,
+  children,
+}: {
+  title: string;
+  icon: React.ReactNode;
+  count: number;
+  empty: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="card overflow-hidden">
+      <div className="flex items-center gap-2 px-4 py-3 border-b border-black/5">
+        {icon}
+        <h2 className="font-display font-bold text-sm">{title}</h2>
+        {count > 0 && <span className="text-xs text-ink/40 tabular-nums">({count})</span>}
+      </div>
+      {count === 0 ? (
+        <p className="text-sm text-ink/40 px-4 py-8 text-center">{empty}</p>
+      ) : (
+        <div className="divide-y divide-black/5">{children}</div>
+      )}
+    </div>
+  );
+}
+
+function AttentionRow({
+  name,
+  detail,
+  status,
+  onAdjust,
+}: {
+  name: string;
+  detail: string;
+  status: React.ReactNode;
+  onAdjust: () => void;
+}) {
+  return (
+    <div className="flex items-center gap-3 px-3.5 py-3">
+      <div className="min-w-0 flex-1">
+        <div className="font-semibold text-sm truncate">{name}</div>
+        <div className="text-xs text-ink/40 truncate">{detail}</div>
+      </div>
+      <div className="shrink-0">{status}</div>
+      <button onClick={onAdjust} className="btn-icon shrink-0" aria-label={`Adjust stock for ${name}`}>
+        <Plus size={16} />
+      </button>
+    </div>
+  );
+}
+
+function ProductPicker({
+  products,
+  onClose,
+  onPick,
+}: {
+  products: ProductRow[];
+  onClose: () => void;
+  onPick: (p: ProductRow) => void;
+}) {
+  const [query, setQuery] = useState('');
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return products.slice(0, 60);
+    return products
+      .filter(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          (p.sku ?? '').toLowerCase().includes(q) ||
+          (p.barcode ?? '').toLowerCase().includes(q)
+      )
+      .slice(0, 60);
+  }, [products, query]);
+
+  return (
+    <div className="sheet-backdrop">
+      <div className="sheet flex flex-col">
+        <div className="sticky top-0 bg-white px-5 pt-4 pb-3 border-b border-black/5 z-10">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="font-display font-bold text-lg">Choose a product</h2>
+            <button onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label="Close">
+              <X size={20} />
+            </button>
+          </div>
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-ink/30 pointer-events-none" size={16} />
+            <input
+              autoFocus
+              className="input pl-9"
+              placeholder="Search products…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="divide-y divide-black/5">
+          {filtered.length === 0 ? (
+            <p className="text-sm text-ink/40 px-5 py-10 text-center">No products match that search.</p>
+          ) : (
+            filtered.map((p) => (
+              <button
+                key={p.id}
+                onClick={() => onPick(p)}
+                className="w-full text-left px-5 py-3 active:bg-black/[0.02] flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold text-sm truncate">{p.name}</div>
+                  <div className="text-xs text-ink/40">{p.sku || p.barcode || p.category_name || '—'}</div>
+                </div>
+                <div className="text-xs text-ink/50 shrink-0 tabular-nums">
+                  {formatNumber(p.stock_quantity)} {p.unit}
+                </div>
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const ADJUST_OPTIONS = [
+  { type: 'restock', label: 'Delivery received', direction: 'in' as const },
+  { type: 'damage', label: 'Damaged', direction: 'out' as const },
+  { type: 'loss', label: 'Lost or stolen', direction: 'out' as const },
+  { type: 'return', label: 'Customer return', direction: 'in' as const },
+  { type: 'adjustment', label: 'Recount correction', direction: 'either' as const },
+];
+
+function AdjustModal({
+  product,
+  onClose,
+  onDone,
+}: {
+  product: ProductRow;
+  onClose: () => void;
+  onDone: (label: string) => void;
+}) {
+  const [type, setType] = useState('restock');
+  const [qty, setQty] = useState('');
+  const [note, setNote] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const option = ADJUST_OPTIONS.find((o) => o.type === type)!;
+  const magnitude = Math.abs(Number(qty) || 0);
+  const delta = option.direction === 'in' ? magnitude : option.direction === 'out' ? -magnitude : Number(qty) || 0;
+  const resulting = Math.max(0, Number(product.stock_quantity) + delta);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!Number(qty)) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.post('/inventory/adjust', {
+        product_id: product.id,
+        type,
+        quantity: option.direction === 'either' ? Number(qty) : magnitude,
+        note: note.trim() || undefined,
+      });
+      onDone(option.label);
+    } catch (err: any) {
+      setError(err.message || 'Could not record the adjustment');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="sheet-backdrop">
+      <form onSubmit={handleSubmit} className="sheet sm:!max-w-sm">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-black/5">
+          <h2 className="font-display font-bold text-lg">Adjust stock</h2>
+          <button type="button" onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label="Close">
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-3.5">
+          {error && <div className="text-sm text-danger bg-danger/10 rounded-xl px-3 py-2.5">{error}</div>}
+
+          <div>
+            <div className="font-semibold text-sm">{product.name}</div>
+            <p className="text-sm text-ink/50">
+              Currently {formatNumber(product.stock_quantity)} {product.unit}.
+            </p>
+          </div>
+
+          <div>
+            <label className="label">Reason</label>
+            <div className="grid grid-cols-2 gap-1.5">
+              {ADJUST_OPTIONS.map((o) => (
+                <button
+                  key={o.type}
+                  type="button"
+                  onClick={() => setType(o.type)}
+                  className={`rounded-xl py-2.5 px-2 text-xs font-semibold transition active:scale-95 ${
+                    type === o.type ? 'bg-royal-600 text-white' : 'bg-black/5 text-ink/60'
+                  }`}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="label">
+              {option.direction === 'either' ? 'Difference (use − to reduce)' : 'Quantity'}
+            </label>
+            <input
+              type="number"
+              inputMode="decimal"
+              autoFocus
+              className="input"
+              value={qty}
+              onChange={(e) => setQty(e.target.value)}
+            />
+            {Number(qty) !== 0 && qty !== '' && (
+              <p className="text-xs mt-1.5 font-semibold flex items-center gap-1 text-ink/60">
+                {delta >= 0 ? <Plus size={12} /> : <Minus size={12} />}
+                New stock: {formatNumber(resulting)} {product.unit}
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label className="label">Note</label>
+            <input
+              className="input"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Why is this changing?"
+            />
+          </div>
+        </div>
+
+        <div className="border-t border-black/5 p-4 pb-safe">
+          <button type="submit" disabled={saving || !Number(qty)} className="btn-primary w-full !py-3.5">
+            {saving && <Loader2 size={16} className="animate-spin" />}
+            {saving ? 'Saving…' : 'Record adjustment'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

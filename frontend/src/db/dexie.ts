@@ -1,0 +1,195 @@
+import Dexie, { type Table } from 'dexie';
+
+export interface Product {
+  id: number; // server id
+  local_id: string;
+  name: string;
+  sku: string | null;
+  barcode: string | null;
+  category_id: number | null;
+  category_name: string | null;
+  price: number;
+  /** Floor a seller may not go under. Defaults to `price` on the server. */
+  min_price: number;
+  cost: number;
+  stock_quantity: number;
+  unit: string;
+  low_stock_threshold: number;
+  supplier: string | null;
+  image_url: string | null;
+  active: boolean;
+  updated_at?: string;
+}
+
+export interface Category {
+  id: number;
+  name: string;
+}
+
+export interface QueuedSaleItem {
+  product_id: number | null;
+  product_name: string;
+  category_name: string | null;
+  quantity: number;
+  unit_price: number;
+  cost_price: number;
+  subtotal: number;
+}
+
+export type PaymentMethod = 'cash' | 'momo' | 'om' | 'card' | 'other';
+
+export interface QueuedSale {
+  local_id: string; // uuid, primary key — the server's idempotency key
+  receipt_number: string;
+  device_id: string;
+  seller_id: number;
+  seller_name: string;
+  customer_name?: string;
+  customer_phone?: string;
+  items: QueuedSaleItem[];
+  subtotal: number;
+  discount: number;
+  total: number;
+  payment_method: PaymentMethod;
+  amount_paid: number;
+  created_at: string;
+  status: 'pending' | 'synced';
+  /** How many push attempts have failed. Never stops a sale from being retried. */
+  attempts: number;
+  last_error?: string | null;
+  synced_at?: string;
+  server_id?: number;
+}
+
+export interface Meta {
+  key: string;
+  value: string;
+}
+
+/**
+ * Local database for one device.
+ *
+ * `salesQueue` is the source of truth for anything sold on this device until the
+ * server confirms it. Nothing is ever deleted from it on failure — a sale is only
+ * ever marked 'synced', never dropped.
+ */
+class MarketDB extends Dexie {
+  products!: Table<Product, number>;
+  categories!: Table<Category, number>;
+  salesQueue!: Table<QueuedSale, string>;
+  meta!: Table<Meta, string>;
+
+  constructor() {
+    super('SupermarketPOS');
+
+    this.version(1).stores({
+      products: 'id, local_id, name, barcode, category_id',
+      categories: 'id, name',
+      salesQueue: 'local_id, status, created_at',
+      meta: 'key',
+    });
+
+    // v2 adds SKU lookup, receipt numbers and the retry counter. Sales that were
+    // parked in the old permanent 'error' state are returned to the retry queue
+    // so nothing stays stranded after the upgrade.
+    this.version(2)
+      .stores({
+        products: 'id, local_id, name, sku, barcode, category_id',
+        categories: 'id, name',
+        salesQueue: 'local_id, status, created_at, seller_id',
+        meta: 'key',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('salesQueue')
+          .toCollection()
+          .modify((sale: any) => {
+            if (sale.status === 'error' || sale.status !== 'synced') sale.status = 'pending';
+            sale.attempts = sale.attempts ?? 0;
+            sale.discount = sale.discount ?? 0;
+            sale.subtotal = sale.subtotal ?? sale.total ?? 0;
+            sale.receipt_number = sale.receipt_number ?? '';
+            sale.device_id = sale.device_id ?? '';
+            sale.seller_id = sale.seller_id ?? 0;
+            sale.items = (sale.items ?? []).map((i: any) => ({
+              ...i,
+              cost_price: i.cost_price ?? 0,
+              category_name: i.category_name ?? null,
+            }));
+          });
+      });
+  }
+}
+
+export const db = new MarketDB();
+
+export async function getMeta(key: string): Promise<string | undefined> {
+  const row = await db.meta.get(key);
+  return row?.value;
+}
+
+export async function setMeta(key: string, value: string) {
+  await db.meta.put({ key, value });
+}
+
+export async function getJsonMeta<T>(key: string): Promise<T | null> {
+  const raw = await getMeta(key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function setJsonMeta(key: string, value: unknown) {
+  await setMeta(key, JSON.stringify(value));
+}
+
+export const META = {
+  storeProfile: 'store_profile',
+  deviceId: 'device_id',
+  receiptSeq: 'receipt_seq',
+  /** Quote counter. Separate from `receiptSeq` — a quote is not a sale and must
+   *  never consume a receipt number the tax record expects to be sequential. */
+  proformaSeq: 'proforma_seq',
+  lastCatalogPull: 'last_catalog_pull',
+  cart: 'open_cart',
+  permissions: 'permissions',
+} as const;
+
+/**
+ * A short, stable id for this installation. It makes receipt numbers unique
+ * across tills without any coordination between devices — which matters because
+ * two offline tills cannot agree on a shared counter.
+ */
+export async function getDeviceId(): Promise<string> {
+  let id = await getMeta(META.deviceId);
+  if (!id) {
+    id = Math.random().toString(36).slice(2, 6).toUpperCase();
+    await setMeta(META.deviceId, id);
+  }
+  return id;
+}
+
+/** Next receipt number for this device, e.g. `A7F2-0042`. Works fully offline. */
+export async function nextReceiptNumber(): Promise<string> {
+  const deviceId = await getDeviceId();
+  const current = Number((await getMeta(META.receiptSeq)) || '0') + 1;
+  await setMeta(META.receiptSeq, String(current));
+  return `${deviceId}-${String(current).padStart(4, '0')}`;
+}
+
+/**
+ * Next quote reference for this device, e.g. `PRO-A7F2-0007`.
+ *
+ * Carries the device id for the same reason receipts do: two tills quoting the
+ * same customer offline must never hand out the same reference. A clock-derived
+ * number cannot promise that — every till shares the same clock.
+ */
+export async function nextProformaNumber(): Promise<string> {
+  const deviceId = await getDeviceId();
+  const current = Number((await getMeta(META.proformaSeq)) || '0') + 1;
+  await setMeta(META.proformaSeq, String(current));
+  return `PRO-${deviceId}-${String(current).padStart(4, '0')}`;
+}

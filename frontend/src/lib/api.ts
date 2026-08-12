@@ -1,0 +1,114 @@
+// Base URL: in production nginx proxies /api on the same domain to the Node
+// backend, so no build-time config is needed. For local dev against a backend on
+// another port, set VITE_API_URL in a .env file, e.g.
+//   VITE_API_URL=http://localhost:4000/api
+const API_BASE = import.meta.env.VITE_API_URL || '/api';
+
+/** Requests must fail fast — a till waiting on a hung socket looks broken. */
+const DEFAULT_TIMEOUT = 15_000;
+const HEALTH_TIMEOUT = 4_000;
+
+function getToken(): string | null {
+  return localStorage.getItem('auth_token');
+}
+
+export function setToken(token: string | null) {
+  if (token) localStorage.setItem('auth_token', token);
+  else localStorage.removeItem('auth_token');
+}
+
+export class ApiError extends Error {
+  status: number;
+  /** True when the request never reached the server (offline, DNS, timeout). */
+  offline: boolean;
+
+  constructor(message: string, status: number, offline = false) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.offline = offline;
+  }
+}
+
+/**
+ * Called whenever the server rejects our token. The app subscribes to this so an
+ * expired or revoked session signs the user out instead of silently failing to
+ * sync forever.
+ */
+let authErrorHandler: (() => void) | null = null;
+export function onAuthError(handler: (() => void) | null) {
+  authErrorHandler = handler;
+}
+
+async function request<T>(path: string, options: RequestInit & { timeout?: number } = {}): Promise<T> {
+  const { timeout = DEFAULT_TIMEOUT, ...init } = options;
+  const token = getToken();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(init.headers || {}),
+      },
+    });
+  } catch (err: any) {
+    throw new ApiError(
+      err?.name === 'AbortError' ? 'The server took too long to respond' : 'No connection to the server',
+      0,
+      true
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+
+  let body: any = null;
+  try {
+    body = await res.json();
+  } catch {
+    // Some responses legitimately have no body.
+  }
+
+  if (!res.ok) {
+    if (res.status === 401 && token) authErrorHandler?.();
+    throw new ApiError(body?.error || `Request failed (${res.status})`, res.status);
+  }
+  return body as T;
+}
+
+export const api = {
+  get: <T>(path: string, opts?: { timeout?: number }) => request<T>(path, { method: 'GET', ...opts }),
+  post: <T>(path: string, data?: unknown, opts?: { timeout?: number }) =>
+    request<T>(path, { method: 'POST', body: data ? JSON.stringify(data) : undefined, ...opts }),
+  put: <T>(path: string, data?: unknown) =>
+    request<T>(path, { method: 'PUT', body: data ? JSON.stringify(data) : undefined }),
+  patch: <T>(path: string, data?: unknown) =>
+    request<T>(path, { method: 'PATCH', body: data ? JSON.stringify(data) : undefined }),
+  del: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
+};
+
+/**
+ * Is the server actually reachable right now?
+ *
+ * `navigator.onLine` only reports that a network interface exists — it says yes
+ * on a captive-portal wifi with no route out. A short, cheap health call is the
+ * only honest answer, and it must time out quickly.
+ */
+export async function isServerReachable(): Promise<boolean> {
+  if (!navigator.onLine) return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT);
+  try {
+    const res = await fetch(`${API_BASE}/health`, { method: 'GET', signal: controller.signal, cache: 'no-store' });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}

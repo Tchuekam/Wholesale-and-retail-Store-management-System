@@ -1,0 +1,334 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* =============================================================================
+   Design tokens
+   White + royal blue + liquid glass. Glass only reads as glass when something
+   coloured sits behind it, so the app paints an ambient gradient field on the
+   canvas and floats translucent surfaces above it.
+   ============================================================================= */
+
+:root {
+  --glass-tint: 255 255 255;
+  --glass-edge: rgba(255, 255, 255, 0.7);
+  --glass-ring: rgba(31, 53, 128, 0.08);
+}
+
+@layer base {
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: theme('fontFamily.display');
+    letter-spacing: -0.011em;
+  }
+
+  * {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html,
+  body {
+    overscroll-behavior-y: none;
+  }
+
+  body {
+    -webkit-font-smoothing: antialiased;
+    background-color: theme('colors.canvas');
+    color: theme('colors.ink.DEFAULT');
+  }
+
+  /* Money and quantities must never reflow as digits change. */
+  .tabular,
+  input[type='number'] {
+    font-variant-numeric: tabular-nums;
+  }
+
+  input[type='number']::-webkit-outer-spin-button,
+  input[type='number']::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input[type='number'] {
+    -moz-appearance: textfield;
+  }
+
+  ::selection {
+    background: theme('colors.royal.200');
+  }
+}
+
+@layer components {
+  /* ---------------------------------------------------------------------------
+     Surfaces
+     --------------------------------------------------------------------------- */
+
+  /**
+   * Solid card. The default for anything that repeats — product grids, tables,
+   * long lists. No backdrop-filter, so a hundred of them stay smooth on a cheap
+   * Android phone.
+   */
+  .card {
+    @apply bg-white rounded-2xl shadow-card border border-royal-100;
+  }
+
+  .card-hover {
+    @apply transition duration-200 hover:shadow-lift hover:border-royal-200;
+  }
+
+  /**
+   * Real frosted glass. Costs a compositor layer, so reserve it for the few
+   * always-visible chrome surfaces: headers, bottom nav, sheets, overlays.
+   */
+  .glass {
+    background: rgb(var(--glass-tint) / 0.72);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    border: 1px solid var(--glass-edge);
+    box-shadow: theme('boxShadow.glass');
+  }
+
+  .glass-panel {
+    @apply glass rounded-3xl;
+  }
+
+  /** Heavier frost for modals, which sit over arbitrary content. */
+  .glass-strong {
+    background: rgb(var(--glass-tint) / 0.86);
+    backdrop-filter: blur(28px) saturate(180%);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+    border: 1px solid var(--glass-edge);
+  }
+
+  /** Deep royal surface for hero/summary blocks. */
+  .glass-royal {
+    background: linear-gradient(135deg, theme('colors.royal.600') 0%, theme('colors.royal.800') 100%);
+    box-shadow: theme('boxShadow.royal-glow');
+    @apply text-white;
+  }
+
+  /* ---------------------------------------------------------------------------
+     Buttons — 44px minimum, the smallest reliable touch target
+     --------------------------------------------------------------------------- */
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 min-h-[44px]
+           font-semibold text-sm transition-all duration-150 active:scale-[0.97]
+           disabled:opacity-40 disabled:pointer-events-none select-none
+           focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-royal-400 focus-visible:ring-offset-2;
+  }
+  .btn-primary {
+    @apply btn bg-royal-600 text-white shadow-royal-glow hover:bg-royal-700;
+  }
+  .btn-secondary {
+    @apply btn bg-royal-50 text-royal-700 hover:bg-royal-100;
+  }
+  .btn-ghost {
+    @apply btn bg-white/80 text-ink-700 border border-royal-100 hover:bg-white hover:border-royal-200;
+  }
+  .btn-danger {
+    @apply btn bg-danger text-white hover:brightness-110;
+  }
+  .btn-success {
+    @apply btn bg-success text-white hover:brightness-110;
+  }
+  .btn-icon {
+    @apply inline-flex items-center justify-center w-11 h-11 rounded-xl border border-royal-100
+           bg-white/80 text-ink-700 transition active:scale-95
+           disabled:opacity-30 disabled:pointer-events-none
+           hover:bg-white hover:border-royal-200;
+  }
+
+  /* ---------------------------------------------------------------------------
+     Forms
+     --------------------------------------------------------------------------- */
+
+  /* 16px text on mobile stops iOS Safari zooming the viewport on focus. */
+  .input {
+    @apply w-full rounded-xl border border-royal-100 bg-white px-3.5 py-2.5 min-h-[44px]
+           text-base sm:text-sm text-ink-900 placeholder:text-ink-300
+           outline-none transition
+           focus:border-royal-400 focus:ring-4 focus:ring-royal-500/10
+           disabled:bg-canvas disabled:text-ink-300;
+  }
+  .label {
+    @apply text-xs font-semibold text-ink-500 mb-1.5 block;
+  }
+  .field-hint {
+    @apply text-xs text-ink-400 mt-1.5;
+  }
+  .field-error {
+    @apply text-xs text-danger font-medium mt-1.5;
+  }
+
+  /* ---------------------------------------------------------------------------
+     Chips, badges, status
+     --------------------------------------------------------------------------- */
+
+  .chip {
+    @apply shrink-0 inline-flex items-center gap-1.5 rounded-full px-3.5 min-h-[38px]
+           text-xs font-semibold transition active:scale-95 whitespace-nowrap;
+  }
+  .chip-on {
+    @apply chip bg-royal-600 text-white shadow-royal-glow;
+  }
+  .chip-off {
+    @apply chip bg-white text-ink-500 border border-royal-100 hover:border-royal-200;
+  }
+
+  .badge {
+    @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide;
+  }
+  .badge-success {
+    @apply badge bg-success-soft text-success;
+  }
+  .badge-warning {
+    @apply badge bg-warning-soft text-warning;
+  }
+  .badge-danger {
+    @apply badge bg-danger-soft text-danger;
+  }
+  .badge-info {
+    @apply badge bg-info-soft text-info;
+  }
+  .badge-neutral {
+    @apply badge bg-canvas text-ink-500;
+  }
+
+  /* ---------------------------------------------------------------------------
+     Layout helpers
+     --------------------------------------------------------------------------- */
+
+  .sheet-backdrop {
+    @apply fixed inset-0 z-40 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4 animate-fade-in;
+    background-color: rgba(18, 23, 43, 0.4);
+  }
+  .sheet {
+    @apply bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl shadow-float
+           max-h-[92dvh] overflow-y-auto overscroll-contain animate-sheet-in;
+  }
+
+  .stat-value {
+    @apply font-display font-extrabold text-xl sm:text-2xl tabular-nums leading-tight tracking-tight;
+  }
+
+  .page-title {
+    @apply font-display font-extrabold text-xl sm:text-2xl tracking-tight text-ink-900;
+  }
+  .page-subtitle {
+    @apply text-xs text-ink-400 mt-0.5;
+  }
+  .section-title {
+    @apply font-display font-bold text-sm text-ink-900;
+  }
+
+  .link-action {
+    @apply inline-flex items-center gap-0.5 -my-2.5 py-2.5 px-1.5 -mr-1.5
+           text-xs font-semibold text-royal-600 hover:text-royal-700;
+  }
+}
+
+@layer utilities {
+  /* Notch, home indicator and rounded-corner insets. */
+  .safe-y {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .pt-safe {
+    padding-top: env(safe-area-inset-top);
+  }
+  .pb-safe {
+    padding-bottom: max(env(safe-area-inset-bottom), 0.75rem);
+  }
+  .mb-safe {
+    margin-bottom: env(safe-area-inset-bottom);
+  }
+  .bottom-safe {
+    bottom: max(env(safe-area-inset-bottom), 1rem);
+  }
+
+  .scrollbar-none {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* The ambient colour field that makes glass legible as glass. */
+  .canvas-field {
+    position: relative;
+    isolation: isolate;
+  }
+  .canvas-field::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    background:
+      radial-gradient(60rem 40rem at 8% -10%, rgba(65, 105, 225, 0.16), transparent 60%),
+      radial-gradient(45rem 35rem at 100% 0%, rgba(147, 176, 255, 0.20), transparent 55%),
+      radial-gradient(50rem 40rem at 50% 110%, rgba(48, 85, 204, 0.10), transparent 60%);
+    pointer-events: none;
+  }
+}
+
+/* Receipt-style dashed rule — the signature motif for the cart and receipts. */
+.ticket-edge {
+  background-image: repeating-linear-gradient(90deg, rgba(18, 23, 43, 0.16) 0 8px, transparent 8px 16px);
+  background-size: 16px 2px;
+  background-repeat: repeat-x;
+  background-position: top;
+}
+
+/* Respect the OS setting — glass and drift are decoration, not information. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Printing — only the receipt reaches the paper.
+   --------------------------------------------------------------------------- */
+@media print {
+  @page {
+    size: 80mm auto;
+    margin: 4mm;
+  }
+
+  body * {
+    visibility: hidden;
+  }
+
+  .print-area,
+  .print-area * {
+    visibility: visible;
+  }
+
+  .print-area {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    padding: 0;
+    color: #000;
+    font-size: 12px;
+  }
+
+  .print-hide,
+  .print-hide * {
+    visibility: hidden !important;
+  }
+
+  /* Backgrounds are dropped by most printers; a border survives. */
+  .ticket-edge {
+    background-image: none;
+    border-top: 1px dashed #000;
+  }
+}

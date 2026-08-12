@@ -1,0 +1,123 @@
+import React, { useEffect } from 'react';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { AuthProvider, useAuth } from './lib/auth';
+import { ProtectedRoute, homeFor } from './components/ProtectedRoute';
+import { ToastProvider } from './components/ui/Toast';
+import { ConfirmProvider } from './components/ui/ConfirmDialog';
+import { I18nProvider, useI18n, localeTag } from './lib/i18n';
+import { startAutoSync, stopAutoSync } from './lib/sync';
+import { setCurrency, setLocale } from './lib/format';
+
+import Login from './pages/Login';
+import AdminLayout from './pages/admin/AdminLayout';
+import Dashboard from './pages/admin/Dashboard';
+import Products from './pages/admin/Products';
+import Inventory from './pages/admin/Inventory';
+import SalesHistory from './pages/admin/SalesHistory';
+import Sellers from './pages/admin/Sellers';
+import Reports from './pages/admin/Reports';
+import Settings from './pages/admin/Settings';
+import POSLayout from './pages/pos/POSLayout';
+import POS from './pages/pos/POS';
+import MySales from './pages/pos/MySales';
+
+function HomeRedirect() {
+  const { user, loading } = useAuth();
+  if (loading) return null;
+  if (!user) return <Navigate to="/login" replace />;
+  return <Navigate to={homeFor(user.role)} replace />;
+}
+
+/**
+ * Cross-cutting concerns that need the signed-in user: background sync, and the
+ * currency every screen formats with.
+ */
+function SessionEffects() {
+  const { user, store } = useAuth();
+  const { language } = useI18n();
+
+  useEffect(() => {
+    setCurrency(store?.currency);
+  }, [store?.currency]);
+
+  useEffect(() => {
+    setLocale(localeTag(language));
+  }, [language]);
+
+  useEffect(() => {
+    if (!user) return;
+    startAutoSync();
+    return () => stopAutoSync();
+  }, [user]);
+
+  return null;
+}
+
+export default function App() {
+  return (
+    <I18nProvider>
+      <ToastProvider>
+        <ConfirmProvider>
+          <AuthProvider>
+            <BrowserRouter>
+              <SessionEffects />
+              <Routes>
+                <Route path="/login" element={<Login />} />
+
+                {/* Admin + manager. Staff and settings are admin-only, enforced
+                  again on the server. */}
+                <Route
+                  path="/admin"
+                  element={
+                    <ProtectedRoute roles={['admin', 'manager']}>
+                      <AdminLayout />
+                    </ProtectedRoute>
+                  }
+                >
+                  <Route index element={<Dashboard />} />
+                  <Route path="products" element={<Products />} />
+                  <Route path="inventory" element={<Inventory />} />
+                  <Route path="sales" element={<SalesHistory />} />
+                  <Route path="reports" element={<Reports />} />
+                  <Route
+                    path="sellers"
+                    element={
+                      <ProtectedRoute roles={['admin']}>
+                        <Sellers />
+                      </ProtectedRoute>
+                    }
+                  />
+                  <Route
+                    path="settings"
+                    element={
+                      <ProtectedRoute roles={['admin']}>
+                        <Settings />
+                      </ProtectedRoute>
+                    }
+                  />
+                </Route>
+
+                {/* The till. Managers and admins can open it too — small shops
+                  share a device. */}
+                <Route
+                  path="/pos"
+                  element={
+                    <ProtectedRoute>
+                      <POSLayout />
+                    </ProtectedRoute>
+                  }
+                >
+                  <Route index element={<POS />} />
+                  <Route path="sales" element={<MySales />} />
+                </Route>
+
+                <Route path="/" element={<HomeRedirect />} />
+                <Route path="*" element={<HomeRedirect />} />
+              </Routes>
+            </BrowserRouter>
+          </AuthProvider>
+        </ConfirmProvider>
+      </ToastProvider>
+    </I18nProvider>
+  );
+}

@@ -1,0 +1,68 @@
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import { VitePWA } from 'vite-plugin-pwa';
+
+export default defineConfig({
+  plugins: [
+    react(),
+    VitePWA({
+      registerType: 'autoUpdate',
+      includeAssets: ['favicon.svg', 'apple-touch-icon.png'],
+      manifest: {
+        name: 'Supermarket POS',
+        short_name: 'MarketPOS',
+        description: 'Offline-first supermarket management & point of sale',
+        theme_color: '#1B4332',
+        background_color: '#FAF9F6',
+        display: 'standalone',
+        orientation: 'portrait-primary',
+        start_url: '/',
+        scope: '/',
+        categories: ['business', 'productivity', 'shopping'],
+        icons: [
+          { src: '/pwa-192.png', sizes: '192x192', type: 'image/png' },
+          { src: '/pwa-512.png', sizes: '512x512', type: 'image/png' },
+          // Android crops icons to its own shape; the maskable variant carries
+          // enough padding that the mark survives the crop.
+          { src: '/pwa-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+        ],
+        shortcuts: [
+          { name: 'New sale', short_name: 'Sell', url: '/pos' },
+          { name: 'My sales', short_name: 'Sales', url: '/pos/sales' },
+        ],
+      },
+      workbox: {
+        // App shell + static assets, so a cold start with no connection still boots.
+        globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
+        navigateFallback: '/index.html',
+        // A large product catalog can push the bundle past the default 2 MB cap.
+        maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+        cleanupOutdatedCaches: true,
+        runtimeCaching: [
+          {
+            // Never serve a stale API response. All offline behaviour is explicit,
+            // via Dexie and sync.ts — a cached /api reply would silently lie about
+            // stock levels.
+            urlPattern: /\/api\//,
+            handler: 'NetworkOnly',
+          },
+          {
+            urlPattern: /^https:\/\/fonts\.(googleapis|gstatic)\.com\//,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'google-fonts',
+              expiration: { maxEntries: 20, maxAgeSeconds: 60 * 60 * 24 * 365 },
+              cacheableResponse: { statuses: [0, 200] },
+            },
+          },
+        ],
+      },
+    }),
+  ],
+  server: {
+    port: 5173,
+    // Bind on all interfaces so the POS can be opened from a phone on the same
+    // wifi network, not just localhost — dev-only, does not affect the build.
+    host: true,
+  },
+});
