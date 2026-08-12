@@ -3,6 +3,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
 const { JWT_SECRET, requireAuth, requireAdmin } = require('../middleware/auth');
+const { loginRateLimiter } = require('../middleware/rateLimit');
 
 const router = express.Router();
 
@@ -21,7 +22,7 @@ function tokenPayload(user) {
 }
 
 // POST /api/auth/login
-router.post('/login', async (req, res) => {
+router.post('/login', loginRateLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password) return res.status(400).json({ error: 'Email and password required' });

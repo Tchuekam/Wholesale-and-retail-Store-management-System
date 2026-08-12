@@ -9,7 +9,17 @@ const syncRoutes = require('./routes/sync');
 const reportRoutes = require('./routes/reports');
 
 const app = express();
-app.use(cors());
+
+const corsOrigin = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim())
+  : '*';
+
+app.use(
+  cors({
+    origin: corsOrigin,
+    credentials: true,
+  })
+);
 // A till that has been offline all day can push a large backlog in one go.
 app.use(express.json({ limit: '10mb' }));
 
