@@ -423,10 +423,14 @@ export default function POS() {
     }
   }
 
-  async function checkout() {
+  async function checkout(skipQr = false) {
     if (cart.length === 0 || checkingOut) return;
     if (shortPaid) {
       flash(t('pos.shortPaidToast'));
+      return;
+    }
+    if (!skipQr && (payment === 'momo' || payment === 'om')) {
+      setQrModal(payment);
       return;
     }
     setCheckingOut(true);
@@ -786,12 +790,7 @@ export default function POS() {
                   {PAYMENT_ORDER.map((m) => (
                     <button
                       key={m}
-                      onClick={() => {
-                        setPayment(m);
-                        if ((m === 'momo' || m === 'om') && cart.length > 0) {
-                          setQrModal(m);
-                        }
-                      }}
+                      onClick={() => setPayment(m)}
                       className={`min-h-[44px] rounded-xl px-1 py-2 text-[10px] sm:text-[11px] font-semibold leading-tight
                                   transition active:scale-95 flex flex-col items-center justify-center gap-0.5 ${
                                     payment === m
@@ -860,7 +859,7 @@ export default function POS() {
                 </button>
                 <button
                   type="button"
-                  onClick={checkout}
+                  onClick={() => checkout()}
                   disabled={checkingOut || shortPaid || cart.length === 0}
                   className="btn-primary w-full !min-h-[52px] !rounded-2xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5"
                 >
@@ -1080,7 +1079,7 @@ export default function POS() {
           onClose={() => setQrModal(null)}
           onConfirmPayment={() => {
             setQrModal(null);
-            checkout();
+            checkout(true);
           }}
         />
       )}
