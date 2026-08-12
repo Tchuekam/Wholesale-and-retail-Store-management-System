@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   Search, Plus, Minus, Trash2, ShoppingCart, X, PackageX, ScanLine,
-  Percent, CircleAlert, Loader2, Camera, Pencil, ArrowUp, ArrowDown, ChevronRight, Check, FileText,
+  Percent, CircleAlert, Loader2, Camera, Pencil, ArrowUp, ArrowDown, ChevronRight, Check, FileText, QrCode,
 } from 'lucide-react';
 import {
   db, getJsonMeta, setJsonMeta, getDeviceId, nextReceiptNumber, nextProformaNumber, META,
@@ -526,7 +526,7 @@ export default function POS() {
       <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-3 border-b border-royal-100/70">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-9 h-9 rounded-xl bg-royal-50 text-royal-600 flex items-center justify-center shrink-0">
-            <ShoppingCart size={17} />
+            <ShoppingCart size={16} />
           </div>
           <div className="min-w-0">
             <div className="section-title truncate">{t('pos.cart')}</div>
@@ -582,13 +582,13 @@ export default function POS() {
                             } ${editing ? '!border-royal-400' : ''}`}
                             aria-expanded={Boolean(editing)}
                           >
-                            <Pencil size={11} className="opacity-60" />
+                            <Pencil size={12} className="opacity-60" />
                             {formatMoney(l.unit_price)}
                             <span className="font-medium text-ink-400">/ {l.unit}</span>
                           </button>
                           {overridden && (
                             <span className={raised ? 'badge-info' : 'badge-warning'}>
-                              {raised ? <ArrowUp size={9} /> : <ArrowDown size={9} />}
+                              {raised ? <ArrowUp size={12} /> : <ArrowDown size={12} />}
                               <span className="tabular-nums line-through">{formatMoney(l.list_price)}</span>
                             </span>
                           )}
@@ -639,7 +639,7 @@ export default function POS() {
                         </div>
                         {editing.clamped && (
                           <div className="mt-1.5 flex items-start gap-1.5 text-[11px] font-semibold text-danger">
-                            <CircleAlert size={13} className="shrink-0 mt-px" />
+                            <CircleAlert size={14} className="shrink-0 mt-px" />
                             <span className="tabular-nums">
                               Below the minimum — set to {formatMoney(l.min_price)}
                             </span>
@@ -722,7 +722,7 @@ export default function POS() {
                   </div>
                 ) : (
                   <button onClick={() => setShowDiscount(true)} className="link-action">
-                    <Percent size={13} /> {t('pos.applyDiscount')}
+                    <Percent size={14} /> {t('pos.applyDiscount')}
                   </button>
                 ))}
 
@@ -786,7 +786,11 @@ export default function POS() {
 
               <div>
                 <label className="label">{t('pos.paymentMethod')}</label>
-                <div className="grid grid-cols-5 gap-1">
+                {/* Three across at every size: the cart is a narrow column on a
+                    desktop (372px) just as it is a sheet on a phone (343px), so a
+                    viewport breakpoint tells us nothing. Five across leaves 71px,
+                    which splits "Orange Money" over two lines. */}
+                <div className="grid grid-cols-3 gap-1.5">
                   {PAYMENT_ORDER.map((m) => (
                     <button
                       key={m}
@@ -815,9 +819,11 @@ export default function POS() {
                     <button
                       type="button"
                       onClick={() => setQrModal(payment)}
-                      className="text-xs font-bold text-royal-600 hover:underline flex items-center gap-1"
+                      className="text-xs font-bold text-royal-600 hover:underline flex items-center gap-1.5
+                                 min-h-[44px] px-1 -my-1.5"
                     >
-                      📱 Scanner QR / USSD
+                      <QrCode size={14} className="shrink-0" />
+                      Scanner QR / USSD
                     </button>
                   </div>
                 </div>
@@ -886,7 +892,7 @@ export default function POS() {
             <div className="relative flex-1 min-w-0">
               <ScanLine
                 className="absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-300 pointer-events-none"
-                size={18}
+                size={20}
               />
               <input
                 ref={searchRef}
@@ -970,7 +976,10 @@ export default function POS() {
               }
             />
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5 sm:gap-3">
+            /* The column count steps DOWN at md because that is where the cart
+               docks and takes 380px out of the row. Counting viewport pixels
+               instead gave a tablet 106px tiles while a phone got 170px. */
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2.5 sm:gap-3">
               {filtered.map((p) => {
                 const inCart = cart.find((l) => l.product_id === p.id);
                 const outOfStock = p.stock_quantity <= 0;
@@ -1039,13 +1048,13 @@ export default function POS() {
         >
           <span className="flex items-center gap-2.5 font-semibold text-sm min-w-0">
             <span className="w-9 h-9 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
-              <ShoppingCart size={17} />
+              <ShoppingCart size={16} />
             </span>
             <span className="truncate">{t(itemCount === 1 ? 'pos.item' : 'pos.items', { count: itemCount })}</span>
           </span>
           <span className="flex items-center gap-1 shrink-0">
             <span className="font-display font-extrabold text-lg tabular-nums">{formatMoney(total)}</span>
-            <ChevronRight size={18} className="opacity-70" />
+            <ChevronRight size={20} className="opacity-70" />
           </span>
         </button>
       )}

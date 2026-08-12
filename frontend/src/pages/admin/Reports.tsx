@@ -315,7 +315,7 @@ function Stat({ icon: Icon, label, value }: { icon: typeof TrendingUp; label: st
   return (
     <div className="card p-3.5 sm:p-5">
       <div className="w-9 h-9 rounded-xl bg-royal-100 text-royal-600 flex items-center justify-center mb-2.5">
-        <Icon size={17} />
+        <Icon size={16} />
       </div>
       <div className="text-xs text-ink/50">{label}</div>
       <div className="stat-value break-words">{value}</div>
@@ -335,7 +335,7 @@ function Figure({ label, value }: { label: string; value: string }) {
 function EmptyBlock({ icon: Icon, message }: { icon: typeof BarChart3; message: string }) {
   return (
     <div className="py-10 flex flex-col items-center gap-2 text-center">
-      <Icon size={24} className="text-ink/20" />
+      <Icon size={28} className="text-ink/20" />
       <p className="text-sm text-ink/40">{message}</p>
     </div>
   );

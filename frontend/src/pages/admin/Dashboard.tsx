@@ -109,13 +109,13 @@ export default function Dashboard() {
   if (error) {
     return (
       <div className="card p-8 text-center max-w-md mx-auto mt-6">
-        <WifiOff className="mx-auto text-ink/20 mb-3" size={30} />
+        <WifiOff className="mx-auto text-ink/20 mb-3" size={28} />
         <div className="font-semibold mb-1">{t('dash.needsConnection')}</div>
         <p className="text-sm text-ink/50 mb-5">
           {t('dash.needsConnectionBody', { error })}
         </p>
         <button onClick={() => load()} className="btn-primary mx-auto">
-          <RefreshCw size={15} /> {t('common.retry')}
+          <RefreshCw size={16} /> {t('common.retry')}
         </button>
       </div>
     );
@@ -135,7 +135,7 @@ export default function Dashboard() {
           </p>
         </div>
         <button onClick={() => load(true)} disabled={refreshing} className="btn-ghost !py-2 !px-3 !min-h-[40px] text-xs">
-          <RefreshCw size={13} className={refreshing ? 'animate-spin' : ''} />
+          <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />
           {t('common.refresh')}
         </button>
       </div>
@@ -171,7 +171,7 @@ export default function Dashboard() {
           <Boxes size={16} className="text-ink/40" />
           <h2 className="font-display font-bold text-sm">{t('dash.inventoryOnHand')}</h2>
           <Link to="/admin/inventory" className="link-action ml-auto">
-            {t('common.manage')} <ChevronRight size={13} />
+            {t('common.manage')} <ChevronRight size={14} />
           </Link>
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -185,7 +185,7 @@ export default function Dashboard() {
         {/* Low stock */}
         <Panel
           title={t('dash.lowStock')}
-          icon={<AlertTriangle size={15} className="text-danger" />}
+          icon={<AlertTriangle size={16} className="text-danger" />}
           action={
             data.low_stock.length > 0 ? (
               <Link to="/admin/inventory" className="link-action">
@@ -268,7 +268,7 @@ export default function Dashboard() {
         <div className="flex items-center justify-between px-4 py-3 border-b border-black/5">
           <h2 className="font-display font-bold text-sm">{t('dash.recentSales')}</h2>
           <Link to="/admin/sales" className="link-action">
-            {t('dash.allSales')} <ChevronRight size={13} />
+            {t('dash.allSales')} <ChevronRight size={14} />
           </Link>
         </div>
         {data.recent_sales.length === 0 ? (
@@ -288,7 +288,7 @@ export default function Dashboard() {
                   </div>
                 </div>
                 <div className="text-sm font-bold tabular-nums shrink-0">{formatMoney(s.total)}</div>
-                <ChevronRight size={15} className="text-ink/20 shrink-0" />
+                <ChevronRight size={16} className="text-ink/20 shrink-0" />
               </Link>
             ))}
           </div>
@@ -322,7 +322,7 @@ function Stat({
   return (
     <div className="card p-3.5 sm:p-5">
       <div className={`w-9 h-9 sm:w-11 sm:h-11 rounded-xl flex items-center justify-center mb-2.5 ${TONES[tone]}`}>
-        <Icon size={18} />
+        <Icon size={20} />
       </div>
       <div className="text-xs text-ink/50">{label}</div>
       <div className="stat-value break-words">{value}</div>

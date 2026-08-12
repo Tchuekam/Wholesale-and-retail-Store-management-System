@@ -116,7 +116,7 @@ export default function MySales() {
             )}
           </div>
           <div className="mt-5 pt-4 border-t border-white/15 flex items-center gap-2.5">
-            <ReceiptIcon size={15} className="text-white/60 shrink-0" />
+            <ReceiptIcon size={16} className="text-white/60 shrink-0" />
             <span className="text-sm text-white/75 truncate">{t('mySales.transactions')}</span>
             <span className="ml-auto font-display font-bold text-lg tabular-nums leading-none">
               {loading ? (
@@ -257,7 +257,7 @@ function SyncBadge({ sale }: { sale: QueuedSale }) {
   if (sale.status === 'synced') {
     return (
       <span className="badge-success">
-        <CheckCircle2 size={10} /> Synced
+        <CheckCircle2 size={12} /> Synced
       </span>
     );
   }
@@ -266,13 +266,13 @@ function SyncBadge({ sale }: { sale: QueuedSale }) {
   if ((sale.attempts ?? 0) > 2) {
     return (
       <span className="badge-danger" title={sale.last_error ?? ''}>
-        <AlertCircle size={10} /> Retrying
+        <AlertCircle size={12} /> Retrying
       </span>
     );
   }
   return (
     <span className="badge-warning">
-      <Clock size={10} /> Pending
+      <Clock size={12} /> Pending
     </span>
   );
 }

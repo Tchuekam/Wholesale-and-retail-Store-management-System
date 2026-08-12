@@ -105,7 +105,7 @@ export function MoMoQRCode({
                the sale must not be closeable as "paid" from here. */
             <div className="flex flex-col items-center gap-3 py-3">
               <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center">
-                <AlertTriangle size={24} className="text-amber-600" />
+                <AlertTriangle size={28} className="text-amber-600" />
               </div>
               <div className="space-y-1">
                 <h4 className="font-display font-bold text-base text-slate-900 leading-snug">
@@ -159,7 +159,7 @@ export function MoMoQRCode({
                   </div>
                 </div>
                 <p className="mt-1.5 text-[11px] text-slate-500 font-medium flex items-center gap-1">
-                  <Phone size={13} className="text-slate-500" />
+                  <Phone size={14} className="text-slate-500" />
                   {t('momo.scanHint')}
                 </p>
               </div>
@@ -201,7 +201,7 @@ export function MoMoQRCode({
               {/* Action Buttons */}
               <div className="pt-1 space-y-1.5">
                 <div className="flex items-start gap-1.5 text-left bg-amber-50/70 border border-amber-200/70 rounded-xl p-2">
-                  <AlertTriangle size={13} className="text-amber-600 shrink-0 mt-0.5" />
+                  <AlertTriangle size={14} className="text-amber-600 shrink-0 mt-0.5" />
                   <p className="text-[11px] font-medium text-amber-900 leading-snug">
                     {t('momo.confirmHint', { provider: providerName })}
                   </p>

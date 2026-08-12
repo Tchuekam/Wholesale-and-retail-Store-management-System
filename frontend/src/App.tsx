@@ -8,6 +8,8 @@ import { I18nProvider, useI18n, localeTag } from './lib/i18n';
 import { startAutoSync, stopAutoSync } from './lib/sync';
 import { setCurrency, setLocale } from './lib/format';
 
+import { ErrorBoundary } from './components/ErrorBoundary';
+
 import Login from './pages/Login';
 import AdminLayout from './pages/admin/AdminLayout';
 import Dashboard from './pages/admin/Dashboard';
@@ -56,7 +58,8 @@ function SessionEffects() {
 
 export default function App() {
   return (
-    <I18nProvider>
+    <ErrorBoundary>
+      <I18nProvider>
       <ToastProvider>
         <ConfirmProvider>
           <AuthProvider>
@@ -120,6 +123,7 @@ export default function App() {
           </AuthProvider>
         </ConfirmProvider>
       </ToastProvider>
-    </I18nProvider>
+      </I18nProvider>
+    </ErrorBoundary>
   );
 }

@@ -171,7 +171,7 @@ export default function SalesHistory() {
               className="absolute right-1 top-1/2 -translate-y-1/2 p-2.5 text-ink/40"
               aria-label="Clear search"
             >
-              <X size={15} />
+              <X size={16} />
             </button>
           )}
         </div>

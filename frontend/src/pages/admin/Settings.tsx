@@ -231,7 +231,7 @@ function StoreForm({
 
       <div className="border-t border-black/5 p-4 flex justify-end">
         <button type="submit" disabled={saving || !dirty} className="btn-primary w-full sm:w-auto sm:min-w-[160px]">
-          {saving ? <Loader2 size={16} className="animate-spin" /> : <Save size={15} />}
+          {saving ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
           {saving ? t('common.saving') : dirty ? t('settings.saveChanges') : t('settings.saved')}
         </button>
       </div>

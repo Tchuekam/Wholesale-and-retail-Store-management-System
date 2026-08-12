@@ -132,7 +132,7 @@ export default function Inventory() {
           </p>
         </div>
         <button onClick={() => setPicking(true)} className="btn-primary shrink-0">
-          <ArrowDownUp size={15} /> {t('inv.adjustStock')}
+          <ArrowDownUp size={16} /> {t('inv.adjustStock')}
         </button>
       </div>
 
@@ -168,7 +168,7 @@ export default function Inventory() {
         <div className="space-y-4">
           <Section
             title="Out of stock"
-            icon={<PackageX size={15} className="text-danger" />}
+            icon={<PackageX size={16} className="text-danger" />}
             count={summary.out_of_stock.length}
             empty="Nothing is out of stock."
           >
@@ -188,7 +188,7 @@ export default function Inventory() {
 
           <Section
             title="Running low"
-            icon={<AlertTriangle size={15} className="text-amber-600" />}
+            icon={<AlertTriangle size={16} className="text-amber-600" />}
             count={summary.low_stock.length}
             empty="Nothing is running low."
           >
@@ -231,7 +231,7 @@ export default function Inventory() {
             </div>
           ) : movements.length === 0 ? (
             <div className="card p-10 text-center flex flex-col items-center gap-2">
-              <History size={26} className="text-ink/20" />
+              <History size={28} className="text-ink/20" />
               <div className="font-semibold text-sm">No stock movements yet</div>
               <p className="text-sm text-ink/40 max-w-xs">
                 Deliveries, sales and corrections all appear here so you can trace how stock changed.

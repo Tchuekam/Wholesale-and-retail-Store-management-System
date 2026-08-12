@@ -110,7 +110,7 @@ export function EmptyState({
   return (
     <div className="flex flex-col items-center text-center gap-2 py-12 px-6">
       <div className="w-14 h-14 rounded-2xl bg-royal-50 text-royal-400 flex items-center justify-center mb-1">
-        <Icon size={26} />
+        <Icon size={28} />
       </div>
       <div className="font-semibold text-sm text-ink-900">{title}</div>
       {body && <p className="text-sm text-ink-400 max-w-xs">{body}</p>}

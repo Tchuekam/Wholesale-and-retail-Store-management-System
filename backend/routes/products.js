@@ -94,11 +94,37 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
   }
 });
 
-// PUT /api/products/:id
+// PATCH /api/products/:id/image — sellers and managers add/edit product image
+router.patch('/:id/image', requireAuth, async (req, res) => {
+  const { image_url } = req.body;
+  const isSeller = req.user.role === 'seller';
+
+  const { rows: current } = await pool.query(
+    'SELECT id, image_url FROM products WHERE id = $1 AND store_id = $2',
+    [req.params.id, req.user.store_id]
+  );
+  if (!current[0]) return res.status(404).json({ error: 'Product not found' });
+
+  if (isSeller) {
+    if (current[0].image_url) {
+      return res.status(403).json({ error: 'Only admins can change or delete an existing product image.' });
+    }
+    if (!image_url) {
+      return res.status(400).json({ error: 'Seller can only add a new image.' });
+    }
+  }
+
+  const { rows } = await pool.query(
+    `UPDATE products SET image_url = $1, updated_at = now() WHERE id = $2 AND store_id = $3 RETURNING *`,
+    [image_url || null, req.params.id, req.user.store_id]
+  );
+  res.json(rows[0]);
+});
+
+// PUT /api/products/:id — Manager and Admin full catalog editing
 // Editing the stock field directly is allowed but is recorded as an adjustment
 // movement, so the stock ledger never disagrees with the product row.
-router.put('/:id', requireAuth, async (req, res) => {
-  const isSeller = req.user.role === 'seller';
+router.put('/:id', requireAuth, requireManager, async (req, res) => {
   const client = await pool.connect();
   try {
     const { name, sku, barcode, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier, image_url, active } =
@@ -115,48 +141,35 @@ router.put('/:id', requireAuth, async (req, res) => {
       return res.status(404).json({ error: 'Product not found' });
     }
 
-    // Sellers are only allowed to edit an image IF the product currently has no image.
-    if (isSeller) {
-      const hasExistingImage = Boolean(current.rows[0].image_url);
-      if (hasExistingImage) {
-        await client.query('ROLLBACK');
-        return res.status(403).json({ error: 'Only admins can change or delete an existing product image.' });
-      }
-      if (!image_url) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ error: 'Seller can only add a new image.' });
-      }
-    }
-
     const { rows } = await client.query(
       `UPDATE products SET
         name = COALESCE($1, name),
-        sku = $2,
-        barcode = $3,
-        category_id = $4,
+        sku = COALESCE($2, sku),
+        barcode = COALESCE($3, barcode),
+        category_id = COALESCE($4, category_id),
         price = COALESCE($5, price),
-        min_price = LEAST(COALESCE($6, min_price, price), COALESCE($5, price)),
+        min_price = LEAST(COALESCE($6, min_price, COALESCE($5, price)), COALESCE($5, price)),
         cost = COALESCE($7, cost),
         unit = COALESCE($8, unit),
         low_stock_threshold = COALESCE($9, low_stock_threshold),
-        supplier = $10,
-        image_url = $11,
+        supplier = COALESCE($10, supplier),
+        image_url = COALESCE($11, image_url),
         active = COALESCE($12, active),
         updated_at = now()
        WHERE id = $13 AND store_id = $14
        RETURNING *`,
       [
         cleanText(name),
-        cleanText(sku),
-        cleanText(barcode),
+        sku === undefined ? null : cleanText(sku),
+        barcode === undefined ? null : cleanText(barcode),
         category_id || null,
         price === undefined || price === '' ? null : Number(price),
         min_price === undefined || min_price === '' ? null : Number(min_price),
         cost === undefined || cost === '' ? null : Number(cost),
         cleanText(unit),
         low_stock_threshold ?? null,
-        cleanText(supplier),
-        cleanText(image_url),
+        supplier === undefined ? null : cleanText(supplier),
+        image_url === undefined ? null : cleanText(image_url),
         active ?? null,
         req.params.id,
         req.user.store_id,

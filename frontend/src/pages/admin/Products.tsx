@@ -148,7 +148,7 @@ export default function Products() {
               className="absolute right-1 top-1/2 -translate-y-1/2 p-2.5 text-ink/40"
               aria-label="Clear search"
             >
-              <X size={15} />
+              <X size={16} />
             </button>
           )}
         </div>
@@ -224,7 +224,7 @@ export default function Products() {
             </button>
           ) : (
             <button onClick={() => setEditing('new')} className="btn-primary mt-2">
-              <Plus size={15} /> {t('products.addProduct')}
+              <Plus size={16} /> {t('products.addProduct')}
             </button>
           )}
         </div>
@@ -289,22 +289,22 @@ export default function Products() {
                         {p.active ? (
                           <>
                             <button onClick={() => setRestocking(p)} className="btn-ghost !p-2 !min-h-0" title="Restock">
-                              <PackagePlus size={15} />
+                              <PackagePlus size={16} />
                             </button>
                             <button onClick={() => setEditing(p)} className="btn-ghost !p-2 !min-h-0" title="Edit">
-                              <Pencil size={15} />
+                              <Pencil size={16} />
                             </button>
                             <button
                               onClick={() => handleDelete(p)}
                               className="btn-ghost !p-2 !min-h-0 hover:text-danger"
                               title="Remove"
                             >
-                              <Trash2 size={15} />
+                              <Trash2 size={16} />
                             </button>
                           </>
                         ) : (
                           <button onClick={() => handleReactivate(p)} className="btn-ghost !py-1.5 !px-2.5 !min-h-0 text-xs">
-                            <RotateCcw size={13} /> Restore
+                            <RotateCcw size={14} /> Restore
                           </button>
                         )}
                       </div>
@@ -418,7 +418,7 @@ function ProductCard({
             </>
           ) : (
             <button onClick={onReactivate} className="btn-ghost !py-2 !px-3 text-xs">
-              <RotateCcw size={13} /> Restore
+              <RotateCcw size={14} /> Restore
             </button>
           )}
         </div>

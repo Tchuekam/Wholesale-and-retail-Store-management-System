@@ -166,8 +166,10 @@
      Chips, badges, status
      --------------------------------------------------------------------------- */
 
+  /* 44px, not 38: a chip is a filter a seller stabs at one-handed while holding
+     goods, and it is the smallest hit area left in the app. */
   .chip {
-    @apply shrink-0 inline-flex items-center gap-1.5 rounded-full px-3.5 min-h-[38px]
+    @apply shrink-0 inline-flex items-center gap-1.5 rounded-full px-3.5 min-h-[44px]
            text-xs font-semibold transition active:scale-95 whitespace-nowrap;
   }
   .chip-on {
@@ -223,8 +225,10 @@
     @apply font-display font-bold text-sm text-ink-900;
   }
 
+  /* The negative margin cancels the padding, so the hit area grows to 44px
+     without the link taking any more room in the layout. */
   .link-action {
-    @apply inline-flex items-center gap-0.5 -my-2.5 py-2.5 px-1.5 -mr-1.5
+    @apply inline-flex items-center gap-0.5 -my-3.5 py-3.5 px-1.5 -mr-1.5
            text-xs font-semibold text-royal-600 hover:text-royal-700;
   }
 }

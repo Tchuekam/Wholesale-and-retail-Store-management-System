@@ -44,7 +44,7 @@ export default function POSLayout() {
         <div className="flex items-center justify-between gap-2 py-2.5">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-royal-500 to-royal-700 flex items-center justify-center shrink-0">
-              <Store className="text-white" size={19} />
+              <Store className="text-white" size={20} />
             </div>
             <div className="min-w-0">
               <div className="font-display font-bold text-[15px] leading-tight text-ink-900 truncate">
@@ -56,7 +56,7 @@ export default function POSLayout() {
           <div className="flex items-center gap-1.5 shrink-0">
             <SyncIndicator />
             <button onClick={handleLogout} className="btn-icon" title={t('common.signOut')} aria-label={t('common.signOut')}>
-              <LogOut size={17} />
+              <LogOut size={16} />
             </button>
           </div>
         </div>
@@ -90,7 +90,7 @@ export default function POSLayout() {
             >
               {({ isActive }) => (
                 <>
-                  <Icon size={18} strokeWidth={isActive ? 2.4 : 2} />
+                  <Icon size={20} strokeWidth={isActive ? 2.4 : 2} />
                   <span className="truncate">{t(labelKey)}</span>
                 </>
               )}

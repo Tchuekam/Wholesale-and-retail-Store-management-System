@@ -101,7 +101,7 @@ export function useConfirm(): Confirm {
 export function BlockingSpinner() {
   return (
     <div className="fixed inset-0 z-[65] bg-ink/40 flex items-center justify-center animate-fade-in print-hide">
-      <Loader2 size={26} className="animate-spin text-white" />
+      <Loader2 size={28} className="animate-spin text-white" />
     </div>
   );
 }

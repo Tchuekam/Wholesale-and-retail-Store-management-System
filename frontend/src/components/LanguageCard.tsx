@@ -33,7 +33,7 @@ export function LanguageCard() {
                   }`}
               >
                 {option.label}
-                {active && <Check size={15} />}
+                {active && <Check size={16} />}
               </button>
             );
           })}

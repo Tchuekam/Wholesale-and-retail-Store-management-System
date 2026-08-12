@@ -16,6 +16,7 @@ function tokenPayload(user) {
     name: user.name,
     email: user.email,
     max_discount_percent: Number(user.max_discount_percent ?? 0),
+    avatar_url: user.avatar_url || null,
   };
 }
 
@@ -45,7 +46,7 @@ router.post('/login', async (req, res) => {
     // The store travels with the login so a device can print a complete receipt
     // (store name, address, phone) while it is entirely offline.
     const store = await pool.query(
-      'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number FROM stores WHERE id = $1',
+      'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
       [user.store_id]
     );
 
@@ -59,12 +60,12 @@ router.post('/login', async (req, res) => {
 // GET /api/auth/me
 router.get('/me', requireAuth, async (req, res) => {
   const { rows } = await pool.query(
-    'SELECT id, store_id, name, email, role, active, max_discount_percent FROM users WHERE id = $1',
+    'SELECT id, store_id, name, email, role, active, max_discount_percent, avatar_url FROM users WHERE id = $1',
     [req.user.id]
   );
   if (!rows[0] || !rows[0].active) return res.status(401).json({ error: 'Account is no longer active' });
   const store = await pool.query(
-    'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number FROM stores WHERE id = $1',
+    'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
     [req.user.store_id]
   );
   res.json({ user: tokenPayload(rows[0]), store: store.rows[0] || null });
@@ -199,24 +200,26 @@ router.put('/store', requireAuth, requireAdmin, async (req, res) => {
   const { rows } = await pool.query(
     `UPDATE stores SET
        name = COALESCE($1, name),
-       address = $2, phone = $3, email = $4,
+       address = COALESCE($2, address),
+       phone = COALESCE($3, phone),
+       email = COALESCE($4, email),
        currency = COALESCE($5, currency),
-       receipt_footer = $6,
-       momo_number = $7,
-       om_number = $8,
-       logo_url = $9
+       receipt_footer = COALESCE($6, receipt_footer),
+       momo_number = COALESCE($7, momo_number),
+       om_number = COALESCE($8, om_number),
+       logo_url = COALESCE($9, logo_url)
      WHERE id = $10
      RETURNING id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url`,
     [
-      name,
-      address || null,
-      phone || null,
-      email || null,
-      currency,
-      receipt_footer || null,
-      momo_number || null,
-      om_number || null,
-      logo_url || null,
+      name ? String(name).trim() : null,
+      address !== undefined ? (address ? String(address).trim() : null) : null,
+      phone !== undefined ? (phone ? String(phone).trim() : null) : null,
+      email !== undefined ? (email ? String(email).trim() : null) : null,
+      currency ? String(currency).trim() : null,
+      receipt_footer !== undefined ? (receipt_footer ? String(receipt_footer).trim() : null) : null,
+      momo_number !== undefined ? (momo_number ? String(momo_number).trim() : null) : null,
+      om_number !== undefined ? (om_number ? String(om_number).trim() : null) : null,
+      logo_url !== undefined ? (logo_url ? String(logo_url).trim() : null) : null,
       req.user.store_id,
     ]
   );

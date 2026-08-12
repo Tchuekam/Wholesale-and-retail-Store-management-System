@@ -69,14 +69,14 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               className={`pointer-events-auto flex items-center gap-2.5 rounded-2xl pl-4 pr-2 py-3 shadow-lg
                           text-sm font-medium max-w-sm w-full sm:w-auto animate-toast-in ${className}`}
             >
-              <Icon size={17} className="shrink-0" />
+              <Icon size={16} className="shrink-0" />
               <span className="flex-1">{toast.message}</span>
               <button
                 onClick={() => dismiss(toast.id)}
                 className="shrink-0 p-1.5 opacity-70 hover:opacity-100"
                 aria-label="Dismiss"
               >
-                <X size={15} />
+                <X size={16} />
               </button>
             </div>
           );

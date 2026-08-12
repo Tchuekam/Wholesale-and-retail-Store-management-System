@@ -137,13 +137,13 @@ export default function Login() {
                            w-11 h-11 rounded-xl text-ink-400 transition hover:text-royal-600 active:scale-95"
                 aria-label={showPassword ? t('auth.hidePassword') : t('auth.showPassword')}
               >
-                {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
               </button>
             </div>
           </div>
 
           <button type="submit" disabled={loading} className="btn-primary w-full min-h-[52px] rounded-2xl text-[15px] mt-1">
-            {loading && <Loader2 size={17} className="animate-spin" />}
+            {loading && <Loader2 size={16} className="animate-spin" />}
             {loading ? t('auth.signingIn') : t('auth.signIn')}
           </button>
         </form>

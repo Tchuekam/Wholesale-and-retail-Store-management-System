@@ -117,7 +117,7 @@ export default function Sellers() {
         <div className="text-sm text-danger bg-danger/10 rounded-xl px-3 py-2.5 flex items-center justify-between gap-3">
           {error}
           <button onClick={() => setError(null)} aria-label="Dismiss">
-            <X size={15} />
+            <X size={16} />
           </button>
         </div>
       )}
@@ -132,7 +132,7 @@ export default function Sellers() {
             {t('staff.emptyBody')}
           </p>
           <button onClick={() => setAdding(true)} className="btn-primary mt-2">
-            <Plus size={15} /> {t('staff.add')}
+            <Plus size={16} /> {t('staff.add')}
           </button>
         </div>
       ) : (
@@ -200,10 +200,10 @@ export default function Sellers() {
                   onClick={() => setSelectedSellerId(s.id)}
                   className="btn-secondary !py-1.5 !px-2.5 text-xs font-semibold text-royal-600 flex items-center gap-1"
                 >
-                  <Activity size={13} /> View Activity
+                  <Activity size={14} /> View Activity
                 </button>
                 <button onClick={() => setEditing(s)} className="btn-ghost !py-1.5 !px-2.5 text-xs">
-                  <ShieldCheck size={13} /> {t('staff.permissions')}
+                  <ShieldCheck size={14} /> {t('staff.permissions')}
                 </button>
                 <button
                   onClick={() => setResetting(s)}
@@ -211,7 +211,7 @@ export default function Sellers() {
                   title={t('staff.resetPassword')}
                   aria-label={`Reset password for ${s.name}`}
                 >
-                  <KeyRound size={13} /> <span className="hidden xs:inline">{t('staff.reset')}</span>
+                  <KeyRound size={14} /> <span className="hidden xs:inline">{t('staff.reset')}</span>
                 </button>
               </div>
             </div>
@@ -303,7 +303,7 @@ function PasswordField({
       <div className="flex gap-2">
         <input type="text" className="input font-mono" value={value} onChange={(e) => onChange(e.target.value)} />
         <button type="button" onClick={copy} disabled={!value} className="btn-ghost shrink-0 !px-3" title="Copy">
-          {copied ? <Check size={15} className="text-royal-600" /> : <Copy size={15} />}
+          {copied ? <Check size={16} className="text-royal-600" /> : <Copy size={16} />}
         </button>
       </div>
       <button type="button" onClick={() => onChange(suggestPassword())} className="text-xs font-semibold text-royal-600 mt-1.5">
@@ -580,7 +580,7 @@ function ResetPasswordModal({ staff, onClose }: { staff: Staff; onClose: () => v
           {done ? (
             <div className="text-center py-4">
               <div className="w-11 h-11 rounded-full bg-royal-100 text-royal-600 flex items-center justify-center mx-auto mb-3">
-                <Check size={22} />
+                <Check size={20} />
               </div>
               <div className="font-semibold text-sm mb-1">Password reset</div>
               <p className="text-sm text-ink/50 mb-3">Give {staff.name} this password:</p>
@@ -764,7 +764,7 @@ function SellerActivityModal({
                   seller.active ? 'text-danger hover:bg-danger/10' : 'text-emerald-600 hover:bg-emerald-50'
                 }`}
               >
-                {busyId === seller.id ? <Loader2 size={13} className="animate-spin" /> : <Power size={13} />}
+                {busyId === seller.id ? <Loader2 size={14} className="animate-spin" /> : <Power size={14} />}
                 {seller.active ? 'Disable Account' : 'Enable Account'}
               </button>
               <button
@@ -772,14 +772,14 @@ function SellerActivityModal({
                 onClick={() => onEditPermissions(seller)}
                 className="btn-ghost !py-2 !px-3 text-xs font-semibold text-royal-600"
               >
-                <ShieldCheck size={13} /> Edit Limit ({Number(seller.max_discount_percent)}% discount)
+                <ShieldCheck size={14} /> Edit Limit ({Number(seller.max_discount_percent)}% discount)
               </button>
               <button
                 type="button"
                 onClick={() => onResetPassword(seller)}
                 className="btn-ghost !py-2 !px-3 text-xs font-semibold text-ink/70"
               >
-                <KeyRound size={13} /> Reset Password
+                <KeyRound size={14} /> Reset Password
               </button>
             </div>
           </div>
@@ -826,7 +826,7 @@ function SellerActivityModal({
               </div>
               {refreshing && (
                 <span className="text-[11px] text-royal-600 flex items-center gap-1 animate-pulse font-medium">
-                  <RefreshCw size={11} className="animate-spin" /> Syncing live…
+                  <RefreshCw size={12} className="animate-spin" /> Syncing live…
                 </span>
               )}
             </div>
@@ -862,7 +862,7 @@ function SellerActivityModal({
                       <span className="font-display font-extrabold text-sm text-royal-700 tabular-nums">
                         {formatMoney(s.total)}
                       </span>
-                      <ChevronRight size={15} className="text-ink/30" />
+                      <ChevronRight size={16} className="text-ink/30" />
                     </div>
                   </button>
                 ))}
@@ -880,7 +880,7 @@ function SellerActivityModal({
 
         {loadingReceipt && (
           <div className="absolute inset-0 bg-white/80 backdrop-blur-sm flex items-center justify-center z-20">
-            <Loader2 size={24} className="animate-spin text-royal-600" />
+            <Loader2 size={28} className="animate-spin text-royal-600" />
           </div>
         )}
       </div>

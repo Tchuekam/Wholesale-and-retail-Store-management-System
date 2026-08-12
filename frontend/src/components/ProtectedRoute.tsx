@@ -21,7 +21,7 @@ export function ProtectedRoute({
   if (loading) {
     return (
       <div className="min-h-dvh flex flex-col items-center justify-center gap-3 bg-paper text-ink/40">
-        <Loader2 size={22} className="animate-spin" />
+        <Loader2 size={20} className="animate-spin" />
         <span className="text-sm">Loading…</span>
       </div>
     );

@@ -89,19 +89,19 @@ export function ImageUploader({
                   onClick={() => fileInputRef.current?.click()}
                   className="px-3 py-1.5 rounded-xl bg-white text-slate-800 font-bold text-xs shadow hover:bg-slate-100 transition flex items-center gap-1"
                 >
-                  <RefreshCw size={13} /> Changer
+                  <RefreshCw size={14} /> Changer
                 </button>
                 <button
                   type="button"
                   onClick={handleClear}
                   className="px-3 py-1.5 rounded-xl bg-rose-600 text-white font-bold text-xs shadow hover:bg-rose-700 transition flex items-center gap-1"
                 >
-                  <Trash2 size={13} /> Supprimer
+                  <Trash2 size={14} /> Supprimer
                 </button>
               </>
             ) : (
               <span className="text-xs font-semibold text-white bg-black/50 px-3 py-1.5 rounded-xl border border-white/20 flex items-center gap-1.5">
-                <Lock size={13} /> Image verrouillée (Seul l'admin peut modifier)
+                <Lock size={14} /> Image verrouillée (Seul l'admin peut modifier)
               </span>
             )}
           </div>
@@ -119,7 +119,7 @@ export function ImageUploader({
         >
           {loading ? (
             <div className="flex items-center gap-2 text-xs font-semibold text-royal-600">
-              <RefreshCw size={18} className="animate-spin" /> Traitement de l'image…
+              <RefreshCw size={20} className="animate-spin" /> Traitement de l'image…
             </div>
           ) : (
             <>

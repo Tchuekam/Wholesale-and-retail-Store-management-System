@@ -23,6 +23,7 @@ ALTER TABLE stores ADD COLUMN IF NOT EXISTS email TEXT;
 ALTER TABLE stores ADD COLUMN IF NOT EXISTS receipt_footer TEXT;
 ALTER TABLE stores ADD COLUMN IF NOT EXISTS momo_number TEXT;
 ALTER TABLE stores ADD COLUMN IF NOT EXISTS om_number TEXT;
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS logo_url TEXT;
 
 CREATE TABLE IF NOT EXISTS users (
   id SERIAL PRIMARY KEY,
@@ -41,6 +42,7 @@ ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('admin', 'mana
 
 -- How much discount this user may apply at the till. 0 = none allowed.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS max_discount_percent NUMERIC(5,2) NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS categories (

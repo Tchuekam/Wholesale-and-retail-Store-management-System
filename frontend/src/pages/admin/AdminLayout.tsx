@@ -45,7 +45,7 @@ export default function AdminLayout() {
         <div className="flex items-center gap-3 px-4 py-5">
           <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-royal-500 to-royal-700
                           flex items-center justify-center shrink-0 shadow-royal-glow">
-            <Store className="text-white" size={19} />
+            <Store className="text-white" size={20} />
           </div>
           <div className="min-w-0">
             <div className="font-display font-bold text-[15px] leading-tight text-ink-900 truncate">
@@ -77,7 +77,7 @@ export default function AdminLayout() {
                     className={`absolute left-0 top-1/2 -translate-y-1/2 w-1 rounded-r-full bg-royal-600
                                 transition-all duration-150 ${isActive ? 'h-6 opacity-100' : 'h-0 opacity-0'}`}
                   />
-                  <Icon size={18} strokeWidth={isActive ? 2.4 : 2} className="shrink-0" />
+                  <Icon size={20} strokeWidth={isActive ? 2.4 : 2} className="shrink-0" />
                   <span className="truncate">{t(labelKey)}</span>
                 </>
               )}
@@ -101,7 +101,7 @@ export default function AdminLayout() {
             className="w-full flex items-center gap-3 pl-4 pr-3 min-h-[44px] rounded-xl text-sm font-semibold
                        text-ink-500 transition hover:bg-danger-soft hover:text-danger"
           >
-            <LogOut size={17} className="shrink-0" /> {t('common.signOut')}
+            <LogOut size={16} className="shrink-0" /> {t('common.signOut')}
           </button>
         </div>
       </aside>
@@ -116,7 +116,7 @@ export default function AdminLayout() {
             <div className="flex items-center gap-3 md:hidden min-w-0">
               <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-royal-500 to-royal-700
                               flex items-center justify-center shrink-0">
-                <Store className="text-white" size={18} />
+                <Store className="text-white" size={20} />
               </div>
               <div className="min-w-0">
                 <div className="font-display font-bold text-[15px] leading-tight text-ink-900 truncate">
@@ -131,15 +131,15 @@ export default function AdminLayout() {
               {user?.role === 'admin' && (
                 <>
                   <NavLink to="/admin/sellers" className="btn-icon md:hidden" title={t('nav.staff')} aria-label={t('nav.staff')}>
-                    <Users size={17} />
+                    <Users size={16} />
                   </NavLink>
                   <NavLink to="/admin/settings" className="btn-icon md:hidden" title={t('nav.settings')} aria-label={t('nav.settings')}>
-                    <SettingsIcon size={17} />
+                    <SettingsIcon size={16} />
                   </NavLink>
                 </>
               )}
               <button onClick={logout} className="btn-icon md:hidden" title={t('common.signOut')} aria-label={t('common.signOut')}>
-                <LogOut size={17} />
+                <LogOut size={16} />
               </button>
             </div>
           </div>
@@ -166,7 +166,7 @@ export default function AdminLayout() {
               >
                 {({ isActive }) => (
                   <>
-                    <Icon size={19} strokeWidth={isActive ? 2.4 : 2} />
+                    <Icon size={20} strokeWidth={isActive ? 2.4 : 2} />
                     <span className="max-w-full truncate">{t(labelKey)}</span>
                   </>
                 )}

@@ -202,7 +202,7 @@ export function BarcodeScanner({
                   className="glass rounded-2xl pl-2 pr-4 py-2 inline-flex items-center gap-2.5 max-w-full animate-pop-in"
                 >
                   <span className="w-7 h-7 rounded-xl bg-royal-50 text-royal-600 flex items-center justify-center shrink-0">
-                    <Check size={15} />
+                    <Check size={16} />
                   </span>
                   <span className="min-w-0 text-left">
                     <span className="block text-[10px] font-bold uppercase tracking-wide text-ink-500 leading-none">
@@ -264,7 +264,7 @@ export function BarcodeScanner({
       <div className="absolute inset-x-0 top-0 z-30 pt-safe px-3">
         <div className="glass rounded-2xl mt-3 flex items-center gap-3 pl-4 pr-2 py-2">
           <ScanLine
-            size={18}
+            size={20}
             className={phase === 'scanning' ? 'text-royal-600 animate-pulse shrink-0' : 'text-ink-300 shrink-0'}
           />
           <span className="font-display font-bold text-sm text-ink-900 truncate">Scan a barcode</span>
@@ -280,7 +280,7 @@ export function BarcodeScanner({
                 aria-pressed={torchOn}
                 aria-label={torchOn ? 'Turn off light' : 'Turn on light'}
               >
-                {torchOn ? <Zap size={18} /> : <ZapOff size={18} />}
+                {torchOn ? <Zap size={20} /> : <ZapOff size={20} />}
               </button>
             )}
             <button onClick={handleClose} className="btn-icon" aria-label="Close scanner">

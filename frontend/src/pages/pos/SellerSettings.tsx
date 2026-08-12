@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { User, KeyRound, Loader2, Save, Image as ImageIcon, Check, Lock, Shield, ShoppingBag } from 'lucide-react';
+import { User, KeyRound, Loader2, Save, Image as ImageIcon, Check, CheckCircle2, Lock, Shield, ShoppingBag } from 'lucide-react';
 import { api } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/ui/Toast';
@@ -79,7 +79,7 @@ export default function SellerSettings() {
       // Update local IndexedDB product
       await db.products.update(product.id, { image_url: dataUrl });
       // Sync with server if online
-      await api.put(`/products/${product.id}`, { image_url: dataUrl });
+      await api.patch(`/products/${product.id}/image`, { image_url: dataUrl });
       toast.success(`Photo ajoutée pour ${product.name}!`);
     } catch (err: any) {
       toast.error(err.message || 'Erreur lors de l\'ajout de la photo.');
@@ -169,7 +169,8 @@ export default function SellerSettings() {
 
         {productsWithoutImage.length === 0 ? (
           <div className="p-6 text-center text-xs text-slate-500 font-medium bg-slate-50 rounded-2xl border border-dashed">
-            Tous les produits actifs possèdent déjà une photo! 🎉
+            <CheckCircle2 size={28} className="mx-auto mb-2 text-slate-300" />
+            Tous les produits actifs possèdent déjà une photo
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-96 overflow-y-auto pr-1">
@@ -247,7 +248,7 @@ export default function SellerSettings() {
             disabled={changingPassword || !currentPassword || !newPassword}
             className="btn-primary w-full sm:w-auto"
           >
-            {changingPassword ? <Loader2 size={16} className="animate-spin" /> : <Save size={15} />}
+            {changingPassword ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
             {changingPassword ? t('common.saving') : t('settings.changePassword')}
           </button>
         </div>

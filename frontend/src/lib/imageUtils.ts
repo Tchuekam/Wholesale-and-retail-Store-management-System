@@ -41,10 +41,17 @@ export async function readAndCompressImage(file: File, maxDimension = 600): Prom
 
         ctx.drawImage(img, 0, 0, width, height);
 
-        // Compress to WebP or JPEG
-        const mimeType = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
-        const dataUrl = canvas.toDataURL(mimeType, 0.85);
-        resolve(dataUrl);
+        // Always compress to JPEG or WebP so PNGs are also compressed into small payloads (~25-45KB)
+        try {
+          const webpData = canvas.toDataURL('image/webp', 0.75);
+          if (webpData.startsWith('data:image/webp')) {
+            resolve(webpData);
+            return;
+          }
+        } catch (_) {}
+
+        const jpegData = canvas.toDataURL('image/jpeg', 0.75);
+        resolve(jpegData);
       };
       img.src = event.target?.result as string;
     };
