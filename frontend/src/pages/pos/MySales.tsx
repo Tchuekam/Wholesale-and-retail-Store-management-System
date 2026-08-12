@@ -204,7 +204,7 @@ export default function MySales() {
                           </div>
                           <div className="text-xs text-ink-400 truncate mt-0.5">
                             {formatTime(sale.created_at)} · {sale.items.length} item
-                            {sale.items.length !== 1 ? 's' : ''} · {paymentLabel(sale.payment_method)}
+                            {sale.items.length !== 1 ? 's' : ''} · {paymentLabel(sale.payment_method, t)}
                           </div>
                         </div>
                         <div className="flex flex-col items-end gap-1.5 shrink-0">

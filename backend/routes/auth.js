@@ -181,11 +181,21 @@ router.post('/password', requireAuth, async (req, res) => {
   res.json({ ok: true });
 });
 
+// POST /api/auth/avatar — any user updates their profile picture
+router.post('/avatar', requireAuth, async (req, res) => {
+  const { avatar_url } = req.body;
+  const { rows } = await pool.query(
+    'UPDATE users SET avatar_url = $1 WHERE id = $2 RETURNING id, name, email, avatar_url',
+    [avatar_url || null, req.user.id]
+  );
+  res.json({ ok: true, user: rows[0] });
+});
+
 // ---- Store profile (drives the receipt header) ----
 
 // PUT /api/auth/store
 router.put('/store', requireAuth, requireAdmin, async (req, res) => {
-  const { name, address, phone, email, currency, receipt_footer, momo_number, om_number } = req.body;
+  const { name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url } = req.body;
   const { rows } = await pool.query(
     `UPDATE stores SET
        name = COALESCE($1, name),
@@ -193,9 +203,10 @@ router.put('/store', requireAuth, requireAdmin, async (req, res) => {
        currency = COALESCE($5, currency),
        receipt_footer = $6,
        momo_number = $7,
-       om_number = $8
-     WHERE id = $9
-     RETURNING id, name, address, phone, email, currency, receipt_footer, momo_number, om_number`,
+       om_number = $8,
+       logo_url = $9
+     WHERE id = $10
+     RETURNING id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url`,
     [
       name,
       address || null,
@@ -205,6 +216,7 @@ router.put('/store', requireAuth, requireAdmin, async (req, res) => {
       receipt_footer || null,
       momo_number || null,
       om_number || null,
+      logo_url || null,
       req.user.store_id,
     ]
   );

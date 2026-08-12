@@ -111,18 +111,22 @@ export function uuid(): string {
 
 export const PAYMENT_LABELS: Record<string, string> = {
   cash: 'Cash',
-  momo: 'Mobile Money',
+  momo: 'MTN MoMo',
   card: 'Card',
+  credit: 'Credit',
   other: 'Other',
-  // Legacy value from before Mobile Money was consolidated.
-  om: 'Mobile Money',
+  // Orange Money is its own method, not an alias for MoMo — the owner
+  // reconciles MTN and Orange revenue separately.
+  om: 'Orange Money',
 };
 
 export function paymentLabel(method: string, t?: (key: any, vars?: any) => string): string {
   if (t) {
     if (method === 'cash') return t('payment.cash');
-    if (method === 'momo' || method === 'om') return t('payment.momo');
+    if (method === 'momo') return t('payment.momo');
+    if (method === 'om') return t('payment.om');
     if (method === 'card') return t('payment.card');
+    if (method === 'credit') return t('payment.credit');
     if (method === 'other') return t('payment.other');
   }
   return PAYMENT_LABELS[method] ?? method.toUpperCase();

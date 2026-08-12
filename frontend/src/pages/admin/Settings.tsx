@@ -6,6 +6,7 @@ import { useToast } from '../../components/ui/Toast';
 import { setCurrency } from '../../lib/format';
 import { ReceiptSheet } from '../../components/Receipt';
 import { LanguageCard } from '../../components/LanguageCard';
+import { ImageUploader } from '../../components/ImageUploader';
 import type { ReceiptData } from '../../lib/receipt';
 import { useT } from '../../lib/i18n';
 
@@ -70,6 +71,7 @@ function StoreForm({
     receipt_footer: '',
     momo_number: '',
     om_number: '',
+    logo_url: '',
   });
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -85,6 +87,7 @@ function StoreForm({
       receipt_footer: store.receipt_footer ?? '',
       momo_number: store.momo_number ?? '',
       om_number: store.om_number ?? '',
+      logo_url: store.logo_url ?? '',
     });
     setDirty(false);
   }, [store]);

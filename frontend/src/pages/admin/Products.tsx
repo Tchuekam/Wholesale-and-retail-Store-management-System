@@ -8,6 +8,7 @@ import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { useToast } from '../../components/ui/Toast';
 import { SkeletonCards } from '../../components/ui/Skeleton';
 import { ProductImage } from '../../components/ui/ProductImage';
+import { ImageUploader } from '../../components/ImageUploader';
 import { useT } from '../../lib/i18n';
 
 export interface ProductRow {
@@ -648,21 +649,11 @@ function ProductModal({
             />
           </div>
 
-          <div>
-            <label className="label">Image URL</label>
-            <div className="flex gap-2.5 items-start">
-              <ProductImage name={name || '?'} src={imageUrl || null} className="w-11 h-11 text-sm shrink-0" />
-              <input
-                className="input"
-                value={imageUrl}
-                onChange={(e) => setImageUrl(e.target.value)}
-                placeholder="https://…"
-              />
-            </div>
-            <p className="text-xs text-ink/40 mt-1">
-              Optional. Without one, the product shows a coloured tile with its initials.
-            </p>
-          </div>
+          <ImageUploader
+            value={imageUrl}
+            onChange={(url) => setImageUrl(url || '')}
+            label="Photo du produit (Fichier local)"
+          />
         </div>
 
         <div className="sticky bottom-0 bg-white border-t border-black/5 p-4 pb-safe">

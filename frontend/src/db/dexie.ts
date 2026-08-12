@@ -36,7 +36,7 @@ export interface QueuedSaleItem {
   subtotal: number;
 }
 
-export type PaymentMethod = 'cash' | 'momo' | 'om' | 'card' | 'other';
+export type PaymentMethod = 'cash' | 'momo' | 'om' | 'card' | 'credit' | 'other';
 
 export interface QueuedSale {
   local_id: string; // uuid, primary key — the server's idempotency key

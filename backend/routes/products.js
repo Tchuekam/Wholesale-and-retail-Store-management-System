@@ -97,7 +97,8 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
 // PUT /api/products/:id
 // Editing the stock field directly is allowed but is recorded as an adjustment
 // movement, so the stock ledger never disagrees with the product row.
-router.put('/:id', requireAuth, requireManager, async (req, res) => {
+router.put('/:id', requireAuth, async (req, res) => {
+  const isSeller = req.user.role === 'seller';
   const client = await pool.connect();
   try {
     const { name, sku, barcode, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier, image_url, active } =
@@ -112,6 +113,19 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
     if (!current.rows[0]) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Product not found' });
+    }
+
+    // Sellers are only allowed to edit an image IF the product currently has no image.
+    if (isSeller) {
+      const hasExistingImage = Boolean(current.rows[0].image_url);
+      if (hasExistingImage) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ error: 'Only admins can change or delete an existing product image.' });
+      }
+      if (!image_url) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'Seller can only add a new image.' });
+      }
     }
 
     const { rows } = await client.query(

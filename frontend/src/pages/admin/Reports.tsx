@@ -294,7 +294,7 @@ export default function Reports() {
                 <RankedList
                   rows={breakdown.by_payment_method.map((p) => ({
                     key: p.payment_method,
-                    title: paymentLabel(p.payment_method),
+                    title: paymentLabel(p.payment_method, t),
                     subtitle: `${p.sales_count} transactions`,
                     value: Number(p.revenue),
                   }))}

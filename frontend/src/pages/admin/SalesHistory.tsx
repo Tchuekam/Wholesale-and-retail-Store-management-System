@@ -264,7 +264,7 @@ export default function SalesHistory() {
                     {formatDateTime(s.created_at)} · {s.seller_name}
                   </div>
                   <div className="text-xs text-ink/40 truncate">
-                    {s.item_count} item{Number(s.item_count) !== 1 ? 's' : ''} · {paymentLabel(s.payment_method)}
+                    {s.item_count} item{Number(s.item_count) !== 1 ? 's' : ''} · {paymentLabel(s.payment_method, t)}
                     {Number(s.discount) > 0 && ` · −${formatMoney(s.discount)}`}
                   </div>
                 </div>

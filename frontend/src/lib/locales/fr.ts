@@ -441,5 +441,21 @@ export const fr: Record<keyof typeof en, string> = {
   'payment.momo': 'MTN MoMo',
   'payment.om': 'Orange Money',
   'payment.card': 'Carte',
+  'payment.credit': 'Crédit',
   'payment.other': 'Autre',
+
+  // --- Mobile Money ---
+  'momo.amountToPay': 'Montant à payer',
+  'momo.payTo': 'Payer à',
+  'momo.scanToDial': 'Scanner pour composer',
+  'momo.scanHint': 'Le scan ouvre le code de paiement dans le clavier du téléphone.',
+  'momo.ussdLabel': 'Code USSD — fonctionne sur tout téléphone',
+  'momo.copy': 'Copier',
+  'momo.copied': 'Copié',
+  'momo.copyFailed': 'Copie impossible — saisissez le code à la main',
+  'momo.confirmPayment': 'Paiement reçu — valider la vente',
+  'momo.confirmHint': "Ne validez qu'après réception du SMS de confirmation {provider}.",
+  'momo.notConfiguredTitle': 'Aucun numéro {provider} enregistré',
+  'momo.notConfiguredBody':
+    "Un administrateur doit enregistrer le numéro {provider} de la boutique dans Paramètres → Boutique avant d'encaisser ainsi.",
 };

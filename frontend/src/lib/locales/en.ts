@@ -432,5 +432,21 @@ export const en = {
   'payment.momo': 'MTN MoMo',
   'payment.om': 'Orange Money',
   'payment.card': 'Card',
+  'payment.credit': 'Credit',
   'payment.other': 'Other',
+
+  // --- Mobile Money ---
+  'momo.amountToPay': 'Amount to pay',
+  'momo.payTo': 'Pay to',
+  'momo.scanToDial': 'Scan to dial',
+  'momo.scanHint': 'Scanning opens the payment code in the phone dialler.',
+  'momo.ussdLabel': 'USSD code — works on any phone',
+  'momo.copy': 'Copy',
+  'momo.copied': 'Copied',
+  'momo.copyFailed': 'Could not copy — type the code by hand',
+  'momo.confirmPayment': 'Payment received — complete sale',
+  'momo.confirmHint': 'Only confirm once the {provider} confirmation SMS has arrived.',
+  'momo.notConfiguredTitle': 'No {provider} number set',
+  'momo.notConfiguredBody':
+    "An admin must add this shop's {provider} number under Settings → Store before taking payment this way.",
 } as const;

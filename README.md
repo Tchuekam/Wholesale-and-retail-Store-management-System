@@ -4,7 +4,8 @@ Offline-first supermarket POS + admin panel, installable as a PWA on phone, tabl
 and desktop. React/Vite/TS/Tailwind + Dexie frontend, Node/Express + PostgreSQL backend,
 nginx serving the built `dist`.
 
-- **Sellers** run the till: scan or search products, build a cart, take payment, print a receipt.
+- **Sellers** run the till: scan or search products, build a cart, take payment, print a receipt —
+  or print a quote and sell nothing.
 - **Managers** run operations: products, stock, sales history, reports.
 - **Admins** additionally manage staff accounts and permissions.
 
@@ -12,6 +13,10 @@ nginx serving the built `dist`.
 take payment and print receipts entirely offline. Sales queue in IndexedDB and sync automatically
 when the connection returns. Sync is **idempotent** — a connection that dies mid-sync can never
 double-count a sale, because the server matches on a device-generated `local_id`.
+
+The interface runs in English, French, Cameroonian Pidgin, Fe'efe'e and Fulfulde, chosen per
+device. Cash, MTN Mobile Money, Orange Money, card and "other" are distinct payment methods at the
+till and stay distinct all the way through to the reports.
 
 Default admin after loading the schema: **admin@store.com / admin123** — change it immediately.
 
@@ -27,6 +32,11 @@ sudo -u postgres psql -d supermarket -f backend/schema.sql
 `schema.sql` is **idempotent** — every statement is `IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`,
 so the same file is both the initial install and the upgrade path. Re-run it after pulling a new
 version; it will add any new columns and leave your data alone.
+
+That re-run is not optional on an existing database. This version adds `stores.momo_number`,
+`stores.om_number`, `sales.customer_name` and `sales.customer_phone`; until the file is loaded
+again those columns do not exist, and the Mobile Money sheet and customer details below have
+nowhere to write.
 
 ## 2. Backend (Node/Express)
 
@@ -108,6 +118,34 @@ sudo certbot --nginx -d yourstore.example.com
 cd /var/www/supermarket && ./deploy.sh
 ```
 
+## 6. Mobile Money numbers
+
+One setup step lives in the app rather than on the server. Before the first MoMo or Orange Money
+sale, an admin must enter the shop's two merchant numbers in **Settings → Store**; they are stored
+as `stores.momo_number` and `stores.om_number` and travel with the store profile that every device
+caches, so the payment sheet works offline like everything else. **Set them before going live** —
+with the field empty the sheet refuses to take payment at all: it explains which number is missing
+and offers only a way out, with no QR, no code and no confirm button, because a sheet that guessed
+a number would be quietly sending a customer's money to a stranger.
+
+Choosing MoMo or Orange Money at checkout opens a sheet with the amount due, the merchant number,
+a QR code and a USSD string with the number and amount already substituted in —
+`*126*1*1*NUMBER*AMOUNT#` for MTN, `*150*47*NUMBER*AMOUNT#` for Orange, copyable in one tap for a
+keypad phone. The seller confirms on the sheet and the sale is then queued exactly like any other.
+
+Two things to be clear about, because the sheet looks more official than it is:
+
+- **The USSD paths are unverified.** Operator menus change without notice and differ by contract.
+  Dial both on a real handset on each network before a shop depends on them, and correct
+  `frontend/src/components/MoMoQRCode.tsx` if they have moved.
+- **The QR is not an operator merchant QR.** It encodes the USSD string as a `tel:` link, so a phone
+  camera opens the dialler with the code already typed. A real merchant QR is EMVCo TLV and has to be
+  issued by MTN or Orange. Some cameras will not offer to dial a `tel:` link at all, which is why the
+  merchant number is always printed on the sheet — that is the part that cannot fail.
+
+Nothing here talks to an operator API. No payment is confirmed automatically; the seller is still
+the person who checks the money actually arrived before pressing confirm.
+
 ---
 
 ## How offline works
@@ -150,6 +188,39 @@ The sync pill in the top bar always shows Offline / Syncing / N pending / Synced
 
 ---
 
+## Receipts, customers and quotes
+
+A sale can carry the buyer's name and phone number. Both are optional — a walk-in needs neither —
+and both are typed into the cart itself, so they survive the same reload and crash the basket
+does. The till collapses whitespace and caps the name at 60 characters and the phone at 25; the
+sync endpoint applies its own looser caps of 120 and 40 and stores an empty value as `NULL`, so
+"no customer given" is one value in the database rather than two. The client limit is the stricter
+one and the only one a seller will ever meet. From there the pair rides with the queued sale into
+`sales.customer_name` / `sales.customer_phone`, prints on the receipt, and shows against the sale
+in admin sales history.
+
+### Pro forma receipts
+
+A customer who wants a written price before committing gets a **pro forma** — a printed quote for
+the basket exactly as it stands. Nothing is sold: no queue entry, no stock movement, no receipt
+number, and the cart is deliberately left open so the seller can take payment on the same basket
+the moment the customer agrees.
+
+Quotes number themselves from a **separate counter** to real sales — `PRO-A7F2-0007` against
+`A7F2-0042` — and that separation is the whole point. Receipt numbers are the shop's sequential
+record of money taken. If printing a quote consumed one, every quote that was never taken up would
+leave a hole in that sequence that nobody could account for later, and a run of quotes on a slow
+afternoon would look like a run of missing sales. Both counters are device-scoped and kept locally
+(`nextProformaNumber()` in `frontend/src/db/dexie.ts`), so two tills quoting different customers
+offline can never issue the same reference and neither has to reach the server to hand one out.
+
+A quote is honoured for 7 days (`PROFORMA_VALID_DAYS` in `frontend/src/lib/receipt.ts`) — prices
+and stock move, and a quote cannot bind the shop forever. The printed sheet and the shared text
+both show that expiry date, drop the payment and change lines entirely, and carry a disclaimer
+that this is a quote and not a proof of payment. The disclaimer is on the document rather than on
+the screen around it: once the paper leaves the shop, it has to stay impossible to mistake for a
+receipt.
+
 ## Data integrity
 
 Historical sales are immutable. Each line item stores the product **name, unit price and cost
@@ -186,6 +257,32 @@ low stock. Profit is revenue minus cost of goods computed from the cost snapshot
 
 Edit anything in Admin → Products. Sellers' devices pick up changes on their next sync (within
 30s while online). No redeploy needed — it's all in the database.
+
+## Languages
+
+Five: English, French, Cameroonian Pidgin (Kamtok), Bamiléké Fe'efe'e and Fulfulde. A device uses
+the language stored on it if one has ever been chosen, and otherwise reads the browser — any
+`fr-*` locale gets French, everything else falls to English. Cameroon is francophone-majority, so
+that default matters more than it looks: an English-only till is a real barrier on a shop floor.
+The choice is per device rather than per store — one shop can easily have a francophone seller on
+the till and an anglophone owner in the back office — and it is made from the language row on the
+sign-in screen or in Admin → Settings, then kept in `localStorage`. Dates and money follow it,
+`en-GB` for English and `fr-CM` for the rest.
+
+`frontend/src/lib/locales/en.ts` is the source of truth. The other four are declared
+`Record<keyof typeof en, string>`, so a dictionary that is missing a key **does not compile** — a
+half-translated locale cannot be merged by accident. At runtime a lookup still falls back to
+English and then to the key itself, so a bad string shows up as odd text rather than crashing a
+till mid-sale.
+
+To add or fix a string, add the key to `en.ts` first, then to `fr.ts`, `pcm.ts`, `nuf.ts` and
+`fub.ts`. Keys are named `area.thing`, and `{name}` placeholders are substituted at call time, so
+they have to survive translation intact.
+
+One trap, and it bites hardest in French: **values are single-quoted, so a value containing an
+apostrophe must be written in double quotes or escaped.** Write `'common.today': "Aujourd'hui"`,
+not `'common.today': 'Aujourd'hui'` — the second ends the string early and breaks the build. The
+existing files use double quotes for this throughout; follow them.
 
 ## Multi-store later
 
