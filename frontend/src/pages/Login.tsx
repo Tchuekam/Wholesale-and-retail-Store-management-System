@@ -1,11 +1,140 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate, Navigate } from 'react-router-dom';
-import { Store, Loader2, WifiOff, Eye, EyeOff, AlertCircle } from 'lucide-react';
+import { Store, Loader2, WifiOff, Eye, EyeOff, AlertCircle, Server, Check } from 'lucide-react';
 import { useAuth, ApiError, offlineAccountEmail } from '../lib/auth';
 import { useT } from '../lib/i18n';
+import {
+  getSavedServerUrl,
+  isNativeApp,
+  needsServerUrl,
+  normalizeServerUrl,
+  setServerUrl,
+  testServerUrl,
+} from '../lib/serverUrl';
 import { useConfirm } from '../components/ui/ConfirmDialog';
 import { LanguageToggle } from '../components/LanguageCard';
 import { CanvasField } from '../components/ui/Surface';
+
+/**
+ * Points the app at a server. Only reachable before sign-in, because a device
+ * that cannot reach a server cannot get any further than this screen — and a
+ * seller who has signed in must never be able to move the till to a different
+ * shop's data by accident.
+ */
+function ServerAddressField() {
+  const t = useT();
+  const saved = getSavedServerUrl();
+  const [open, setOpen] = useState(() => needsServerUrl());
+  const [value, setValue] = useState(saved ?? '');
+  const [state, setState] = useState<'idle' | 'testing' | 'ok' | 'unreachable' | 'invalid'>('idle');
+  const [current, setCurrent] = useState(saved);
+
+  async function save() {
+    const base = normalizeServerUrl(value);
+    if (!base) {
+      setState('invalid');
+      return;
+    }
+    setState('testing');
+    const reachable = await testServerUrl(base);
+    if (!reachable) {
+      // Not saved: an address nothing answers on would only turn every later
+      // failure into a mystery.
+      setState('unreachable');
+      return;
+    }
+    setServerUrl(base);
+    setCurrent(base);
+    setValue(base);
+    setState('ok');
+  }
+
+  function reset() {
+    setServerUrl(null);
+    setCurrent(null);
+    setValue('');
+    setState('idle');
+  }
+
+  if (!open) {
+    return (
+      <div className="text-center mt-4">
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-400 underline underline-offset-4
+                     decoration-ink-300 min-h-[44px] px-4 transition hover:text-royal-600"
+        >
+          <Server size={13} />
+          {current ? t('server.using', { url: current }) : t('server.title')}
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="glass-panel mt-4 p-5 space-y-3">
+      <div className="flex items-center gap-2">
+        <Server size={15} className="text-ink-400 shrink-0" />
+        <span className="label mb-0">{t('server.title')}</span>
+      </div>
+
+      <p className="text-xs leading-relaxed text-ink-500">
+        {needsServerUrl() && !current ? t('server.needed') : t('server.hint')}
+      </p>
+
+      <input
+        type="url"
+        inputMode="url"
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
+        className="input"
+        value={value}
+        onChange={(e) => {
+          setValue(e.target.value);
+          setState('idle');
+        }}
+        placeholder={t('server.placeholder')}
+      />
+
+      {state === 'ok' && (
+        <p className="flex items-center gap-1.5 text-xs font-medium text-success">
+          <Check size={14} className="shrink-0" />
+          {t('server.reachable')}
+        </p>
+      )}
+      {(state === 'unreachable' || state === 'invalid') && (
+        <p className="flex items-start gap-1.5 text-xs font-medium text-danger">
+          <AlertCircle size={14} className="mt-px shrink-0" />
+          {t(state === 'invalid' ? 'server.invalid' : 'server.unreachable')}
+        </p>
+      )}
+
+      <div className="flex flex-wrap gap-2 pt-1">
+        <button
+          type="button"
+          onClick={save}
+          disabled={state === 'testing' || !value.trim()}
+          className="btn-secondary min-h-[44px] rounded-xl text-sm flex-1"
+        >
+          {state === 'testing' && <Loader2 size={14} className="animate-spin" />}
+          {state === 'testing' ? t('server.testing') : t('server.test')}
+        </button>
+        {current && (
+          <button
+            type="button"
+            onClick={reset}
+            className="text-xs font-medium text-ink-400 underline underline-offset-4 decoration-ink-300
+                       min-h-[44px] px-3 transition hover:text-royal-600"
+          >
+            {t('server.reset')}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export default function Login() {
   const { user, login, forgetDevice } = useAuth();
@@ -19,6 +148,7 @@ export default function Login() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [online, setOnline] = useState(navigator.onLine);
+  const [showServerField] = useState(() => isNativeApp() || getSavedServerUrl() !== null);
 
   // Prefill the account this device already knows, so an offline seller only
   // has to type a password.
@@ -147,6 +277,11 @@ export default function Login() {
             {loading ? t('auth.signingIn') : t('auth.signIn')}
           </button>
         </form>
+
+        {/* Only the app build can be pointed at the wrong place: on the web the
+            API is always same-origin. Hidden on the web unless somebody has
+            already set an override and might need to clear it. */}
+        {showServerField && <ServerAddressField />}
 
         <p className="text-center text-xs leading-relaxed text-ink-400 mt-6 px-6">{t('auth.keepsSelling')}</p>
 

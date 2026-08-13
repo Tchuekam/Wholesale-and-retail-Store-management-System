@@ -1,0 +1,117 @@
+/**
+ * Where the API lives.
+ *
+ * On the web the answer is trivial: nginx proxies `/api` on the same domain, so
+ * a relative path is correct and needs no configuration.
+ *
+ * In the Android app there is no same domain. The bundled assets are served by
+ * the WebView from its own origin, so `/api` points at the app itself and finds
+ * nothing. The APK therefore has to be told the absolute address of the shop's
+ * server — and it has to be told at runtime, not at build time, or every shop
+ * (and every server move) would need its own rebuild of the same app.
+ *
+ * Resolution order:
+ *   1. an address saved on this device, entered on the sign-in screen
+ *   2. VITE_API_URL, if one was compiled in
+ *   3. `/api`, the same-origin web default
+ */
+
+const STORAGE_KEY = 'api_base_url';
+
+/** Compiled-in default. Empty on a normal build. */
+const BUILD_DEFAULT = (import.meta.env.VITE_API_URL as string | undefined)?.trim() || '';
+
+/** Running inside the Android/iOS shell rather than a browser tab. */
+export function isNativeApp(): boolean {
+  return Boolean((window as any).Capacitor?.isNativePlatform?.());
+}
+
+/**
+ * Turn what a shopkeeper actually types into a usable base URL.
+ *
+ * `myshop.up.railway.app` → `https://myshop.up.railway.app/api`
+ * `192.168.1.50:4000`     → `http://192.168.1.50:4000/api`   (a LAN box has no certificate)
+ *
+ * Returns null if it cannot be made into a URL at all, so the caller can say so
+ * rather than saving something that will only fail later at sign-in.
+ */
+export function normalizeServerUrl(raw: string): string | null {
+  let text = raw.trim();
+  if (!text) return null;
+
+  if (!/^https?:\/\//i.test(text)) {
+    // A bare host on the local network is almost never on HTTPS; anything with a
+    // dotted public name almost always is.
+    const looksLocal = /^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(text);
+    text = (looksLocal ? 'http://' : 'https://') + text;
+  }
+
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (!url.hostname) return null;
+
+  let path = url.pathname.replace(/\/+$/, '');
+  // `/api` is a detail of this backend, not something a shopkeeper should have to
+  // know — add it unless they already did.
+  if (!/\/api$/i.test(path)) path = `${path}/api`;
+
+  return `${url.origin}${path}`;
+}
+
+/** The address the app should call right now. */
+export function getApiBase(): string {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved) return saved;
+  } catch {
+    // Private-mode storage failures must not take the app down.
+  }
+  return BUILD_DEFAULT || '/api';
+}
+
+/** The saved override, or null when the app is running on its default. */
+export function getSavedServerUrl(): string | null {
+  try {
+    return localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/** Save a normalized base URL, or pass null to fall back to the default. */
+export function setServerUrl(base: string | null) {
+  try {
+    if (base) localStorage.setItem(STORAGE_KEY, base);
+    else localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Ignore — the app still works for this session.
+  }
+}
+
+/**
+ * True when the app cannot possibly reach a server until someone types an
+ * address: a native build with nothing saved and nothing compiled in. The
+ * sign-in screen opens the server field for them rather than letting them fail
+ * a login first and guess why.
+ */
+export function needsServerUrl(): boolean {
+  return isNativeApp() && !getSavedServerUrl() && !BUILD_DEFAULT;
+}
+
+/** Does a server actually answer at this address? Used by "Test connection". */
+export async function testServerUrl(base: string, timeoutMs = 8000): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${base}/health`, { method: 'GET', signal: controller.signal, cache: 'no-store' });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}

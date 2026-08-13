@@ -9,6 +9,7 @@ import { startAutoSync, stopAutoSync } from './lib/sync';
 import { setCurrency, setLocale } from './lib/format';
 
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { UpdateBanner } from './components/UpdateBanner';
 
 import Login from './pages/Login';
 import AdminLayout from './pages/admin/AdminLayout';
@@ -119,6 +120,9 @@ export default function App() {
                 <Route path="/" element={<HomeRedirect />} />
                 <Route path="*" element={<HomeRedirect />} />
               </Routes>
+              {/* Outside Routes: a published update is worth knowing about on
+                  any screen, including the sign-in one. */}
+              <UpdateBanner />
             </BrowserRouter>
           </AuthProvider>
         </ConfirmProvider>

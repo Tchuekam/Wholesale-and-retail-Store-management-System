@@ -2,7 +2,9 @@
 // backend, so no build-time config is needed. For local dev against a backend on
 // another port, set VITE_API_URL in a .env file, e.g.
 //   VITE_API_URL=http://localhost:4000/api
-const API_BASE = import.meta.env.VITE_API_URL || '/api';
+// In the Android app there is no same domain to proxy from, so the base URL is
+// resolved per request from the address saved on the device. See lib/serverUrl.ts.
+import { getApiBase } from './serverUrl';
 
 /** Requests must fail fast — a till waiting on a hung socket looks broken. */
 const DEFAULT_TIMEOUT = 15_000;
@@ -48,7 +50,7 @@ async function request<T>(path: string, options: RequestInit & { timeout?: numbe
 
   let res: Response;
   try {
-    res = await fetch(`${API_BASE}${path}`, {
+    res = await fetch(`${getApiBase()}${path}`, {
       ...init,
       signal: controller.signal,
       headers: {
@@ -104,7 +106,7 @@ export async function isServerReachable(): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT);
   try {
-    const res = await fetch(`${API_BASE}/health`, { method: 'GET', signal: controller.signal, cache: 'no-store' });
+    const res = await fetch(`${getApiBase()}/health`, { method: 'GET', signal: controller.signal, cache: 'no-store' });
     return res.ok;
   } catch {
     return false;

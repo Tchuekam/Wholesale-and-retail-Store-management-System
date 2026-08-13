@@ -34,7 +34,7 @@ export const fr: Record<keyof typeof en, string> = {
   'common.manage': 'Gérer',
 
   // --- Auth ---
-  'auth.title': 'Supermarché POS',
+  'auth.title': 'MAGIDA',
   'auth.subtitle': 'Connectez-vous au compte de votre magasin',
   'auth.email': 'E-mail',
   'auth.password': 'Mot de passe',
@@ -52,6 +52,17 @@ export const fr: Record<keyof typeof en, string> = {
     "La connexion hors ligne cessera de fonctionner sur cet appareil jusqu'à une nouvelle connexion en ligne. Les ventes non synchronisées sont conservées.",
   'auth.forgetConfirm': 'Oublier',
   'auth.genericError': 'Connexion impossible. Veuillez réessayer.',
+  'server.title': 'Adresse du serveur',
+  'server.hint': "L'adresse web du serveur de votre magasin. Demandez à votre administrateur en cas de doute.",
+  'server.needed': "Cette application ne sait pas encore quel serveur utiliser. Saisissez l'adresse pour vous connecter.",
+  'server.placeholder': 'votre-magasin.up.railway.app',
+  'server.test': 'Tester la connexion',
+  'server.testing': 'Test en cours…',
+  'server.reachable': 'Le serveur a répondu. Adresse enregistrée.',
+  'server.unreachable': "Aucun serveur n'a répondu à cette adresse.",
+  'server.invalid': "Cette adresse web n'est pas valide.",
+  'server.using': 'Utilise {url}',
+  'server.reset': 'Utiliser le serveur par défaut',
 
   // --- Navigation ---
   'nav.dashboard': 'Tableau de bord',
@@ -67,6 +78,11 @@ export const fr: Record<keyof typeof en, string> = {
   'nav.pointOfSale': 'Caisse',
 
   // --- Sync ---
+  'update.available': 'MAGIDA {version} est disponible',
+  'update.hint': "Téléchargez, puis ouvrez le fichier pour l'installer",
+  'update.download': 'Mettre à jour',
+  'update.dismiss': 'Plus tard',
+
   'sync.offline': 'Hors ligne',
   'sync.syncing': 'Synchronisation…',
   'sync.pending': 'en attente',

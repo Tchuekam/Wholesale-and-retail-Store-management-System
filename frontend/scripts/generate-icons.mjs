@@ -9,7 +9,7 @@
  *   node scripts/generate-icons.mjs
  */
 import { deflateSync } from 'node:zlib';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,11 +36,15 @@ function blend(dst, src, alpha) {
 
 /**
  * Icon geometry in the 64×64 space of favicon.svg, scaled to `size`.
- * `padding` insets the artwork so Android's maskable crop cannot clip it.
+ *
+ * `maskable` insets the artwork so Android's maskable crop cannot clip it.
+ * `foreground` draws the mark alone on transparency for an Android adaptive
+ * icon, whose background is a flat colour layer underneath — inset far enough
+ * that the launcher's circle/squircle crop still leaves the bag whole.
  */
-function drawIcon(size, { maskable = false } = {}) {
+function drawIcon(size, { maskable = false, foreground = false } = {}) {
   const pixels = Buffer.alloc(size * size * 4);
-  const inset = maskable ? size * 0.1 : 0;
+  const inset = foreground ? size * 0.26 : maskable ? size * 0.1 : 0;
   const art = size - inset * 2;
   const u = art / 64; // one SVG unit in device pixels
   const ox = inset;
@@ -92,12 +96,27 @@ function drawIcon(size, { maskable = false } = {}) {
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const i = (y * size + x) * 4;
+      const mark = Math.max(coverage(x, y, bagBody), coverage(x, y, handle));
+      const dots = Math.max(coverage(x, y, dotLeft), coverage(x, y, dotRight));
+
+      if (foreground) {
+        const alpha = Math.max(mark, dots);
+        if (alpha <= 0) continue;
+        const rgb = [...PAPER];
+        blend(rgb, AMBER, dots);
+        pixels[i] = rgb[0];
+        pixels[i + 1] = rgb[1];
+        pixels[i + 2] = rgb[2];
+        pixels[i + 3] = Math.round(alpha * 255);
+        continue;
+      }
+
       const bg = coverage(x, y, roundedRect);
       if (bg <= 0) continue;
 
       const rgb = [...GREEN];
-      blend(rgb, PAPER, Math.max(coverage(x, y, bagBody), coverage(x, y, handle)));
-      blend(rgb, AMBER, Math.max(coverage(x, y, dotLeft), coverage(x, y, dotRight)));
+      blend(rgb, PAPER, mark);
+      blend(rgb, AMBER, dots);
 
       pixels[i] = rgb[0];
       pixels[i + 1] = rgb[1];
@@ -165,4 +184,49 @@ mkdirSync(OUT_DIR, { recursive: true });
 for (const { file, size, maskable } of TARGETS) {
   writeFileSync(join(OUT_DIR, file), encodePng(size, drawIcon(size, { maskable })));
   console.log(`wrote public/${file} (${size}×${size})`);
+}
+
+/* --- Android launcher icons --- */
+
+// The APK ships its own launcher icons; the web manifest's are not used there.
+// Densities are the standard mdpi→xxxhdpi ladder: 48dp for the legacy icon,
+// 108dp for the adaptive icon's foreground layer.
+const ANDROID_RES = join(dirname(fileURLToPath(import.meta.url)), '..', 'android', 'app', 'src', 'main', 'res');
+const DENSITIES = [
+  { dir: 'mipmap-mdpi', scale: 1 },
+  { dir: 'mipmap-hdpi', scale: 1.5 },
+  { dir: 'mipmap-xhdpi', scale: 2 },
+  { dir: 'mipmap-xxhdpi', scale: 3 },
+  { dir: 'mipmap-xxxhdpi', scale: 4 },
+];
+
+if (existsSync(ANDROID_RES)) {
+  for (const { dir, scale } of DENSITIES) {
+    const out = join(ANDROID_RES, dir);
+    mkdirSync(out, { recursive: true });
+
+    const legacy = Math.round(48 * scale);
+    const png = encodePng(legacy, drawIcon(legacy));
+    writeFileSync(join(out, 'ic_launcher.png'), png);
+    // Round-icon launchers get the same art: the mark is already centred inside
+    // its own rounded plate, so a circular crop takes nothing off it.
+    writeFileSync(join(out, 'ic_launcher_round.png'), png);
+
+    const adaptive = Math.round(108 * scale);
+    writeFileSync(
+      join(out, 'ic_launcher_foreground.png'),
+      encodePng(adaptive, drawIcon(adaptive, { foreground: true }))
+    );
+    console.log(`wrote android ${dir} (${legacy}px legacy, ${adaptive}px foreground)`);
+  }
+
+  // The layer under the foreground — the brand green, not Capacitor's white.
+  const bgColor = `#${GREEN.map((c) => c.toString(16).padStart(2, '0')).join('')}`.toUpperCase();
+  writeFileSync(
+    join(ANDROID_RES, 'values', 'ic_launcher_background.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">${bgColor}</color>\n</resources>\n`
+  );
+  console.log(`wrote android ic_launcher_background ${bgColor}`);
+} else {
+  console.log('android/ not present — skipped launcher icons (run `npx cap add android` first)');
 }

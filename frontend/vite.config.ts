@@ -1,17 +1,26 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
+import { readFileSync } from 'node:fs';
+
+// package.json is the single place a release number is written down. The Android
+// versionName/versionCode are derived from it by scripts/sync-version.mjs, and
+// the running app compares this against the manifest on tchuekam.com.
+const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
 export default defineConfig({
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
+  },
   plugins: [
     react(),
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.svg', 'apple-touch-icon.png'],
       manifest: {
-        name: 'Supermarket POS',
-        short_name: 'MarketPOS',
-        description: 'Offline-first supermarket management & point of sale',
+        name: 'MAGIDA',
+        short_name: 'MAGIDA',
+        description: 'MAGIDA — offline-first supermarket management & point of sale',
         theme_color: '#1B4332',
         background_color: '#FAF9F6',
         display: 'standalone',

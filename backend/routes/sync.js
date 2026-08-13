@@ -226,9 +226,15 @@ router.get('/catalog', requireAuth, async (req, res) => {
       [req.user.store_id]
     ),
     pool.query(`SELECT id, name FROM categories WHERE store_id = $1 ORDER BY name ASC`, [req.user.store_id]),
-    pool.query(`SELECT id, name, address, phone, email, currency, receipt_footer FROM stores WHERE id = $1`, [
-      req.user.store_id,
-    ]),
+    // Every column the login response returns, because the client caches this
+    // over the profile saved at sign-in. Drop one here and the device loses it
+    // 30 seconds after signing in — momo_number/om_number going missing takes
+    // the Mobile Money sheet down with them.
+    pool.query(
+      `SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url
+       FROM stores WHERE id = $1`,
+      [req.user.store_id]
+    ),
     pool.query(`SELECT id, name, role, active, max_discount_percent FROM users WHERE id = $1`, [req.user.id]),
   ]);
 

@@ -1,8 +1,13 @@
-# Supermarket Management System
+# MAGIDA — Supermarket Management System
 
-Offline-first supermarket POS + admin panel, installable as a PWA on phone, tablet, laptop
-and desktop. React/Vite/TS/Tailwind + Dexie frontend, Node/Express + PostgreSQL backend,
-nginx serving the built `dist`.
+Offline-first supermarket POS + admin panel, installable as an Android app and as a PWA on
+phone, tablet, laptop and desktop. React/Vite/TS/Tailwind + Dexie frontend, Node/Express +
+PostgreSQL backend.
+
+The Android app is `com.tchuekam.magida`, published from
+[tchuekam.com](https://tchuekam.com). The PostgreSQL database, its tables and the
+`supermarket` database name are **not** part of the rebrand — renaming those would break
+every existing install for no visible gain.
 
 - **Sellers** run the till: scan or search products, build a cart, take payment, print a receipt —
   or print a quote and sell nothing.
@@ -75,13 +80,80 @@ npm install
 npm run build      # outputs to frontend/dist
 ```
 
-For local development against a backend on another port, create `frontend/.env.local` with
-`VITE_API_URL=http://localhost:4000/api`. It is gitignored and must not exist on the server.
+`VITE_API_URL` is only needed when the API is somewhere the app cannot reach at `/api` on its
+own origin — during development against a mock, say. `frontend/.env.local` holds that override,
+is gitignored, and is currently **commented out on purpose**: the shop server serves this app
+and the API from one port, so the default is the correct setting and a build made on the counter
+machine is safe to deploy as-is. A stale value here is a live hazard — it gets compiled into
+`dist` and points the shop's till at a dead address — so comment it back before building for real.
 
 App icons are generated, not hand-drawn — `node scripts/generate-icons.mjs` re-rasterises
 `public/*.png` from the mark in `public/favicon.svg`.
 
-## 4. nginx
+## 4. Running it on one machine, with no internet
+
+A shop does not need a hosting account. One computer on the shop's counter runs
+PostgreSQL and the API, the phones reach it over the shop's own wifi, and there is no
+domain, no monthly bill and nothing to renew. This is the deployment that is actually
+set up on the counter machine; sections 5 and 6 describe the internet-facing
+alternative instead.
+
+The backend serves the built frontend itself when `frontend/dist` sits next to it, so
+`node server.js` **is** the whole system — app and API on one port, and no nginx to
+install or keep alive. Set `SERVE_STATIC=false` to turn that off where nginx does the job.
+
+```
+C:\Users\Rostand\supermarket-server\
+  pgsql\                  PostgreSQL 16.4, unpacked from the binaries zip (no installer,
+                          so no administrator rights were needed)
+  data\                   the database itself — this folder IS the shop's records
+  logs\                   postgres.log and server.log
+  start-shop-server.cmd   starts Postgres, then the API, and restarts the API if it dies
+  start-hidden.vbs        the same thing with no console window; the Startup shortcut
+                          points here
+  stop-shop-server.cmd    stops both
+  check-shop-server.cmd   is it up, and what address do the phones need today?
+```
+
+Postgres listens on **5433** and on `localhost` only. Phones talk to the API, never to
+the database, so the database port has no reason to face the wifi.
+
+A shortcut in the Startup folder runs `start-hidden.vbs` at logon: switch the computer on
+and the shop is trading. Nothing needs to be clicked.
+
+### What staff type into the phone app
+
+The address is the counter machine's wifi address with the API port, e.g.
+`172.168.81.237:4000`, entered once per phone on the sign-in screen (section 7).
+
+That address comes from the router by DHCP and **can change when the router restarts** —
+which is the one thing about this setup that will ever need attention. Two ways to stop
+that from being a problem, in order of preference: give the counter machine a fixed
+address in the router's admin page (usually "DHCP reservation" against the machine's MAC),
+or just run `check-shop-server.cmd`, read the new address off it and retype it on the
+phones. Sales already on a phone are never at risk either way — they stay queued on the
+device and sync when it finds the server again.
+
+### Windows Firewall
+
+Windows blocks incoming connections by default, so the phones cannot reach port 4000 until
+one rule is added. This is the **only** step that needs an administrator, and it is once:
+
+```powershell
+New-NetFirewallRule -DisplayName "Supermarket POS API" -Direction Inbound -Protocol TCP -LocalPort 4000 -Action Allow -Profile Any
+```
+
+### Backups
+
+`data\` is the shop's entire trading history and it is on one disk. Copy it somewhere else
+regularly — a dump is the safe way to do that while the server is running:
+
+```powershell
+$env:PGPASSWORD='<the password in backend\.env>'
+C:\Users\Rostand\supermarket-server\pgsql\bin\pg_dump.exe -U postgres -h 127.0.0.1 -p 5433 supermarket > backup.sql
+```
+
+## 5. nginx
 
 ```nginx
 server {
@@ -112,13 +184,129 @@ sudo certbot --nginx -d yourstore.example.com
 **HTTPS is not optional.** The service worker, install-to-homescreen and offline sign-in
 (which uses WebCrypto) all require a secure context. Only `localhost` is exempt.
 
-## 5. deploy.sh
+## 6. deploy.sh
 
 ```bash
 cd /var/www/supermarket && ./deploy.sh
 ```
 
-## 6. Mobile Money numbers
+## 7. Android app (APK)
+
+The same frontend also ships as an installable Android app, wrapped with Capacitor.
+It is the identical build — same offline queue, same receipts, same five languages — so
+nothing below changes how the app behaves, only how it gets onto a phone.
+
+```bash
+cd frontend
+npm run apk
+```
+
+The signed APK lands at `frontend/android/app/build/outputs/apk/release/app-release.apk`.
+Share that file directly; the phone needs "install from unknown sources" allowed once.
+
+Requirements: a JDK 17+ and the Android SDK (`compileSdk 34`). Point `android/local.properties`
+at the SDK (`sdk.dir=...`) and set `JAVA_HOME`. `npm run apk` runs the mobile build, copies it
+into the Android project and calls Gradle; `npm run sync:android` does everything but the Gradle
+step, which is what you want when opening the project in Android Studio instead.
+
+### The server address
+
+**This is the one thing the APK needs that the website does not.** On the web the app calls
+`/api` on its own domain and nginx proxies it. An APK has no domain of its own — its assets are
+served by the WebView — so `/api` would point back at the app itself and find nothing.
+
+So the app asks. On first launch the sign-in screen shows a **Server address** field: type
+`your-shop.up.railway.app` or `192.168.1.50:4000`, press **Test connection**, and the address is
+verified against `/api/health` before it is saved. It is only accepted if a server actually
+answers — an address that is merely plausible would turn every later failure into a mystery.
+The scheme and the `/api` suffix are filled in for you, and a bare LAN IP is assumed to be plain
+HTTP because a box on the shop's wifi has no certificate.
+
+The address is stored per device and can be changed from the same screen. That is deliberate:
+one APK works for any shop and any server move, with no rebuild. The field is only reachable
+before sign-in, so a seller cannot point a live till at another shop's data mid-shift.
+
+To ship an APK that already knows its server, put the address in `frontend/.env.mobile`:
+
+```
+VITE_API_URL=https://your-shop.up.railway.app/api
+```
+
+Staff can still override it. Note that `.env.mobile` deliberately outranks `.env.local`, so a
+developer's local mock API can never be compiled into an APK that gets shared around.
+
+### Backend requirements for the app
+
+- **CORS.** The app's origin is `https://localhost`. Either leave `CORS_ORIGIN` unset (allow all)
+  or include `https://localhost` in the list, or every request from the APK is blocked.
+- **HTTPS wherever there is a domain.** The app allows plain HTTP so a shop can run a server on
+  its own wifi with no certificate, which is a real deployment here. Over the public internet
+  that would put a JWT on the wire in clear text — use HTTPS for anything not on the local network.
+
+### Signing
+
+Release APKs are signed with a key described by `frontend/android/keystore.properties`, which is
+gitignored, as is the `.jks` it points at. **Back up both.** Android will not accept an update
+signed by a different key — losing the keystore means every future version installs as a separate
+app and existing installs are stranded. Without the properties file the build still succeeds and
+produces an unsigned APK, so a fresh clone is not blocked.
+
+Launcher icons are generated with everything else: `node scripts/generate-icons.mjs` writes the
+web PNGs *and* the Android mipmaps, including the adaptive-icon foreground layer.
+
+### Releasing a new version
+
+**`frontend/package.json`'s `version` is the only release number written by hand.** Android's
+`versionName` and `versionCode` are derived from it by `scripts/sync-version.mjs`, which runs
+as part of every build, and the running app compares the same number against what is published.
+Three numbers kept in step by hand would be three chances to ship an "update" that Android
+silently refuses to install because `versionCode` did not go up.
+
+`versionCode` is computed as `major*10000 + minor*100 + patch`, so 1.2.3 becomes 10203. Minor and
+patch must stay under 100 or that ordering breaks; the script refuses the build rather than
+letting it through.
+
+```bash
+# 1. bump "version" in frontend/package.json, then:
+cd frontend
+npm run release
+```
+
+`npm run release` builds the signed APK and stages it into the website checkout — by default
+`../../../GIANTEMPIRE`, override with `--site`. It writes three files into
+`static/downloads/magida/`: the versioned `MAGIDA-<version>.apk`, a stable `MAGIDA-latest.apk`
+for the download page, and `latest.json`. Nothing is deployed; committing and pushing the website
+repo is what publishes it, so a release is an ordinary diff you can read first.
+
+**The download URL cannot be changed once an APK is out.** Installed apps poll the exact path
+compiled into them, so moving it would strand every shop that does not manually reinstall — they
+would simply never be offered another update. It lives under `/downloads/`, beside the desktop
+installers and clear of the `/magida` page route.
+
+`latest.json` is written **last**, after the APK is in place. Publishing a version number that
+points at a file which is not uploaded yet would put every installed app into a download loop
+against a 404.
+
+### How shops get the update
+
+`src/lib/appUpdate.ts` fetches `https://tchuekam.com/downloads/magida/latest.json` and compares it with the
+version compiled into the build. If the published one is newer, a strip appears at the bottom of
+the screen offering the download; Android then runs its own installer.
+
+The rules it follows are all about not being a nuisance on a till:
+
+- **Android only.** The web app is registered with `autoUpdate`, so a browser tab already has the
+  current build. Only the sideloaded APK is stranded.
+- **Never blocks.** Every failure — offline, DNS down, malformed JSON — resolves to "no update",
+  because a till that cannot reach tchuekam.com is a normal Tuesday.
+- **Never nags.** Checked at most once every six hours, 15 seconds after boot rather than on the
+  critical path, and one dismissal silences that version permanently.
+- **Never lies.** A sideloaded app cannot install silently, so the button says Download, not Install.
+
+Updates install over the existing app and keep its data **only if signed with the same keystore**
+— see the warning above.
+
+## 8. Mobile Money numbers
 
 One setup step lives in the app rather than on the server. Before the first MoMo or Orange Money
 sale, an admin must enter the shop's two merchant numbers in **Settings → Store**; they are stored

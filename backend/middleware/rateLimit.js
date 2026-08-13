@@ -1,21 +1,19 @@
 /**
  * In-memory sliding window rate-limiter middleware (zero extra npm dependencies).
  * Protects auth endpoints against brute-force password guessing and CPU exhaustion attacks.
+ *
+ * Plain CommonJS: this file is loaded by Node directly, never compiled, so it
+ * must not carry type annotations.
  */
 
-interface RateLimitStore {
-  [ip: string]: {
-    count: number;
-    resetTime: number;
-  };
-}
-
-function createRateLimiter(options: { windowMs: number; max: number; message?: string }) {
+function createRateLimiter(options) {
   const { windowMs, max, message = 'Too many requests. Please try again later.' } = options;
-  const store: RateLimitStore = {};
+  /** @type {Record<string, { count: number, resetTime: number }>} */
+  const store = {};
 
-  // Periodically clean up expired entries every 10 minutes
-  setInterval(() => {
+  // Periodically clean up expired entries every 10 minutes. Unref'd so a stray
+  // timer can never hold the process open on shutdown.
+  const sweep = setInterval(() => {
     const now = Date.now();
     for (const ip in store) {
       if (store[ip].resetTime < now) {
@@ -23,8 +21,9 @@ function createRateLimiter(options: { windowMs: number; max: number; message?: s
       }
     }
   }, 10 * 60 * 1000);
+  if (typeof sweep.unref === 'function') sweep.unref();
 
-  return (req: any, res: any, next: any) => {
+  return (req, res, next) => {
     const ip = req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown-ip';
     const now = Date.now();
 
@@ -52,7 +51,7 @@ function createRateLimiter(options: { windowMs: number; max: number; message?: s
 const loginRateLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
   max: 10,
-  message: 'Trop de tentatives de connexion. Veuillez réessayer dans 15 minutes.',
+  message: 'Too many sign-in attempts. Please try again in 15 minutes.',
 });
 
 module.exports = {

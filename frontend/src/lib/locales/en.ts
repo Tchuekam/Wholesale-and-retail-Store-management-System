@@ -33,7 +33,7 @@ export const en = {
   'common.manage': 'Manage',
 
   // --- Auth ---
-  'auth.title': 'Supermarket POS',
+  'auth.title': 'MAGIDA',
   'auth.subtitle': 'Sign in to your store account',
   'auth.email': 'Email',
   'auth.password': 'Password',
@@ -50,6 +50,17 @@ export const en = {
     'Offline sign-in stops working on this device until someone signs in online again. Any unsynced sales are kept.',
   'auth.forgetConfirm': 'Forget',
   'auth.genericError': 'Could not sign in. Please try again.',
+  'server.title': 'Server address',
+  'server.hint': "The web address of your shop's server. Ask your administrator if you are not sure.",
+  'server.needed': 'This app does not know which server to use yet. Enter the address to sign in.',
+  'server.placeholder': 'your-shop.up.railway.app',
+  'server.test': 'Test connection',
+  'server.testing': 'Testing…',
+  'server.reachable': 'Server answered. Address saved.',
+  'server.unreachable': 'No server answered at that address.',
+  'server.invalid': 'That is not a valid web address.',
+  'server.using': 'Using {url}',
+  'server.reset': 'Use the default server',
 
   // --- Navigation ---
   'nav.dashboard': 'Dashboard',
@@ -73,6 +84,12 @@ export const en = {
   'sync.pendingHint': 'Sales waiting to reach the server. Tap to try now.',
   'sync.lastSynced': 'Last synced {time}',
   'sync.upToDate': 'Up to date',
+
+  // --- App updates (Android only; the web app updates itself) ---
+  'update.available': 'MAGIDA {version} is available',
+  'update.hint': 'Download, then open the file to install',
+  'update.download': 'Update',
+  'update.dismiss': 'Not now',
 
   // --- POS ---
   'pos.searchPlaceholder': 'Scan barcode or search…',

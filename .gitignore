@@ -9,3 +9,18 @@ dev-dist/
 
 # TypeScript incremental build state
 *.tsbuildinfo
+
+# Android app — signing material and machine-local build state.
+# The keystore and its password must never be committed: anyone holding them can
+# publish an update that Android accepts as this app.
+*.jks
+*.keystore
+keystore.properties
+local.properties
+.gradle/
+frontend/android/app/build/
+frontend/android/build/
+frontend/android/capacitor-cordova-android-plugins/
+frontend/android/app/src/main/assets/public/
+frontend/android/app/src/main/assets/capacitor.config.json
+frontend/android/app/src/main/assets/capacitor.plugins.json

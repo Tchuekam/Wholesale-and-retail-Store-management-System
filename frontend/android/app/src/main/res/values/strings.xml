@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">MAGIDA</string>
+    <string name="title_activity_main">MAGIDA</string>
+    <string name="package_name">com.tchuekam.magida</string>
+    <string name="custom_url_scheme">com.tchuekam.magida</string>
+</resources>
