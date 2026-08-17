@@ -1,12 +1,44 @@
 import React, { useEffect, useState } from 'react';
-import { Store, KeyRound, Loader2, Save, Printer, Globe } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import {
+  Store,
+  KeyRound,
+  Loader2,
+  Save,
+  Printer,
+  Globe,
+  User,
+  ShieldCheck,
+  Shield,
+  Wifi,
+  Smartphone,
+  RefreshCw,
+  LogOut,
+  CheckCircle2,
+  Lock,
+  ArrowRight,
+  Eye,
+  EyeOff,
+  Sparkles,
+  AlertCircle,
+  ExternalLink,
+} from 'lucide-react';
 import { api } from '../../lib/api';
 import { useAuth, type StoreProfile } from '../../lib/auth';
 import { useToast } from '../../components/ui/Toast';
+import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { setCurrency } from '../../lib/format';
 import { ReceiptSheet } from '../../components/Receipt';
 import { LanguageCard } from '../../components/LanguageCard';
 import { ImageUploader } from '../../components/ImageUploader';
+import {
+  getApiBase,
+  getSavedServerUrl,
+  setServerUrl,
+  normalizeServerUrl,
+  testServerUrl,
+} from '../../lib/serverUrl';
+import { discoverLocalHubs } from '../../lib/discovery';
 import type { ReceiptData } from '../../lib/receipt';
 import { useT } from '../../lib/i18n';
 
@@ -31,25 +63,632 @@ const SAMPLE_RECEIPT: ReceiptData = {
 const CURRENCIES = ['XAF', 'XOF', 'NGN', 'GHS', 'USD', 'EUR'];
 
 export default function Settings() {
-  const { store, user, refreshStore } = useAuth();
+  const { store, user, refreshStore, claimAdminAccount, logout } = useAuth();
   const toast = useToast();
+  const confirm = useConfirm();
   const t = useT();
 
   return (
-    <div className="space-y-4 max-w-3xl">
+    <div className="space-y-4 max-w-3xl pb-16">
       <div>
         <h1 className="font-display font-extrabold text-xl sm:text-2xl">{t('settings.title')}</h1>
         <p className="text-xs text-ink/40 mt-0.5">{t('settings.subtitle')}</p>
       </div>
 
+      {/* 1. Admin Account & Optional Security Management */}
+      <AdminAccountSection
+        user={user}
+        claimAdminAccount={claimAdminAccount}
+        logout={logout}
+        refreshStore={refreshStore}
+        toast={toast}
+        confirm={confirm}
+      />
+
+      {/* 2. Device & Network Server Connection */}
+      <NetworkConnectionSection toast={toast} />
+
+      {/* 3. Language Selection */}
       <LanguageCard />
+
+      {/* 4. Store Details on Receipt */}
       <StoreForm store={store} onSaved={refreshStore} toast={toast} />
+
+      {/* 5. Live Receipt Preview */}
       <ReceiptPreview />
-      <PasswordForm toast={toast} userName={user?.name ?? ''} />
     </div>
   );
 }
 
+/* -------------------------------------------------------------------------- */
+/* 1. Admin Account & Security Management                                     */
+/* -------------------------------------------------------------------------- */
+
+function AdminAccountSection({
+  user,
+  claimAdminAccount,
+  logout,
+  refreshStore,
+  toast,
+  confirm,
+}: {
+  user: any;
+  claimAdminAccount: (data: { name: string; email?: string; password?: string; pin?: string }) => Promise<void>;
+  logout: () => void;
+  refreshStore: () => Promise<void>;
+  toast: ReturnType<typeof useToast>;
+  confirm: ReturnType<typeof useConfirm>;
+}) {
+  const t = useT();
+  const navigate = useNavigate();
+  const isGuest = Boolean(user?.is_guest);
+
+  // Form for Guest -> Admin Registration
+  const [adminName, setAdminName] = useState(user?.name === 'Administrateur' ? '' : user?.name || '');
+  const [adminEmail, setAdminEmail] = useState(user?.email === 'admin@store.local' ? '' : user?.email || '');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [pin, setPin] = useState('');
+  const [savingAccount, setSavingAccount] = useState(false);
+
+  // Form for Password change/set
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [repeatPassword, setRepeatPassword] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
+
+  // Form for PIN change/set
+  const [showPinModal, setShowPinModal] = useState(false);
+  const [customPin, setCustomPin] = useState('');
+  const [savingPin, setSavingPin] = useState(false);
+
+  async function handleClaimSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!adminName.trim()) {
+      toast.error('Veuillez renseigner le nom de l’administrateur.');
+      return;
+    }
+    if (password && password.length < 6) {
+      toast.error(t('settings.passwordTooShort'));
+      return;
+    }
+    setSavingAccount(true);
+    try {
+      await claimAdminAccount({
+        name: adminName.trim(),
+        email: adminEmail.trim() || undefined,
+        password: password.trim() || undefined,
+        pin: pin.trim() || undefined,
+      });
+      await refreshStore();
+      toast.success(t('settings.accountRegistered'));
+      setPassword('');
+      setPin('');
+    } catch (err: any) {
+      toast.error(err.message || 'Erreur lors de l’enregistrement du compte.');
+    } finally {
+      setSavingAccount(false);
+    }
+  }
+
+  async function handlePasswordUpdate(e: React.FormEvent) {
+    e.preventDefault();
+    if (newPassword.length < 6) {
+      toast.error(t('settings.passwordTooShort'));
+      return;
+    }
+    if (newPassword !== repeatPassword) {
+      toast.error(t('settings.passwordMismatch'));
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      await api.post('/auth/password', {
+        current_password: user?.has_password ? currentPassword : undefined,
+        new_password: newPassword,
+      });
+      await refreshStore();
+      setCurrentPassword('');
+      setNewPassword('');
+      setRepeatPassword('');
+      setShowPasswordModal(false);
+      toast.success(t('settings.passwordSaved'));
+    } catch (err: any) {
+      toast.error(err.message || 'Erreur lors de la mise à jour du mot de passe.');
+    } finally {
+      setChangingPassword(false);
+    }
+  }
+
+  async function handlePinUpdate(e: React.FormEvent) {
+    e.preventDefault();
+    if (customPin && customPin.length !== 4 && customPin.length !== 6) {
+      toast.error('Le code PIN doit comporter 4 ou 6 chiffres.');
+      return;
+    }
+    setSavingPin(true);
+    try {
+      await api.post('/auth/pin', { pin: customPin.trim() || null });
+      await refreshStore();
+      setShowPinModal(false);
+      setCustomPin('');
+      toast.success(t('settings.pinSaved'));
+    } catch (err: any) {
+      toast.error(err.message || 'Erreur lors de la mise à jour du PIN.');
+    } finally {
+      setSavingPin(false);
+    }
+  }
+
+  async function handleLogout() {
+    const ok = await confirm({
+      title: t('common.signOut'),
+      message: isGuest
+        ? 'Vous êtes actuellement en mode invité. Voulez-vous changer de compte ?'
+        : 'Voulez-vous vous déconnecter de ce compte ? Vous pourrez continuer à utiliser l’application en mode invité sans perte de données.',
+      confirmLabel: t('common.signOut'),
+    });
+    if (ok) {
+      logout();
+      toast.info('Session fermée. Mode invité actif.');
+    }
+  }
+
+  return (
+    <div className="card overflow-hidden">
+      <div className="flex items-center gap-2 px-4 sm:px-5 py-3.5 border-b border-black/5">
+        <User size={16} className="text-ink/40" />
+        <h2 className="font-display font-bold text-sm">{t('settings.accountSection')}</h2>
+        <span className="ml-auto text-xs font-semibold px-2.5 py-0.5 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300">
+          {isGuest ? t('settings.guestModeTitle') : user?.name}
+        </span>
+      </div>
+
+      <div className="p-4 sm:p-5 space-y-4">
+        {/* Guest Mode Status Banner */}
+        {isGuest ? (
+          <div className="p-4 rounded-2xl bg-amber-50/80 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/40 space-y-2">
+            <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 text-xs font-bold">
+              <Sparkles size={16} className="text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>{t('settings.guestModeTitle')}</span>
+            </div>
+            <p className="text-xs text-stone-600 dark:text-stone-300 leading-relaxed">
+              {t('settings.guestModeDesc')}
+            </p>
+          </div>
+        ) : (
+          <div className="p-4 rounded-2xl bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200/70 dark:border-emerald-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-emerald-600 text-white flex items-center justify-center font-bold text-sm shadow-xs">
+                {user?.name?.slice(0, 2).toUpperCase() || 'AD'}
+              </div>
+              <div>
+                <h3 className="text-xs font-bold text-ink-900 dark:text-ink-50">{user?.name}</h3>
+                <p className="text-[11px] text-stone-500 font-medium">{user?.email}</p>
+                <div className="flex items-center gap-2 mt-1">
+                  <span className="badge text-[10px] py-0 bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200">
+                    {user?.has_password ? t('settings.hasPasswordBadge') : t('settings.noPasswordBadge')}
+                  </span>
+                  <span className="badge text-[10px] py-0 bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-300">
+                    {user?.has_pin ? t('settings.hasPinBadge') : t('settings.noPinBadge')}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-emerald-200/40">
+              <button
+                type="button"
+                onClick={() => setShowPasswordModal(true)}
+                className="btn-secondary text-xs !py-1.5 px-3 rounded-full"
+              >
+                <KeyRound size={13} />
+                <span>{user?.has_password ? t('settings.changePassword') : t('settings.setPassword')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowPinModal(true)}
+                className="btn-secondary text-xs !py-1.5 px-3 rounded-full"
+              >
+                <Lock size={13} />
+                <span>PIN</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Claim / Register Form for Guest Mode */}
+        {isGuest && (
+          <form onSubmit={handleClaimSubmit} className="space-y-3.5 pt-2">
+            <div>
+              <h3 className="text-xs font-bold text-ink-900 dark:text-ink-50">
+                {t('settings.createAccount')}
+              </h3>
+              <p className="text-[11px] text-stone-500 mt-0.5">
+                {t('settings.createAccountDesc')}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="label">{t('settings.adminName')} *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Ex: Rostand"
+                  value={adminName}
+                  onChange={(e) => setAdminName(e.target.value)}
+                  className="input text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="label">{t('settings.adminEmail')}</label>
+                <input
+                  type="text"
+                  placeholder="Ex: admin@store.com"
+                  value={adminEmail}
+                  onChange={(e) => setAdminEmail(e.target.value)}
+                  className="input text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="label">{t('settings.optionalPassword')}</label>
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    placeholder="Optionnel (min. 6 caractères)"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="input text-xs pr-10"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-600"
+                  >
+                    {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                </div>
+                <p className="text-[10px] text-stone-400 mt-1">{t('settings.optionalPasswordHint')}</p>
+              </div>
+
+              <div>
+                <label className="label">{t('settings.optionalPin')}</label>
+                <input
+                  type="password"
+                  maxLength={6}
+                  inputMode="numeric"
+                  placeholder="Ex: 1234 (Optionnel)"
+                  value={pin}
+                  onChange={(e) => setPin(e.target.value)}
+                  className="input text-xs font-mono"
+                />
+                <p className="text-[10px] text-stone-400 mt-1">{t('settings.optionalPinHint')}</p>
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="submit"
+                disabled={savingAccount || !adminName.trim()}
+                className="btn-primary w-full sm:w-auto text-xs"
+              >
+                {savingAccount ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+                <span>{savingAccount ? t('common.saving') : t('settings.registerAccountBtn')}</span>
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Action Buttons: Sign out / Switch Account */}
+        <div className="pt-3 border-t border-black/5 flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => navigate('/login')}
+            className="text-xs text-stone-600 dark:text-stone-400 hover:text-stone-900 font-semibold flex items-center gap-1.5"
+          >
+            <User size={13} />
+            <span>{t('settings.switchAccount')}</span>
+          </button>
+
+          {!isGuest && (
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="text-xs text-rose-600 dark:text-rose-400 hover:underline font-semibold flex items-center gap-1"
+            >
+              <LogOut size={13} />
+              <span>{t('settings.signOutGuest')}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Password Modal */}
+      {showPasswordModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs animate-fade-in">
+          <div className="w-full max-w-sm card p-5 space-y-4 bg-white dark:bg-stone-900 shadow-xl border border-stone-200 dark:border-stone-800 animate-scale-in">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-bold text-sm text-ink-900 dark:text-ink-50">
+                {user?.has_password ? t('settings.changePassword') : t('settings.setPassword')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowPasswordModal(false)}
+                className="text-stone-400 hover:text-stone-600 text-xs font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handlePasswordUpdate} className="space-y-3">
+              {user?.has_password && (
+                <div>
+                  <label className="label text-xs">{t('settings.currentPassword')}</label>
+                  <input
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className="input text-xs"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="label text-xs">{t('staff.newPassword')}</label>
+                <input
+                  type="password"
+                  required
+                  placeholder="Min. 6 caractères"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  className="input text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="label text-xs">{t('settings.repeatPassword')}</label>
+                <input
+                  type="password"
+                  required
+                  value={repeatPassword}
+                  onChange={(e) => setRepeatPassword(e.target.value)}
+                  className="input text-xs"
+                />
+              </div>
+
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPasswordModal(false)}
+                  className="btn-secondary flex-1 text-xs"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={changingPassword || newPassword.length < 6}
+                  className="btn-primary flex-1 text-xs"
+                >
+                  {changingPassword ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                  <span>{t('common.save')}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* PIN Modal */}
+      {showPinModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs animate-fade-in">
+          <div className="w-full max-w-xs card p-5 space-y-4 bg-white dark:bg-stone-900 shadow-xl border border-stone-200 dark:border-stone-800 animate-scale-in">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-bold text-sm text-ink-900 dark:text-ink-50">
+                {t('settings.pinTitle')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowPinModal(false)}
+                className="text-stone-400 hover:text-stone-600 text-xs font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handlePinUpdate} className="space-y-3">
+              <div>
+                <label className="label text-xs">Code PIN (4 chiffres)</label>
+                <input
+                  type="text"
+                  maxLength={6}
+                  inputMode="numeric"
+                  placeholder="Ex: 1234 (Laissez vide pour supprimer)"
+                  value={customPin}
+                  onChange={(e) => setCustomPin(e.target.value)}
+                  className="input text-xs font-mono text-center tracking-widest"
+                />
+              </div>
+
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPinModal(false)}
+                  className="btn-secondary flex-1 text-xs"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingPin}
+                  className="btn-primary flex-1 text-xs"
+                >
+                  {savingPin ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                  <span>{t('settings.savePin')}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. Device & Network Server Connection                                     */
+/* -------------------------------------------------------------------------- */
+
+function NetworkConnectionSection({ toast }: { toast: ReturnType<typeof useToast> }) {
+  const t = useT();
+  const navigate = useNavigate();
+
+  const [currentUrl, setCurrentUrl] = useState(() => getSavedServerUrl() || getApiBase());
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const [discovering, setDiscovering] = useState(false);
+
+  async function handleTest() {
+    const base = normalizeServerUrl(currentUrl);
+    if (!base) {
+      setTestResult('fail');
+      toast.error('URL invalide.');
+      return;
+    }
+    setTesting(true);
+    setTestResult('idle');
+    const ok = await testServerUrl(base);
+    setTesting(false);
+    setTestResult(ok ? 'ok' : 'fail');
+    if (ok) {
+      setServerUrl(base);
+      toast.success(t('settings.connectedTo', { url: base }));
+    } else {
+      toast.error(t('settings.notConnected'));
+    }
+  }
+
+  async function handleDiscover() {
+    setDiscovering(true);
+    try {
+      const hubs = await discoverLocalHubs();
+      if (hubs.length > 0) {
+        setCurrentUrl(hubs[0].url);
+        setServerUrl(hubs[0].url);
+        setTestResult('ok');
+        toast.success(`Hub détecté : ${hubs[0].store_name} (${hubs[0].url})`);
+      } else {
+        toast.info('Aucun hub Magida détecté sur ce sous-réseau Wi-Fi.');
+      }
+    } catch {
+      toast.error('Échec de la détection réseau.');
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
+  function handleSaveUrl() {
+    const base = normalizeServerUrl(currentUrl);
+    if (base) {
+      setServerUrl(base);
+      setCurrentUrl(base);
+      toast.success('Adresse du serveur enregistrée.');
+    } else {
+      toast.error('URL invalide.');
+    }
+  }
+
+  return (
+    <div className="card overflow-hidden">
+      <div className="flex items-center gap-2 px-4 sm:px-5 py-3.5 border-b border-black/5">
+        <Wifi size={16} className="text-ink/40" />
+        <h2 className="font-display font-bold text-sm">{t('settings.networkSection')}</h2>
+        <span className="ml-auto text-[11px] text-ink/40">{t('settings.networkDesc')}</span>
+      </div>
+
+      <div className="p-4 sm:p-5 space-y-4">
+        <div>
+          <label className="label">{t('settings.serverUrl')}</label>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={currentUrl}
+              onChange={(e) => {
+                setCurrentUrl(e.target.value);
+                setTestResult('idle');
+              }}
+              placeholder="Ex: http://192.168.1.50:4000/api ou /api"
+              className="input font-mono text-xs flex-1"
+            />
+            <button
+              type="button"
+              onClick={handleSaveUrl}
+              className="btn-secondary text-xs px-3 rounded-full shrink-0"
+            >
+              <Save size={13} />
+              <span>{t('common.save')}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={handleTest}
+            disabled={testing}
+            className="btn-secondary text-xs !py-1.5 px-3 rounded-full"
+          >
+            {testing ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+            <span>{testing ? 'Test en cours...' : t('settings.testConnection')}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDiscover}
+            disabled={discovering}
+            className="btn-secondary text-xs !py-1.5 px-3 rounded-full"
+          >
+            {discovering ? <Loader2 size={13} className="animate-spin" /> : <Wifi size={13} />}
+            <span>{discovering ? 'Recherche LAN...' : t('settings.discoverHub')}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('/admin/connection')}
+            className="text-xs font-semibold text-royal-600 dark:text-royal-400 hover:underline ml-auto flex items-center gap-1"
+          >
+            <Smartphone size={13} />
+            <span>{t('settings.manageDevices')}</span>
+            <ExternalLink size={11} />
+          </button>
+        </div>
+
+        {testResult === 'ok' && (
+          <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center gap-2">
+            <CheckCircle2 size={15} />
+            <span>Connexion établie avec succès avec le serveur Magida.</span>
+          </div>
+        )}
+
+        {testResult === 'fail' && (
+          <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-2">
+            <AlertCircle size={15} />
+            <span>{t('settings.notConnected')}</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. Store Profile Form                                                      */
 /* -------------------------------------------------------------------------- */
 
 function StoreForm({
@@ -239,12 +878,17 @@ function StoreForm({
   );
 }
 
+/* -------------------------------------------------------------------------- */
+/* 4. Live Receipt Preview                                                    */
+/* -------------------------------------------------------------------------- */
+
 function ReceiptPreview() {
   const t = useT();
   const [open, setOpen] = useState(false);
   return (
     <div className="card overflow-hidden">
       <button
+        type="button"
         onClick={() => setOpen((v) => !v)}
         className="w-full flex items-center gap-2 px-4 sm:px-5 py-3.5 text-left active:bg-black/[0.02]"
       >
@@ -260,96 +904,5 @@ function ReceiptPreview() {
         </div>
       )}
     </div>
-  );
-}
-
-function PasswordForm({ toast, userName }: { toast: ReturnType<typeof useToast>; userName: string }) {
-  const t = useT();
-  const [current, setCurrent] = useState('');
-  const [next, setNext] = useState('');
-  const [confirm, setConfirm] = useState('');
-  const [saving, setSaving] = useState(false);
-
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (next.length < 6) {
-      toast.error(t('settings.passwordTooShort'));
-      return;
-    }
-    if (next !== confirm) {
-      toast.error(t('settings.passwordMismatch'));
-      return;
-    }
-    setSaving(true);
-    try {
-      await api.post('/auth/password', { current_password: current, new_password: next });
-      setCurrent('');
-      setNext('');
-      setConfirm('');
-      toast.success(t('settings.passwordChanged'));
-    } catch (err: any) {
-      toast.error(err.message || t('settings.passwordChanged'));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <form onSubmit={handleSubmit} className="card overflow-hidden">
-      <div className="flex items-center gap-2 px-4 sm:px-5 py-3.5 border-b border-black/5">
-        <KeyRound size={16} className="text-ink/40" />
-        <h2 className="font-display font-bold text-sm">{t('settings.yourPassword')}</h2>
-        <span className="ml-auto text-[11px] text-ink/40 truncate max-w-[40%]">{userName}</span>
-      </div>
-
-      <div className="p-4 sm:p-5 space-y-3.5">
-        <div>
-          <label className="label">{t('settings.currentPassword')}</label>
-          <input
-            type="password"
-            autoComplete="current-password"
-            className="input"
-            value={current}
-            onChange={(e) => setCurrent(e.target.value)}
-          />
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="label">{t('staff.newPassword')}</label>
-            <input
-              type="password"
-              autoComplete="new-password"
-              className="input"
-              value={next}
-              onChange={(e) => setNext(e.target.value)}
-            />
-          </div>
-          <div>
-            <label className="label">{t('settings.repeatPassword')}</label>
-            <input
-              type="password"
-              autoComplete="new-password"
-              className="input"
-              value={confirm}
-              onChange={(e) => setConfirm(e.target.value)}
-            />
-          </div>
-        </div>
-        <p className="text-xs text-ink/40">
-          {t('settings.passwordDeviceHint')}
-        </p>
-      </div>
-
-      <div className="border-t border-black/5 p-4 flex justify-end">
-        <button
-          type="submit"
-          disabled={saving || !current || !next}
-          className="btn-primary w-full sm:w-auto sm:min-w-[160px]"
-        >
-          {saving && <Loader2 size={16} className="animate-spin" />}
-          {saving ? t('settings.changing') : t('settings.changePassword')}
-        </button>
-      </div>
-    </form>
   );
 }

@@ -10,9 +10,11 @@ dotenv.config({ path: path.resolve(__dirname, '.env') });
 
 const pool = (await import('./db.js')).default;
 const { JWT_SECRET } = await import('./middleware/auth.js');
+const { app } = await import('./server.js');
+const { runMigrations } = await import('./lib/migrate.js');
 
-const PORT = 4000;
-const BASE_URL = `http://127.0.0.1:${PORT}`;
+let server;
+let BASE_URL = '';
 
 function request(method, path, body = null, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -52,7 +54,17 @@ function assert(condition, message) {
 }
 
 async function runTests() {
-  console.log('\n🔒 RUNNING MAGIDA EXTREME FORENSIC HARDENING & ADVERSARIAL TEST SUITE...\n');
+  await runMigrations();
+
+  await new Promise((resolve) => {
+    server = app.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      BASE_URL = `http://127.0.0.1:${port}`;
+      resolve();
+    });
+  });
+
+  console.log(`\n🔒 RUNNING MAGIDA EXTREME FORENSIC HARDENING & ADVERSARIAL TEST SUITE (${BASE_URL})...\n`);
 
   // 0. Setup test store & admin token
   const adminPayload = {
@@ -425,11 +437,13 @@ async function runTests() {
   console.log('🎉 ALL FORENSIC HARDENING & ADVERSARIAL TESTS PASSED (100% OK)');
   console.log('===============================================================\n');
 
+  if (server) server.close();
   await pool.end();
   process.exit(0);
 }
 
 runTests().catch((err) => {
   console.error('\n❌ TEST SUITE FAILED:', err);
+  if (server) server.close();
   pool.end().finally(() => process.exit(1));
 });

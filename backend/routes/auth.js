@@ -10,6 +10,11 @@ const router = express.Router();
 const STAFF_ROLES = ['manager', 'seller'];
 
 function tokenPayload(user) {
+  const isGuest = Boolean(
+    user.is_guest === true ||
+    user.email === 'guest@store.local' ||
+    (user.email === 'admin@store.local' && user.name === 'Administrateur')
+  );
   return {
     id: user.id,
     store_id: user.store_id,
@@ -18,8 +23,134 @@ function tokenPayload(user) {
     email: user.email,
     max_discount_percent: Number(user.max_discount_percent ?? 0),
     avatar_url: user.avatar_url || null,
+    is_guest: isGuest,
+    has_password: Boolean(user.password_hash && !user.is_passwordless && user.password_hash !== '$2a$10$VXdqxqYHSJlERCi2D6w7uOBMNpyntocmdNUia/L87KJxAcVkk.Xfa'),
+    has_pin: Boolean(user.pin_hash),
   };
 }
+
+// POST /api/auth/guest-session — Seamless zero-friction entry for first launch & guest admins
+router.post('/guest-session', async (req, res) => {
+  try {
+    // Ensure store 1 exists
+    let storeRes = await pool.query(
+      'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = 1'
+    );
+    let store = storeRes.rows[0];
+    if (!store) {
+      await pool.query(
+        "INSERT INTO stores (id, name, currency) VALUES (1, 'Supermarché', 'XAF') ON CONFLICT (id) DO NOTHING"
+      );
+      storeRes = await pool.query(
+        'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = 1'
+      );
+      store = storeRes.rows[0];
+    }
+
+    // Find or create default admin
+    let adminRes = await pool.query(
+      "SELECT * FROM users WHERE store_id = $1 AND role = 'admin' AND active = true ORDER BY id ASC LIMIT 1",
+      [store.id]
+    );
+    let user = adminRes.rows[0];
+    if (!user) {
+      const hash = await bcrypt.hash('admin123', 10);
+      const insert = await pool.query(
+        `INSERT INTO users (store_id, name, email, password_hash, role, max_discount_percent, is_passwordless)
+         VALUES ($1, 'Administrateur', 'admin@store.local', $2, 'admin', 100, true)
+         RETURNING *`,
+        [store.id, hash]
+      );
+      user = insert.rows[0];
+    }
+
+    const payload = tokenPayload({ ...user, is_guest: true });
+    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '30d' });
+
+    res.json({ token, user: payload, store });
+  } catch (err) {
+    console.error('Guest session creation error:', err);
+    res.status(500).json({ error: 'Server error initializing guest session' });
+  }
+});
+
+// POST /api/auth/claim-admin — Set/Update admin profile, optional password, and optional PIN from Settings
+router.post('/claim-admin', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const { name, email, password, pin } = req.body;
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: 'Administrator name is required' });
+    }
+
+    const adminName = String(name).trim();
+    const adminEmail = email ? String(email).trim().toLowerCase() : `admin@store.local`;
+
+    // Check if email taken by another user in the system
+    const check = await pool.query(
+      'SELECT id FROM users WHERE lower(email) = lower($1) AND id <> $2',
+      [adminEmail, req.user.id]
+    );
+    if (check.rows[0]) {
+      return res.status(409).json({ error: 'This email is already in use by another account' });
+    }
+
+    let passwordHash = undefined;
+    let isPasswordless = true;
+    if (password !== undefined && password !== null) {
+      const passStr = String(password).trim();
+      if (passStr.length > 0) {
+        if (passStr.length < 6) {
+          return res.status(400).json({ error: 'Password must be at least 6 characters' });
+        }
+        passwordHash = await bcrypt.hash(passStr, 10);
+        isPasswordless = false;
+      }
+    }
+
+    let pinHash = undefined;
+    if (pin !== undefined && pin !== null) {
+      const pinStr = String(pin).trim();
+      pinHash = pinStr.length > 0 ? await bcrypt.hash(pinStr, 10) : null;
+    }
+
+    const { rows } = await pool.query(
+      `UPDATE users SET
+         name = $1,
+         email = $2,
+         password_hash = CASE WHEN $3::text IS NOT NULL THEN $3 ELSE password_hash END,
+         is_passwordless = $4,
+         pin_hash = CASE WHEN $5::boolean THEN $6 ELSE pin_hash END
+       WHERE id = $7 AND store_id = $8
+       RETURNING *`,
+      [
+        adminName,
+        adminEmail,
+        passwordHash || null,
+        isPasswordless,
+        pin !== undefined,
+        pinHash !== undefined ? pinHash : null,
+        req.user.id,
+        req.user.store_id,
+      ]
+    );
+
+    if (!rows[0]) return res.status(404).json({ error: 'User not found' });
+
+    const updatedUser = rows[0];
+    const payload = tokenPayload({ ...updatedUser, is_guest: false });
+    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '30d' });
+
+    const storeRes = await pool.query(
+      'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
+      [req.user.store_id]
+    );
+
+    res.json({ ok: true, token, user: payload, store: storeRes.rows[0] || null });
+  } catch (err) {
+    console.error('Claim admin error:', err);
+    res.status(500).json({ error: 'Server error updating admin account' });
+  }
+});
 
 // POST /api/auth/login
 router.post('/login', loginRateLimiter, async (req, res) => {
@@ -147,7 +278,7 @@ router.post('/pin-login', loginRateLimiter, async (req, res) => {
 // GET /api/auth/me
 router.get('/me', requireAuth, async (req, res) => {
   const { rows } = await pool.query(
-    'SELECT id, store_id, name, email, role, active, max_discount_percent, avatar_url FROM users WHERE id = $1',
+    'SELECT id, store_id, name, email, role, active, max_discount_percent, avatar_url, pin_hash, password_hash, is_passwordless FROM users WHERE id = $1',
     [req.user.id]
   );
   if (!rows[0] || !rows[0].active) return res.status(401).json({ error: 'Account is no longer active' });
@@ -292,22 +423,28 @@ router.post('/sellers/:id/password', requireAuth, requireAdmin, async (req, res)
   res.json({ ok: true, user: rows[0] });
 });
 
-// POST /api/auth/password — any signed-in user changes their own password
+// POST /api/auth/password — any signed-in user changes or sets their own password
 router.post('/password', requireAuth, async (req, res) => {
   const { current_password, new_password } = req.body;
-  if (!current_password || !new_password) {
-    return res.status(400).json({ error: 'Current and new password required' });
-  }
-  if (String(new_password).length < 6) {
+  if (!new_password || String(new_password).length < 6) {
     return res.status(400).json({ error: 'New password must be at least 6 characters' });
   }
-  const { rows } = await pool.query('SELECT password_hash FROM users WHERE id = $1', [req.user.id]);
+  const { rows } = await pool.query('SELECT password_hash, is_passwordless, email FROM users WHERE id = $1', [req.user.id]);
   if (!rows[0]) return res.status(404).json({ error: 'User not found' });
-  const valid = await bcrypt.compare(current_password, rows[0].password_hash);
-  if (!valid) return res.status(401).json({ error: 'Current password is incorrect' });
+  const user = rows[0];
+
+  // If user already has a customized password set, verify current_password
+  const hasExistingPassword = Boolean(user.password_hash && !user.is_passwordless);
+  if (hasExistingPassword) {
+    if (!current_password) {
+      return res.status(400).json({ error: 'Current password is required' });
+    }
+    const valid = await bcrypt.compare(current_password, user.password_hash);
+    if (!valid) return res.status(401).json({ error: 'Current password is incorrect' });
+  }
 
   const hash = await bcrypt.hash(String(new_password), 10);
-  await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, req.user.id]);
+  await pool.query('UPDATE users SET password_hash = $1, is_passwordless = false WHERE id = $2', [hash, req.user.id]);
   res.json({ ok: true });
 });
 

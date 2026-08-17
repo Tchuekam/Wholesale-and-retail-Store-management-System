@@ -84,7 +84,7 @@ export default function Login() {
     fetchStaff();
   }, []);
 
-  if (user) return <Navigate to={user.role === 'seller' ? '/pos' : '/admin'} replace />;
+  if (user && !user.is_guest) return <Navigate to={user.role === 'seller' ? '/pos' : '/admin'} replace />;
 
   const handlePinSubmit = async (pin: string) => {
     if (!selectedStaff) return;
@@ -223,27 +223,35 @@ export default function Login() {
                   <Smartphone size={20} strokeWidth={2.2} />
                 </div>
                 <div>
-                  <h3 className="text-xs font-bold text-ink-900 dark:text-ink-50">First Time Opening Magida?</h3>
+                  <h3 className="text-xs font-bold text-ink-900 dark:text-ink-50">Bienvenue sur Magida !</h3>
                   <p className="text-[11px] text-stone-500 dark:text-stone-400 mt-0.5 leading-relaxed">
-                    Connect this device to the store computer or sign in with your store credentials.
+                    Entrez directement dans l’application en accès libre, ou connectez cet appareil à votre boutique.
                   </p>
                 </div>
                 <div className="pt-1 flex flex-col gap-2">
                   <button
                     type="button"
-                    onClick={() => setScannerOpen(true)}
+                    onClick={() => navigate('/admin')}
                     className="pill-action w-full text-xs !py-2.5"
                   >
+                    <span>Continuer en Mode Invité (Accès Libre)</span>
+                    <ArrowRight size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScannerOpen(true)}
+                    className="btn-secondary w-full text-xs !py-2.5"
+                  >
                     <QrCode size={14} />
-                    <span>Connect to Store Computer</span>
+                    <span>Connecter à l’ordinateur de caisse</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setMode('password')}
-                    className="btn-secondary w-full text-xs !py-2.5"
+                    className="text-xs text-stone-500 font-semibold py-1 hover:underline"
                   >
-                    <Lock size={13} />
-                    <span>Admin Email & Password</span>
+                    <Lock size={12} className="inline mr-1" />
+                    <span>Connexion E-mail & Mot de passe</span>
                   </button>
                 </div>
               </div>
@@ -254,8 +262,17 @@ export default function Login() {
               <div className="pt-3 border-t border-stone-200/60 dark:border-stone-800 flex flex-col gap-2">
                 <button
                   type="button"
+                  onClick={() => navigate('/admin')}
+                  className="pill-action w-full text-xs !py-2.5"
+                >
+                  <span>Continuer en Mode Invité</span>
+                  <ArrowRight size={13} />
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setMode('password')}
-                  className="btn-secondary w-full"
+                  className="btn-secondary w-full text-xs !py-2"
                 >
                   <Lock size={13} /> {t('auth.signInWithPassword')}
                 </button>
@@ -263,7 +280,7 @@ export default function Login() {
                 <button
                   type="button"
                   onClick={() => setScannerOpen(true)}
-                  className="text-xs text-stone-700 dark:text-stone-300 font-semibold py-1.5 flex items-center justify-center gap-1.5 hover:underline"
+                  className="text-xs text-stone-700 dark:text-stone-300 font-semibold py-1 flex items-center justify-center gap-1.5 hover:underline"
                 >
                   <QrCode size={14} /> {t('auth.scanQr')}
                 </button>

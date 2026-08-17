@@ -283,7 +283,7 @@ router.get('/sales/list', requireAuth, requireManager, async (req, res) => {
 
   const [rows, count] = await Promise.all([
     pool.query(
-      `SELECT s.id, s.receipt_number, s.subtotal, s.discount, s.total, s.payment_method,
+      `SELECT s.id, s.local_id, s.receipt_number, s.subtotal, s.discount, s.total, s.payment_method,
               s.amount_paid, s.status, s.created_at, s.synced_at, s.customer_name, s.customer_phone, u.name AS seller_name,
               (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) AS item_count
        FROM sales s JOIN users u ON u.id = s.seller_id

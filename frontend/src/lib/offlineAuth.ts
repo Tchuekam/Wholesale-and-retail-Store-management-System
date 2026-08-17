@@ -26,6 +26,8 @@ export interface OfflineUser {
   max_discount_percent: number;
   avatar_url?: string | null;
   has_pin?: boolean;
+  is_guest?: boolean;
+  has_password?: boolean;
 }
 
 interface StoredCredential {

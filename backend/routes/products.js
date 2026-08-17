@@ -39,6 +39,18 @@ router.get('/', requireAuth, async (req, res) => {
   res.json(rows);
 });
 
+// GET /api/products/:id — single product details
+router.get('/:id', requireAuth, async (req, res) => {
+  const { rows } = await pool.query(
+    `SELECT ${PRODUCT_COLUMNS}
+     FROM products p LEFT JOIN categories c ON c.id = p.category_id
+     WHERE p.id = $1 AND p.store_id = $2`,
+    [req.params.id, req.user.store_id]
+  );
+  if (!rows[0]) return res.status(404).json({ error: 'Product not found' });
+  res.json(rows[0]);
+});
+
 // POST /api/products
 router.post('/', requireAuth, requireManager, async (req, res) => {
   const client = await pool.connect();

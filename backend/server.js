@@ -190,6 +190,10 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Magida Hub:', err);
-});
+if (require.main === module) {
+  startServer().catch((err) => {
+    console.error('Failed to start Magida Hub:', err);
+  });
+}
+
+module.exports = { app, startServer };

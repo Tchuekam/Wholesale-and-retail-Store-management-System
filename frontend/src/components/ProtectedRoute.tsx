@@ -27,8 +27,8 @@ export function ProtectedRoute({
     );
   }
 
-  if (!user) return <Navigate to="/login" replace />;
-  if (roles && !roles.includes(user.role)) return <Navigate to={homeFor(user.role)} replace />;
+  const activeRole = user?.role || 'admin';
+  if (roles && !roles.includes(activeRole)) return <Navigate to={homeFor(activeRole)} replace />;
 
   return <>{children}</>;
 }

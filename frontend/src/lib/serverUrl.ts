@@ -40,8 +40,6 @@ export function normalizeServerUrl(raw: string): string | null {
   if (!text) return null;
 
   if (!/^https?:\/\//i.test(text)) {
-    // A bare host on the local network is almost never on HTTPS; anything with a
-    // dotted public name almost always is.
     const looksLocal = /^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(text);
     text = (looksLocal ? 'http://' : 'https://') + text;
   }
@@ -54,12 +52,28 @@ export function normalizeServerUrl(raw: string): string | null {
   }
   if (!url.hostname) return null;
 
+  // Local IP addresses and localhost use HTTP rather than HTTPS
+  const isLocalHost =
+    url.hostname === 'localhost' ||
+    url.hostname === '127.0.0.1' ||
+    /^192\.168\./.test(url.hostname) ||
+    /^10\./.test(url.hostname) ||
+    /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(url.hostname);
+
+  const protocol = isLocalHost ? 'http:' : url.protocol;
+
+  // If local host and no port specified, default to 4000 unless explicit
+  let port = url.port;
+  if (!port && isLocalHost && !text.includes(':80') && !text.includes(':443')) {
+    port = '4000';
+  }
+
   let path = url.pathname.replace(/\/+$/, '');
-  // `/api` is a detail of this backend, not something a shopkeeper should have to
-  // know — add it unless they already did.
+  // `/api` is a detail of this backend, not something a shopkeeper should have to know
   if (!/\/api$/i.test(path)) path = `${path}/api`;
 
-  return `${url.origin}${path}`;
+  const hostWithPort = port ? `${url.hostname}:${port}` : url.hostname;
+  return `${protocol}//${hostWithPort}${path}`;
 }
 
 /** The address the app should call right now. */

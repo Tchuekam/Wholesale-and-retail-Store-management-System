@@ -30,6 +30,18 @@ export interface StoreProfile {
   logo_url?: string | null;
 }
 
+export const GUEST_ADMIN_USER: AuthUser = {
+  id: 1,
+  store_id: 1,
+  role: 'admin',
+  name: 'Administrateur',
+  email: 'admin@store.local',
+  max_discount_percent: 100,
+  is_guest: true,
+  has_password: false,
+  has_pin: false,
+};
+
 interface AuthContextValue {
   user: AuthUser | null;
   store: StoreProfile | null;
@@ -39,6 +51,8 @@ interface AuthContextValue {
   checkSetupStatus: () => Promise<boolean>;
   login: (email: string, password: string) => Promise<void>;
   loginWithPin: (userId: number, pin: string) => Promise<void>;
+  claimAdminAccount: (data: { name: string; email?: string; password?: string; pin?: string }) => Promise<void>;
+  setGuestMode: () => void;
   logout: () => void;
   forgetDevice: () => void;
   refreshStore: () => Promise<void>;
@@ -61,20 +75,34 @@ const DEFAULT_STORE: StoreProfile = {
 };
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<AuthUser | null>(null);
-  const [store, setStore] = useState<StoreProfile | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(GUEST_ADMIN_USER);
+  const [store, setStore] = useState<StoreProfile | null>(DEFAULT_STORE);
   const [loading, setLoading] = useState(true);
   const [offlineSession, setOfflineSession] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
 
+  const persist = useCallback((nextUser: AuthUser, nextStore: StoreProfile | null) => {
+    localStorage.setItem(USER_KEY, JSON.stringify(nextUser));
+    setUser(nextUser);
+    if (nextStore) {
+      localStorage.setItem(STORE_KEY, JSON.stringify(nextStore));
+      setStore(nextStore);
+      setPairedStore(nextStore);
+      setJsonMeta(META.storeProfile, nextStore);
+    }
+  }, []);
+
   const logout = useCallback(() => {
     setToken(null);
-    localStorage.removeItem(USER_KEY);
-    localStorage.removeItem(STORE_KEY);
-    setUser(null);
-    setStore(null);
+    persist(GUEST_ADMIN_USER, store ?? DEFAULT_STORE);
     setOfflineSession(false);
-  }, []);
+  }, [persist, store]);
+
+  const setGuestMode = useCallback(() => {
+    setToken(null);
+    persist(GUEST_ADMIN_USER, store ?? DEFAULT_STORE);
+    setOfflineSession(false);
+  }, [persist, store]);
 
   const forgetDevice = useCallback(() => {
     forgetCredential();
@@ -82,30 +110,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [logout]);
 
   const checkSetupStatus = useCallback(async (): Promise<boolean> => {
-    try {
-      const res = await api.get<{ setup_required: boolean }>('/setup/status', { timeout: 3000 });
-      setSetupRequired(Boolean(res.setup_required));
-      return Boolean(res.setup_required);
-    } catch {
-      const cachedStore = await getJsonMeta(META.storeProfile);
-      const cachedStaff = getCachedStaffList();
-      const needsLocalSetup = !cachedStore && cachedStaff.length === 0;
-      setSetupRequired(needsLocalSetup);
-      return needsLocalSetup;
-    }
+    setSetupRequired(false);
+    return false;
   }, []);
 
-  // Restore the previous session immediately — the app must open without a network round-trip.
+  // Restore session or initialize guest admin session immediately
   useEffect(() => {
     const storedUser = localStorage.getItem(USER_KEY);
     const storedStore = localStorage.getItem(STORE_KEY);
+    let currentUser: AuthUser = GUEST_ADMIN_USER;
+
     if (storedUser) {
       try {
-        setUser(JSON.parse(storedUser));
+        currentUser = JSON.parse(storedUser);
+        setUser(currentUser);
       } catch {
         localStorage.removeItem(USER_KEY);
       }
+    } else {
+      setUser(GUEST_ADMIN_USER);
+      localStorage.setItem(USER_KEY, JSON.stringify(GUEST_ADMIN_USER));
     }
+
     if (storedStore) {
       try {
         setStore(JSON.parse(storedStore));
@@ -120,27 +146,53 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         getJsonMeta<StoreProfile>(META.storeProfile).then((cached) => cached && setStore(cached));
       }
     }
+
     setLoading(false);
-    checkSetupStatus();
-  }, [checkSetupStatus]);
 
-  useEffect(() => {
-    onAuthError(() => {
-      if (navigator.onLine) logout();
-    });
-    return () => onAuthError(null);
-  }, [logout]);
-
-  const persist = useCallback((nextUser: AuthUser, nextStore: StoreProfile | null) => {
-    localStorage.setItem(USER_KEY, JSON.stringify(nextUser));
-    setUser(nextUser);
-    if (nextStore) {
-      localStorage.setItem(STORE_KEY, JSON.stringify(nextStore));
-      setStore(nextStore);
-      setPairedStore(nextStore);
-      setJsonMeta(META.storeProfile, nextStore);
+    // If guest admin, request a guest session token in background so API requests are authorized
+    if (currentUser.is_guest || currentUser.email === 'admin@store.local') {
+      api
+        .post<{ token: string; user: AuthUser; store: StoreProfile | null }>('/auth/guest-session', {}, { timeout: 3000 })
+        .then((res) => {
+          if (res.token) setToken(res.token);
+          if (res.user) persist(res.user, res.store ?? DEFAULT_STORE);
+        })
+        .catch(() => {});
     }
-  }, []);
+  }, [persist]);
+
+  const claimAdminAccount = useCallback(
+    async (data: { name: string; email?: string; password?: string; pin?: string }) => {
+      try {
+        const res = await api.post<{ ok: boolean; token: string; user: AuthUser; store: StoreProfile | null }>(
+          '/auth/claim-admin',
+          data
+        );
+        if (res.token) setToken(res.token);
+        persist(res.user, res.store ?? store ?? DEFAULT_STORE);
+        if (data.password) {
+          await rememberCredential(res.user.email, data.password, res.token, res.user, false);
+        } else if (data.pin) {
+          await rememberCredential(res.user.email, data.pin, res.token, res.user, true);
+        }
+      } catch (err: any) {
+        const unreachable = err instanceof ApiError && err.offline;
+        if (!unreachable && err.status) throw err;
+
+        // Offline update fallback
+        const updatedUser: AuthUser = {
+          ...(user || GUEST_ADMIN_USER),
+          name: data.name.trim(),
+          email: data.email?.trim() || user?.email || 'admin@store.local',
+          is_guest: false,
+          has_password: Boolean(data.password && data.password.trim().length > 0),
+          has_pin: Boolean(data.pin && data.pin.trim().length > 0),
+        };
+        persist(updatedUser, store ?? DEFAULT_STORE);
+      }
+    },
+    [persist, store, user]
+  );
 
   const refreshStore = useCallback(async () => {
     try {
@@ -235,12 +287,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       checkSetupStatus,
       login,
       loginWithPin,
+      claimAdminAccount,
+      setGuestMode,
       logout,
       forgetDevice,
       refreshStore,
       isManager: user?.role === 'admin' || user?.role === 'manager',
     }),
-    [user, store, loading, offlineSession, setupRequired, checkSetupStatus, login, loginWithPin, logout, forgetDevice, refreshStore]
+    [
+      user,
+      store,
+      loading,
+      offlineSession,
+      setupRequired,
+      checkSetupStatus,
+      login,
+      loginWithPin,
+      claimAdminAccount,
+      setGuestMode,
+      logout,
+      forgetDevice,
+      refreshStore,
+    ]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

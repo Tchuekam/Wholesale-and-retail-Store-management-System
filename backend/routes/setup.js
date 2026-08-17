@@ -7,6 +7,12 @@ const { JWT_SECRET } = require('../middleware/auth');
 const router = express.Router();
 
 function tokenPayload(user) {
+  const isGuest = Boolean(
+    user.is_guest ||
+    user.email === 'guest@store.local' ||
+    user.email === 'admin@store.local' ||
+    user.is_passwordless
+  );
   return {
     id: user.id,
     store_id: user.store_id,
@@ -15,6 +21,9 @@ function tokenPayload(user) {
     email: user.email,
     max_discount_percent: Number(user.max_discount_percent ?? 0),
     avatar_url: user.avatar_url || null,
+    is_guest: isGuest,
+    has_password: Boolean(user.password_hash && !user.is_passwordless && user.password_hash !== '$2a$10$VXdqxqYHSJlERCi2D6w7uOBMNpyntocmdNUia/L87KJxAcVkk.Xfa'),
+    has_pin: Boolean(user.pin_hash),
   };
 }
 
@@ -25,16 +34,7 @@ router.get('/status', async (req, res) => {
     const store = storeRes.rows[0];
 
     if (!store) {
-      return res.json({ setup_required: true, store: null });
-    }
-
-    if (!store.setup_completed) {
-      // Check if there are non-default users or custom data
-      const userRes = await pool.query('SELECT COUNT(*) FROM users');
-      const userCount = parseInt(userRes.rows[0].count, 10);
-      if (userCount <= 1 && store.name === 'My Supermarket') {
-        return res.json({ setup_required: true, store });
-      }
+      return res.json({ setup_required: false, store: null });
     }
 
     res.json({
@@ -55,8 +55,8 @@ router.get('/status', async (req, res) => {
 router.post('/init', async (req, res) => {
   const { store: storeData, owner: ownerData, staff = [] } = req.body;
 
-  if (!storeData?.name || !ownerData?.name || !ownerData?.password) {
-    return res.status(400).json({ error: 'Store name, owner name, and password are required' });
+  if (!storeData?.name || !ownerData?.name) {
+    return res.status(400).json({ error: 'Store name and owner name are required' });
   }
 
   const client = await pool.connect();
@@ -126,27 +126,31 @@ router.post('/init', async (req, res) => {
       storeId = insertedStore.rows[0].id;
     }
 
-    // 2. Hash owner credentials
-    const ownerPasswordHash = await bcrypt.hash(String(ownerData.password), 10);
+    // 2. Hash owner credentials (optional password)
+    const hasPassword = Boolean(ownerData.password && String(ownerData.password).trim().length > 0);
+    const ownerPasswordPlain = hasPassword ? String(ownerData.password).trim() : 'admin123';
+    const ownerPasswordHash = await bcrypt.hash(ownerPasswordPlain, 10);
     const ownerPinHash = ownerData.pin ? await bcrypt.hash(String(ownerData.pin), 10) : null;
     const ownerEmail = ownerData.email ? String(ownerData.email).trim().toLowerCase() : `admin@${storeData.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'store'}.local`;
+    const isPasswordless = !hasPassword;
 
     // Remove old placeholder default admin if different email
     await client.query('DELETE FROM users WHERE email = $1 AND email <> $2', ['admin@store.com', ownerEmail]);
 
     // Upsert owner user
     const ownerRes = await client.query(
-      `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, active)
-       VALUES ($1, $2, $3, $4, $5, 'admin', 100, true)
+      `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, active, is_passwordless)
+       VALUES ($1, $2, $3, $4, $5, 'admin', 100, true, $6)
        ON CONFLICT (email) DO UPDATE SET
          name = EXCLUDED.name,
          password_hash = EXCLUDED.password_hash,
          pin_hash = EXCLUDED.pin_hash,
          role = 'admin',
          max_discount_percent = 100,
-         active = true
+         active = true,
+         is_passwordless = EXCLUDED.is_passwordless
        RETURNING *`,
-      [storeId, String(ownerData.name).trim(), ownerEmail, ownerPasswordHash, ownerPinHash]
+      [storeId, String(ownerData.name).trim(), ownerEmail, ownerPasswordHash, ownerPinHash, isPasswordless]
     );
     const owner = ownerRes.rows[0];
 

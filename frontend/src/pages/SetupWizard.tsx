@@ -250,6 +250,14 @@ export default function SetupWizard() {
               <span>Continue to Owner Account</span>
               <ArrowRight size={14} />
             </button>
+
+            <button
+              type="button"
+              onClick={() => navigate('/admin')}
+              className="w-full text-xs text-stone-500 hover:text-stone-800 font-semibold py-1.5 text-center mt-2"
+            >
+              Passer la configuration et entrer directement (Mode Invité)
+            </button>
           </div>
         )}
 
@@ -294,12 +302,11 @@ export default function SetupWizard() {
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="label">
-                  Password *
+                  Password (Optional)
                 </label>
                 <input
                   type="password"
-                  required
-                  placeholder="Min. 6 chars"
+                  placeholder="Optional (min. 6 chars)"
                   value={ownerPassword}
                   onChange={(e) => setOwnerPassword(e.target.value)}
                   className="input"
@@ -307,7 +314,7 @@ export default function SetupWizard() {
               </div>
               <div>
                 <label className="label">
-                  Quick 4-Digit PIN
+                  Quick 4-Digit PIN (Optional)
                 </label>
                 <input
                   type="password"
@@ -331,7 +338,7 @@ export default function SetupWizard() {
               </button>
               <button
                 type="button"
-                disabled={!ownerName.trim() || ownerPassword.length < 6}
+                disabled={!ownerName.trim() || (ownerPassword.length > 0 && ownerPassword.length < 6)}
                 onClick={() => {
                   setError(null);
                   setStep(3);

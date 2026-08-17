@@ -36,10 +36,9 @@ import MySales from './pages/pos/MySales';
 import SellerSettings from './pages/pos/SellerSettings';
 
 function HomeRedirect() {
-  const { user, loading, setupRequired } = useAuth();
+  const { user, loading } = useAuth();
   if (loading) return null;
-  if (setupRequired) return <Navigate to="/setup" replace />;
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) return <Navigate to="/admin" replace />;
   return <Navigate to={homeFor(user.role)} replace />;
 }
 
