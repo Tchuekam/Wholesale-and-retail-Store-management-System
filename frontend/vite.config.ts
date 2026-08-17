@@ -58,6 +58,8 @@ export default defineConfig({
         // A large product catalog can push the bundle past the default 2 MB cap.
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         cleanupOutdatedCaches: true,
+        skipWaiting: true,
+        clientsClaim: true,
         runtimeCaching: [
           {
             // Never serve a stale API response. All offline behaviour is explicit,
