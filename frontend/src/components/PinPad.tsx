@@ -67,24 +67,24 @@ export function PinPad({
 
   return (
     <div className="w-full max-w-xs mx-auto flex flex-col items-center select-none animate-scale-in">
-      <div className="w-12 h-12 rounded-2xl bg-royal-100 dark:bg-royal-950/60 text-royal-600 dark:text-royal-400 flex items-center justify-center mb-3">
-        <Lock size={22} strokeWidth={2.2} />
+      <div className="w-12 h-12 rounded-2xl bg-stone-100 dark:bg-stone-800 text-stone-800 dark:text-stone-200 flex items-center justify-center mb-3 shadow-xs">
+        <Lock size={20} strokeWidth={2.2} />
       </div>
 
-      <h2 className="text-xl font-bold text-ink-900 dark:text-ink-50 text-center">{title}</h2>
-      {subtitle && <p className="text-xs text-ink-500 text-center mt-1 mb-4">{subtitle}</p>}
+      <h2 className="section-title text-lg text-center">{title}</h2>
+      {subtitle && <p className="meta-label text-center mt-0.5 mb-3">{subtitle}</p>}
 
       {/* PIN Dots display */}
-      <div className="flex items-center gap-3 my-4">
+      <div className="flex items-center gap-3 my-3">
         {Array.from({ length: 4 }).map((_, idx) => {
           const filled = idx < pin.length;
           return (
             <div
               key={idx}
-              className={`w-4 h-4 rounded-full transition-all duration-200 ${
+              className={`w-3.5 h-3.5 rounded-full transition-all duration-200 ${
                 filled
-                  ? 'bg-royal-600 scale-110 shadow-sm'
-                  : 'border-2 border-ink-300 dark:border-ink-700 bg-transparent'
+                  ? 'bg-stone-900 dark:bg-stone-100 scale-110 shadow-xs'
+                  : 'border-2 border-stone-300 dark:border-stone-700 bg-transparent'
               }`}
             />
           );
@@ -92,22 +92,22 @@ export function PinPad({
       </div>
 
       {error && (
-        <p className="text-xs text-center font-medium text-danger bg-danger/10 px-3 py-1.5 rounded-lg mb-3 animate-shake">
+        <p className="text-xs text-center font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/50 border border-rose-200/60 dark:border-rose-800 px-3 py-1.5 rounded-full mb-3 animate-shake">
           {error}
         </p>
       )}
 
       {/* Numeric Keypad */}
-      <div className="grid grid-cols-3 gap-3 w-full mt-2">
+      <div className="grid grid-cols-3 gap-2.5 w-full mt-2">
         {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((d) => (
           <button
             key={d}
             type="button"
             disabled={loading}
             onClick={() => handleDigit(d)}
-            className="h-14 rounded-2xl bg-surface-card dark:bg-ink-900/80 border border-ink-200/80 dark:border-ink-800
-                       font-display font-semibold text-2xl text-ink-900 dark:text-ink-100 shadow-sm
-                       active:scale-95 active:bg-royal-50 dark:active:bg-royal-950/50 hover:border-royal-300 transition-all"
+            className="h-13 rounded-2xl inset-well !p-0
+                       font-display font-bold text-xl text-ink-900 dark:text-ink-50 shadow-xs
+                       active:scale-95 active:bg-stone-200 dark:active:bg-stone-800 hover:border-stone-400 transition-all flex items-center justify-center"
           >
             {d}
           </button>
@@ -117,7 +117,7 @@ export function PinPad({
           type="button"
           disabled={loading || pin.length === 0}
           onClick={handleClear}
-          className="h-14 rounded-2xl text-xs font-semibold text-ink-400 hover:text-ink-600 active:scale-95 transition-all flex items-center justify-center"
+          className="h-13 rounded-2xl text-[11px] font-bold text-stone-400 hover:text-stone-700 active:scale-95 transition-all flex items-center justify-center"
         >
           CLEAR
         </button>
@@ -126,9 +126,9 @@ export function PinPad({
           type="button"
           disabled={loading}
           onClick={() => handleDigit('0')}
-          className="h-14 rounded-2xl bg-surface-card dark:bg-ink-900/80 border border-ink-200/80 dark:border-ink-800
-                     font-display font-semibold text-2xl text-ink-900 dark:text-ink-100 shadow-sm
-                     active:scale-95 active:bg-royal-50 dark:active:bg-royal-950/50 hover:border-royal-300 transition-all"
+          className="h-13 rounded-2xl inset-well !p-0
+                     font-display font-bold text-xl text-ink-900 dark:text-ink-50 shadow-xs
+                     active:scale-95 active:bg-stone-200 dark:active:bg-stone-800 hover:border-stone-400 transition-all flex items-center justify-center"
         >
           0
         </button>
@@ -137,10 +137,10 @@ export function PinPad({
           type="button"
           disabled={loading}
           onClick={handleDelete}
-          className="h-14 rounded-2xl bg-surface-card dark:bg-ink-900/80 border border-ink-200/80 dark:border-ink-800
-                     text-ink-600 dark:text-ink-300 shadow-sm active:scale-95 hover:border-royal-300 transition-all flex items-center justify-center"
+          className="h-13 rounded-2xl inset-well !p-0
+                     text-stone-600 dark:text-stone-400 shadow-xs active:scale-95 hover:border-stone-400 transition-all flex items-center justify-center"
         >
-          <Delete size={22} />
+          <Delete size={20} />
         </button>
       </div>
 
@@ -150,7 +150,7 @@ export function PinPad({
             type="button"
             onClick={onCancel}
             disabled={loading}
-            className="btn-secondary flex-1 py-3 text-sm rounded-xl font-medium"
+            className="btn-secondary flex-1"
           >
             Back
           </button>
@@ -160,10 +160,10 @@ export function PinPad({
             type="button"
             onClick={handleSubmit}
             disabled={loading}
-            className="btn-primary flex-1 py-3 text-sm rounded-xl font-medium flex items-center justify-center gap-1.5"
+            className="pill-action flex-1"
           >
-            {loading ? <Loader2 size={16} className="animate-spin" /> : <ArrowRight size={16} />}
-            Enter
+            {loading ? <Loader2 size={15} className="animate-spin" /> : <ArrowRight size={15} />}
+            <span>Enter</span>
           </button>
         )}
       </div>

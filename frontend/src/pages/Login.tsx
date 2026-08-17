@@ -12,6 +12,7 @@ import {
   EyeOff,
   Server,
   RefreshCw,
+  User,
 } from 'lucide-react';
 import { useAuth, ApiError } from '../lib/auth';
 import { useT } from '../lib/i18n';
@@ -29,20 +30,16 @@ export default function Login() {
   const t = useT();
   const navigate = useNavigate();
 
-  // Mode: 'staff_select' | 'pin_entry' | 'password'
   const [mode, setMode] = useState<'staff_select' | 'pin_entry' | 'password'>('staff_select');
   const [selectedStaff, setSelectedStaff] = useState<OfflineUser | null>(null);
 
-  // Staff list
   const [staff, setStaff] = useState<OfflineUser[]>(() => getCachedStaffList());
   const [loadingStaff, setLoadingStaff] = useState(false);
 
-  // Password fields
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // State
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -52,7 +49,6 @@ export default function Login() {
   const [manualServerUrl, setManualServerUrl] = useState(() => getSavedServerUrl() || '');
   const [manualState, setManualState] = useState<'idle' | 'testing' | 'ok' | 'fail'>('idle');
 
-  // 1. Check for local LAN hub discovery
   const runDiscovery = async () => {
     setIsDiscovering(true);
     try {
@@ -66,7 +62,6 @@ export default function Login() {
     setIsDiscovering(false);
   };
 
-  // 2. Fetch staff list from hub or local cache
   const fetchStaff = async () => {
     setLoadingStaff(true);
     try {
@@ -76,7 +71,6 @@ export default function Login() {
         await cacheStaffList(res.staff);
       }
     } catch {
-      // Offline fallback: load from device cache
       const cached = getCachedStaffList();
       if (cached.length) setStaff(cached);
     } finally {
@@ -89,10 +83,8 @@ export default function Login() {
     fetchStaff();
   }, []);
 
-  // If already logged in, redirect (after all hooks)
   if (user) return <Navigate to={user.role === 'seller' ? '/pos' : '/admin'} replace />;
 
-  // Handle PIN submission
   const handlePinSubmit = async (pin: string) => {
     if (!selectedStaff) return;
     setError(null);
@@ -107,7 +99,6 @@ export default function Login() {
     }
   };
 
-  // Handle password submission
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -142,43 +133,44 @@ export default function Login() {
   return (
     <CanvasField className="flex flex-col items-center justify-center min-h-screen px-4 py-8">
       {/* Top Floating Language Switcher */}
-      <div className="w-full max-w-md flex justify-end mb-2.5">
+      <div className="w-full max-w-md flex justify-end mb-3">
         <LanguageToggle />
       </div>
 
-      <div className="w-full max-w-md bg-surface-card dark:bg-ink-950 border border-ink-200/80 dark:border-ink-800 rounded-3xl p-6 sm:p-8 shadow-2xl animate-fade-in relative">
+      <div className="w-full max-w-md card p-6 sm:p-8 animate-fade-in relative">
         {/* Store Brand Header */}
         <div className="flex flex-col items-center text-center mb-6">
-          <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-royal-500 to-royal-700 shadow-royal-glow flex items-center justify-center mb-3">
-            <Store className="text-white" size={28} strokeWidth={2.2} />
+          <div className="w-14 h-14 rounded-3xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 shadow-sm flex items-center justify-center mb-3">
+            <Store size={26} strokeWidth={2.2} />
           </div>
-          <h1 className="font-display font-extrabold text-2xl text-ink-900 dark:text-ink-50">
+          <h1 className="page-title text-xl sm:text-2xl">
             {store?.name || discoveredHub?.store_name || 'MAGIDA'}
           </h1>
-          <p className="text-xs text-ink-400 mt-0.5">{t('auth.systemSubtitle')}</p>
+          <p className="meta-label mt-1">{t('auth.systemSubtitle')}</p>
         </div>
 
         {/* Setup Wizard Banner for fresh installs */}
         {setupRequired && (
-          <div className="mb-6 p-4 rounded-2xl bg-royal-50 dark:bg-royal-950/60 border border-royal-200 dark:border-royal-800 text-center animate-scale-in">
-            <Sparkles className="mx-auto text-royal-600 dark:text-royal-400 mb-1.5" size={24} />
-            <h2 className="text-sm font-bold text-ink-900 dark:text-ink-50">{t('auth.welcomeTitle')}</h2>
-            <p className="text-xs text-ink-500 mt-1 mb-3">
+          <div className="mb-6 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/60 dark:border-amber-800/40 text-center animate-scale-in">
+            <Sparkles className="mx-auto text-amber-600 dark:text-amber-400 mb-1.5" size={22} />
+            <h2 className="text-xs font-bold text-ink-900 dark:text-ink-50">{t('auth.welcomeTitle')}</h2>
+            <p className="text-[11px] text-stone-500 dark:text-stone-400 mt-0.5 mb-3">
               {t('auth.setupNeeded')}
             </p>
             <button
               type="button"
               onClick={() => navigate('/setup')}
-              className="btn-primary w-full py-2.5 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 shadow-royal-glow"
+              className="pill-action w-full"
             >
-              {t('auth.startSetup')} <ArrowRight size={14} />
+              <span>{t('auth.startSetup')}</span>
+              <ArrowRight size={13} />
             </button>
           </div>
         )}
 
         {/* Local Discovery Status Banner */}
         {discoveredHub && (
-          <div className="mb-5 px-3 py-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/60 flex items-center justify-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+          <div className="mb-5 px-3.5 py-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200/60 dark:border-emerald-800/40 flex items-center justify-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
             <span>{t('auth.storeConnected', { name: discoveredHub.store_name })}</span>
           </div>
@@ -188,19 +180,19 @@ export default function Login() {
         {mode === 'staff_select' && (
           <div className="space-y-4 animate-scale-in">
             <div className="text-center">
-              <h2 className="text-sm font-bold text-ink-700 dark:text-ink-200 uppercase tracking-wider">
+              <h2 className="section-title text-sm">
                 {t('auth.selectAccount')}
               </h2>
-              <p className="text-xs text-ink-400 mt-0.5">{t('auth.selectAccountSubtitle')}</p>
+              <p className="meta-label mt-0.5">{t('auth.selectAccountSubtitle')}</p>
             </div>
 
             {loadingStaff && staff.length === 0 ? (
               <div className="py-8 flex flex-col items-center justify-center">
-                <Loader2 size={24} className="animate-spin text-royal-600 mb-2" />
-                <span className="text-xs text-ink-400">{t('auth.loadingCashiers')}</span>
+                <Loader2 size={22} className="animate-spin text-stone-900 dark:text-stone-100 mb-2" />
+                <span className="text-xs text-stone-400">{t('auth.loadingCashiers')}</span>
               </div>
             ) : staff.length > 0 ? (
-              <div className="grid grid-cols-2 gap-3 max-h-72 overflow-y-auto pr-1">
+              <div className="grid grid-cols-2 gap-2.5 max-h-72 overflow-y-auto pr-1">
                 {staff.map((member) => (
                   <button
                     key={member.id}
@@ -210,34 +202,32 @@ export default function Login() {
                       setMode('pin_entry');
                       setError(null);
                     }}
-                    className="p-3.5 rounded-2xl bg-surface dark:bg-ink-900 border border-ink-200/80 dark:border-ink-800
-                               hover:border-royal-400 dark:hover:border-royal-500 hover:shadow-md active:scale-95 transition-all
-                               flex flex-col items-center text-center group"
+                    className="inset-well p-3.5 flex flex-col items-center text-center group hover:border-stone-400 dark:hover:border-stone-600 transition active:scale-95"
                   >
-                    <div className="w-12 h-12 rounded-full bg-gradient-to-br from-royal-100 to-royal-200 dark:from-royal-950 dark:to-royal-900 text-royal-700 dark:text-royal-300 font-bold text-base flex items-center justify-center mb-2 group-hover:scale-105 transition-transform">
+                    <div className="w-11 h-11 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 font-display font-bold text-sm flex items-center justify-center mb-2 group-hover:scale-105 transition-transform shadow-xs">
                       {member.name.slice(0, 2).toUpperCase()}
                     </div>
                     <span className="text-xs font-bold text-ink-900 dark:text-ink-50 line-clamp-1">
                       {member.name}
                     </span>
-                    <span className="text-[10px] font-medium text-ink-400 capitalize mt-0.5">
+                    <span className="text-[10px] font-medium text-stone-400 capitalize mt-0.5">
                       {member.role}
                     </span>
                   </button>
                 ))}
               </div>
             ) : (
-              <div className="py-6 text-center text-xs text-ink-400">
+              <div className="py-6 text-center text-xs text-stone-400">
                 {t('auth.noCashiersFound')}
               </div>
             )}
 
             {/* Bottom Actions */}
-            <div className="pt-3 border-t border-ink-100 dark:border-ink-800/80 flex flex-col gap-2">
+            <div className="pt-3 border-t border-stone-200/60 dark:border-stone-800 flex flex-col gap-2">
               <button
                 type="button"
                 onClick={() => setMode('password')}
-                className="btn-secondary w-full py-2.5 text-xs font-medium rounded-xl flex items-center justify-center gap-1.5"
+                className="btn-secondary w-full"
               >
                 <Lock size={13} /> {t('auth.signInWithPassword')}
               </button>
@@ -245,7 +235,7 @@ export default function Login() {
               <button
                 type="button"
                 onClick={() => setScannerOpen(true)}
-                className="text-xs text-royal-600 dark:text-royal-400 font-semibold py-2 flex items-center justify-center gap-1.5 hover:underline"
+                className="text-xs text-stone-700 dark:text-stone-300 font-semibold py-1.5 flex items-center justify-center gap-1.5 hover:underline"
               >
                 <QrCode size={14} /> {t('auth.scanQr')}
               </button>
@@ -274,21 +264,21 @@ export default function Login() {
         {mode === 'password' && (
           <form onSubmit={handlePasswordSubmit} className="space-y-4 animate-scale-in">
             <div>
-              <h2 className="text-sm font-bold text-ink-900 dark:text-ink-50 text-center mb-1">
+              <h2 className="section-title text-sm text-center mb-0.5">
                 {t('auth.adminSignIn')}
               </h2>
-              <p className="text-xs text-ink-400 text-center mb-3">{t('auth.adminSignInSubtitle')}</p>
+              <p className="meta-label text-center mb-3">{t('auth.adminSignInSubtitle')}</p>
             </div>
 
             {error && (
-              <div className="p-3 rounded-xl bg-danger/10 text-danger text-xs font-medium flex items-center gap-2 animate-shake">
+              <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 text-xs font-semibold flex items-center gap-2 animate-shake border border-rose-200/60 dark:border-rose-800">
                 <AlertCircle size={15} className="shrink-0" />
                 <span>{error}</span>
               </div>
             )}
 
             <div>
-              <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1">
+              <label className="label">
                 {t('auth.emailOrUser')}
               </label>
               <input
@@ -303,7 +293,7 @@ export default function Login() {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1">
+              <label className="label">
                 {t('auth.password')}
               </label>
               <div className="relative">
@@ -318,7 +308,7 @@ export default function Login() {
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-ink-400 hover:text-ink-600"
+                  className="absolute right-3.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-600"
                 >
                   {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                 </button>
@@ -328,10 +318,10 @@ export default function Login() {
             <button
               type="submit"
               disabled={loading}
-              className="btn-primary w-full py-3.5 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 shadow-royal-glow"
+              className="pill-action w-full !py-3"
             >
-              {loading && <Loader2 size={16} className="animate-spin" />}
-              {t('auth.signIn')}
+              {loading && <Loader2 size={15} className="animate-spin" />}
+              <span>{t('auth.signIn')}</span>
             </button>
 
             <button
@@ -340,7 +330,7 @@ export default function Login() {
                 setMode('staff_select');
                 setError(null);
               }}
-              className="w-full text-xs text-ink-500 font-medium py-2 text-center hover:text-ink-800"
+              className="w-full text-xs text-stone-500 font-semibold py-1.5 text-center hover:text-stone-800 dark:hover:text-stone-200"
             >
               {t('auth.backToCashiers')}
             </button>
@@ -348,11 +338,11 @@ export default function Login() {
         )}
 
         {/* Discreet Diagnostics Link */}
-        <div className="text-center mt-5 pt-3 border-t border-ink-100 dark:border-ink-800/80">
+        <div className="text-center mt-5 pt-3 border-t border-stone-200/60 dark:border-stone-800">
           <button
             type="button"
             onClick={() => setShowAdvanced(!showAdvanced)}
-            className="text-[11px] font-medium text-ink-400 hover:text-royal-600 flex items-center justify-center gap-1 mx-auto"
+            className="text-[11px] font-medium text-stone-400 hover:text-stone-800 dark:hover:text-stone-200 flex items-center justify-center gap-1 mx-auto"
           >
             <Server size={12} /> {showAdvanced ? t('auth.hideNetwork') : t('auth.advancedNetwork')}
           </button>
@@ -360,10 +350,10 @@ export default function Login() {
 
         {/* Advanced Network Diagnostics Panel */}
         {showAdvanced && (
-          <div className="mt-3 p-4 rounded-2xl bg-ink-50 dark:bg-ink-900/80 border border-ink-200 dark:border-ink-800 space-y-3 animate-fade-in">
+          <div className="mt-3 p-4 inset-well space-y-3 animate-fade-in">
             <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-ink-600 dark:text-ink-300">{t('auth.hubUrl')}</span>
-              <button onClick={runDiscovery} className="text-royal-600 text-[11px] flex items-center gap-1 font-semibold">
+              <span className="font-semibold text-stone-700 dark:text-stone-300">{t('auth.hubUrl')}</span>
+              <button onClick={runDiscovery} className="text-stone-900 dark:text-stone-100 text-[11px] flex items-center gap-1 font-semibold">
                 <RefreshCw size={11} className={isDiscovering ? 'animate-spin' : ''} /> {t('auth.rescanLan')}
               </button>
             </div>
@@ -382,13 +372,13 @@ export default function Login() {
                 type="button"
                 onClick={handleManualSave}
                 disabled={manualState === 'testing'}
-                className="btn-secondary text-xs flex-1 py-1.5 rounded-lg"
+                className="btn-secondary text-xs flex-1 py-1.5 rounded-full"
               >
                 {manualState === 'testing' ? 'Testing...' : t('auth.saveAndTest')}
               </button>
             </div>
-            {manualState === 'ok' && <p className="text-[11px] text-success font-medium">✓ {t('auth.connSuccess')}</p>}
-            {manualState === 'fail' && <p className="text-[11px] text-danger font-medium">✗ {t('auth.connFail')}</p>}
+            {manualState === 'ok' && <p className="text-[11px] text-emerald-600 font-medium">✓ {t('auth.connSuccess')}</p>}
+            {manualState === 'fail' && <p className="text-[11px] text-rose-600 font-medium">✗ {t('auth.connFail')}</p>}
           </div>
         )}
       </div>

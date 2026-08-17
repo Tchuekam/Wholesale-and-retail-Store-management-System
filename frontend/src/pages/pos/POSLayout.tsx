@@ -1,10 +1,11 @@
 import React from 'react';
-import { NavLink, Outlet } from 'react-router-dom';
-import { Store, LogOut, ShoppingCart, Receipt, Settings as SettingsIcon } from 'lucide-react';
+import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { Store, LogOut, ShoppingCart, Receipt, Settings as SettingsIcon, LayoutDashboard } from 'lucide-react';
 import { useAuth } from '../../lib/auth';
 import { SyncIndicator } from '../../components/SyncIndicator';
+import { LanguageToggle } from '../../components/LanguageCard';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
-import { CanvasField, GlassBar } from '../../components/ui/Surface';
+import { CanvasField } from '../../components/ui/Surface';
 import { subscribeSyncStatus, type SyncStatus } from '../../lib/sync';
 import { useT } from '../../lib/i18n';
 
@@ -16,6 +17,7 @@ const TABS = [
 
 export default function POSLayout() {
   const { user, store, logout } = useAuth();
+  const navigate = useNavigate();
   const confirm = useConfirm();
   const t = useT();
   const [sync, setSync] = React.useState<SyncStatus | null>(null);
@@ -34,46 +36,60 @@ export default function POSLayout() {
     if (ok) logout();
   }
 
+  const isManagerOrAdmin = user?.role === 'admin' || user?.role === 'manager';
+
   return (
-    // dvh (not vh) so the layout tracks the phone's collapsing browser chrome
-    // instead of hiding the checkout button behind it.
     <CanvasField className="h-dvh flex flex-col overflow-hidden">
-      {/* Frosted chrome #1. The gradient canvas behind it is what makes the
-          blur read as glass rather than as flat grey. */}
-      <GlassBar className="shrink-0 pt-safe px-3 sm:px-4 border-x-0 border-t-0 border-b border-royal-100/60">
-        <div className="flex items-center justify-between gap-2 py-2.5">
+      {/* Top Header Bar */}
+      <header className="shrink-0 pt-safe px-3 sm:px-5 py-2.5 bg-white/80 dark:bg-stone-900/80 backdrop-blur-md border-b border-stone-200/70 dark:border-stone-800 z-20">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-royal-500 to-royal-700 flex items-center justify-center shrink-0">
-              <Store className="text-white" size={20} />
+            <div className="w-10 h-10 rounded-2xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 flex items-center justify-center shrink-0 shadow-sm">
+              <Store size={20} strokeWidth={2.2} />
             </div>
             <div className="min-w-0">
-              <div className="font-display font-bold text-[15px] leading-tight text-ink-900 truncate">
+              <div className="font-display font-bold text-sm leading-tight text-ink-900 dark:text-ink-50 truncate">
                 {store?.name || t('nav.pointOfSale')}
               </div>
-              <div className="text-[11px] leading-tight text-ink-400 truncate">{user?.name}</div>
+              <div className="text-[11px] text-stone-400 font-medium truncate mt-0.5">
+                {user?.name} · {user?.role}
+              </div>
             </div>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+
+          <div className="flex items-center gap-2 shrink-0">
             <SyncIndicator />
-            <button onClick={handleLogout} className="btn-icon" title={t('common.signOut')} aria-label={t('common.signOut')}>
-              <LogOut size={16} />
+            <LanguageToggle />
+            {isManagerOrAdmin && (
+              <button
+                onClick={() => navigate('/admin')}
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300 text-xs font-semibold hover:bg-stone-200 transition"
+              >
+                <LayoutDashboard size={13} /> Admin
+              </button>
+            )}
+            <button
+              onClick={handleLogout}
+              className="w-9 h-9 rounded-full border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 flex items-center justify-center hover:bg-rose-50 hover:text-rose-600 transition active:scale-95"
+              title={t('common.signOut')}
+              aria-label={t('common.signOut')}
+            >
+              <LogOut size={15} />
             </button>
           </div>
         </div>
-      </GlassBar>
+      </header>
 
-      {/* Scroll owner. The nav below is in normal flow, not fixed, so the till
-          never has to guess how much bottom padding clears it. */}
+      {/* Main Workspace Area */}
       <main className="flex-1 min-h-0 min-w-0">
         <Outlet />
       </main>
 
-      {/* Frosted chrome #2. Bottom-anchored because a cashier works the till
-          one-handed — both destinations must sit under the thumb. */}
-      <GlassBar
+      {/* Bottom Navigation Pill Dock */}
+      <nav
         aria-label={t('nav.pointOfSale')}
         role="navigation"
-        className="shrink-0 border-x-0 border-b-0 border-t border-royal-100/60 px-3 pt-2 pb-safe"
+        className="shrink-0 bg-white/90 dark:bg-stone-900/90 backdrop-blur-md border-t border-stone-200/70 dark:border-stone-800 px-3 pt-2 pb-safe"
       >
         <div className="max-w-md mx-auto flex items-center gap-2">
           {TABS.map(({ to, end, icon: Icon, labelKey }) => (
@@ -82,22 +98,24 @@ export default function POSLayout() {
               to={to}
               end={end}
               className={({ isActive }) =>
-                `flex-1 flex items-center justify-center gap-2 min-h-[52px] px-3 rounded-2xl
-                 text-sm font-semibold transition-all duration-150 active:scale-[0.97] ${
-                   isActive ? 'bg-royal-600 text-white' : 'text-ink-500 hover:bg-white/70 hover:text-ink-900'
+                `flex-1 flex items-center justify-center gap-2 min-h-[46px] px-3 rounded-full
+                 text-xs font-semibold transition-all duration-150 active:scale-[0.97] ${
+                   isActive
+                     ? 'bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 shadow-sm'
+                     : 'text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800 hover:text-stone-900 dark:hover:text-stone-100'
                  }`
               }
             >
               {({ isActive }) => (
                 <>
-                  <Icon size={20} strokeWidth={isActive ? 2.4 : 2} />
+                  <Icon size={17} strokeWidth={isActive ? 2.3 : 1.8} />
                   <span className="truncate">{t(labelKey)}</span>
                 </>
               )}
             </NavLink>
           ))}
         </div>
-      </GlassBar>
+      </nav>
     </CanvasField>
   );
 }

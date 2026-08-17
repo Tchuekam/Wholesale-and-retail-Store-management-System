@@ -111,29 +111,29 @@ export default function SetupWizard() {
   return (
     <CanvasField className="flex flex-col items-center justify-center min-h-screen px-4 py-8">
       {/* Top Floating Language Switcher */}
-      <div className="w-full max-w-lg flex justify-end mb-2.5">
+      <div className="w-full max-w-lg flex justify-end mb-3">
         <LanguageToggle />
       </div>
 
-      <div className="w-full max-w-lg bg-surface-card dark:bg-ink-950 border border-ink-200/80 dark:border-ink-800 rounded-3xl p-6 sm:p-8 shadow-2xl animate-fade-in relative">
+      <div className="w-full max-w-lg card p-6 sm:p-8 animate-fade-in relative">
         {/* Header Branding */}
-        <div className="flex items-center justify-between mb-6 pb-4 border-b border-ink-100 dark:border-ink-800">
+        <div className="flex items-center justify-between mb-6 pb-4 border-b border-stone-200/60 dark:border-stone-800">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-royal-500 to-royal-700 text-white flex items-center justify-center shadow-royal-glow">
+            <div className="w-11 h-11 rounded-2xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 flex items-center justify-center shadow-sm">
               <Store size={20} strokeWidth={2.2} />
             </div>
             <div>
-              <h1 className="text-lg font-bold text-ink-900 dark:text-ink-50">Magida Setup</h1>
-              <p className="text-xs text-ink-400">First-time Store Configuration</p>
+              <h1 className="section-title text-base">Magida Setup</h1>
+              <p className="meta-label">First-time Store Configuration</p>
             </div>
           </div>
-          <div className="text-xs font-semibold text-royal-600 dark:text-royal-400 bg-royal-50 dark:bg-royal-950/60 px-3 py-1.5 rounded-full">
+          <div className="badge badge-neutral text-xs">
             Step {step} of 4
           </div>
         </div>
 
         {error && (
-          <div className="mb-5 p-3.5 rounded-xl bg-danger/10 text-danger text-xs font-medium animate-shake">
+          <div className="mb-5 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200/60 dark:border-rose-800 text-rose-600 text-xs font-semibold animate-shake">
             {error}
           </div>
         )}
@@ -142,14 +142,14 @@ export default function SetupWizard() {
         {step === 1 && (
           <div className="space-y-4 animate-scale-in">
             <div>
-              <h2 className="text-xl font-bold text-ink-900 dark:text-ink-50">Name Your Store</h2>
-              <p className="text-xs text-ink-500 mt-1">
+              <h2 className="section-title text-lg">Name Your Store</h2>
+              <p className="meta-label mt-0.5">
                 Enter your supermarket name and details as they should appear on receipts.
               </p>
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1.5">
+              <label className="label">
                 Store Name *
               </label>
               <input
@@ -165,7 +165,7 @@ export default function SetupWizard() {
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1.5">
+                <label className="label">
                   Phone Number
                 </label>
                 <input
@@ -177,7 +177,7 @@ export default function SetupWizard() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1.5">
+                <label className="label">
                   Currency
                 </label>
                 <select
@@ -195,7 +195,7 @@ export default function SetupWizard() {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1.5">
+              <label className="label">
                 Address / Location
               </label>
               <input
@@ -208,7 +208,7 @@ export default function SetupWizard() {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1.5">
+              <label className="label">
                 Receipt Tagline
               </label>
               <input
@@ -227,9 +227,10 @@ export default function SetupWizard() {
                 setError(null);
                 setStep(2);
               }}
-              className="btn-primary w-full py-3.5 rounded-xl font-semibold flex items-center justify-center gap-2 mt-4"
+              className="pill-action w-full mt-4"
             >
-              Continue to Owner Account <ArrowRight size={16} />
+              <span>Continue to Owner Account</span>
+              <ArrowRight size={14} />
             </button>
           </div>
         )}
@@ -238,14 +239,14 @@ export default function SetupWizard() {
         {step === 2 && (
           <div className="space-y-4 animate-scale-in">
             <div>
-              <h2 className="text-xl font-bold text-ink-900 dark:text-ink-50">Create Owner Account</h2>
-              <p className="text-xs text-ink-500 mt-1">
+              <h2 className="section-title text-lg">Create Owner Account</h2>
+              <p className="meta-label mt-0.5">
                 This administrator account controls store settings, reports, and staff permissions.
               </p>
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1.5">
+              <label className="label">
                 Owner / Manager Name *
               </label>
               <input
@@ -260,7 +261,7 @@ export default function SetupWizard() {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1.5">
+              <label className="label">
                 Email or Username
               </label>
               <input
@@ -274,7 +275,7 @@ export default function SetupWizard() {
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1.5">
+                <label className="label">
                   Password *
                 </label>
                 <input
@@ -287,7 +288,7 @@ export default function SetupWizard() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1.5">
+                <label className="label">
                   Quick 4-Digit PIN
                 </label>
                 <input
@@ -302,13 +303,13 @@ export default function SetupWizard() {
               </div>
             </div>
 
-            <div className="flex gap-3 pt-2">
+            <div className="flex gap-2.5 pt-2">
               <button
                 type="button"
                 onClick={() => setStep(1)}
-                className="btn-secondary py-3.5 px-4 rounded-xl font-medium flex items-center gap-1.5"
+                className="btn-secondary"
               >
-                <ArrowLeft size={16} /> Back
+                <ArrowLeft size={14} /> Back
               </button>
               <button
                 type="button"
@@ -317,9 +318,10 @@ export default function SetupWizard() {
                   setError(null);
                   setStep(3);
                 }}
-                className="btn-primary flex-1 py-3.5 rounded-xl font-semibold flex items-center justify-center gap-2"
+                className="pill-action flex-1"
               >
-                Continue to Staff <ArrowRight size={16} />
+                <span>Continue to Staff</span>
+                <ArrowRight size={14} />
               </button>
             </div>
           </div>
@@ -330,17 +332,17 @@ export default function SetupWizard() {
           <div className="space-y-4 animate-scale-in">
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-xl font-bold text-ink-900 dark:text-ink-50">Add Cashiers & Staff</h2>
-                <p className="text-xs text-ink-500 mt-0.5">
+                <h2 className="section-title text-lg">Add Cashiers & Staff</h2>
+                <p className="meta-label mt-0.5">
                   Set quick 4-digit PINs so sellers can sign in with 1 tap.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={addStaffRow}
-                className="btn-secondary text-xs px-3 py-1.5 rounded-xl flex items-center gap-1 shrink-0"
+                className="btn-secondary text-xs"
               >
-                <Plus size={14} /> Add Cashier
+                <Plus size={13} /> Add Cashier
               </button>
             </div>
 
@@ -348,19 +350,19 @@ export default function SetupWizard() {
               {staffList.map((st, idx) => (
                 <div
                   key={idx}
-                  className="flex items-center gap-2 p-3 rounded-2xl bg-surface dark:bg-ink-900 border border-ink-200/80 dark:border-ink-800"
+                  className="flex items-center gap-2 inset-well !p-2.5"
                 >
                   <input
                     type="text"
                     placeholder="Cashier Name"
                     value={st.name}
                     onChange={(e) => updateStaffRow(idx, 'name', e.target.value)}
-                    className="input flex-1 py-1.5 text-sm"
+                    className="input flex-1 !min-h-[38px] text-xs"
                   />
                   <select
                     value={st.role}
                     onChange={(e) => updateStaffRow(idx, 'role', e.target.value as any)}
-                    className="input w-28 py-1.5 text-xs"
+                    className="input w-24 !min-h-[38px] text-xs"
                   >
                     <option value="seller">Cashier</option>
                     <option value="manager">Manager</option>
@@ -372,37 +374,37 @@ export default function SetupWizard() {
                     placeholder="PIN"
                     value={st.pin}
                     onChange={(e) => updateStaffRow(idx, 'pin', e.target.value)}
-                    className="input w-20 py-1.5 text-center font-mono text-sm tracking-wider"
+                    className="input w-18 !min-h-[38px] text-center font-mono text-xs tracking-wider"
                   />
                   {staffList.length > 1 && (
                     <button
                       type="button"
                       onClick={() => removeStaffRow(idx)}
-                      className="p-2 text-ink-400 hover:text-danger rounded-lg transition-colors"
+                      className="p-1.5 text-stone-400 hover:text-rose-600 rounded-full transition-colors"
                     >
-                      <Trash2 size={15} />
+                      <Trash2 size={14} />
                     </button>
                   )}
                 </div>
               ))}
             </div>
 
-            <div className="flex gap-3 pt-2">
+            <div className="flex gap-2.5 pt-2">
               <button
                 type="button"
                 onClick={() => setStep(2)}
-                className="btn-secondary py-3.5 px-4 rounded-xl font-medium flex items-center gap-1.5"
+                className="btn-secondary"
               >
-                <ArrowLeft size={16} /> Back
+                <ArrowLeft size={14} /> Back
               </button>
               <button
                 type="button"
                 disabled={loading}
                 onClick={handleFinishSetup}
-                className="btn-primary flex-1 py-3.5 rounded-xl font-semibold flex items-center justify-center gap-2"
+                className="pill-action flex-1"
               >
-                {loading ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />}
-                Create & Launch Store
+                {loading ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />}
+                <span>Create & Launch Store</span>
               </button>
             </div>
           </div>
@@ -411,34 +413,34 @@ export default function SetupWizard() {
         {/* STEP 4: READY */}
         {step === 4 && (
           <div className="py-6 flex flex-col items-center text-center space-y-5 animate-scale-in">
-            <div className="w-20 h-20 rounded-3xl bg-success/15 text-success flex items-center justify-center shadow-lg">
-              <CheckCircle2 size={48} />
+            <div className="w-16 h-16 rounded-3xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 flex items-center justify-center shadow-sm">
+              <CheckCircle2 size={36} />
             </div>
 
             <div>
-              <h2 className="text-2xl font-extrabold text-ink-900 dark:text-ink-50">
+              <h2 className="page-title text-xl">
                 Your Store is Ready!
               </h2>
-              <p className="text-sm font-medium text-royal-600 dark:text-royal-400 mt-1">
+              <p className="text-xs font-semibold text-stone-500 mt-1">
                 {storeName}
               </p>
             </div>
 
-            <div className="w-full bg-surface dark:bg-ink-900 border border-ink-200/80 dark:border-ink-800 rounded-2xl p-4 text-left space-y-2.5 text-xs text-ink-600 dark:text-ink-300">
+            <div className="w-full inset-well p-4 text-left space-y-2 text-xs text-stone-600 dark:text-stone-300">
               <div className="flex items-center gap-2">
-                <CheckCircle2 size={15} className="text-success shrink-0" />
+                <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
                 <span>Store & receipt settings configured</span>
               </div>
               <div className="flex items-center gap-2">
-                <CheckCircle2 size={15} className="text-success shrink-0" />
+                <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
                 <span>Local database & products initialized</span>
               </div>
               <div className="flex items-center gap-2">
-                <CheckCircle2 size={15} className="text-success shrink-0" />
+                <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
                 <span>Local network discovery & pairing active</span>
               </div>
               <div className="flex items-center gap-2">
-                <CheckCircle2 size={15} className="text-success shrink-0" />
+                <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
                 <span>100% Offline-first operation enabled</span>
               </div>
             </div>
@@ -446,9 +448,10 @@ export default function SetupWizard() {
             <button
               type="button"
               onClick={() => navigate('/admin', { replace: true })}
-              className="btn-primary w-full py-4 rounded-2xl text-base font-bold flex items-center justify-center gap-2 shadow-royal-glow"
+              className="pill-action w-full !py-3.5 text-sm"
             >
-              Start Using Magida <ArrowRight size={18} />
+              <span>Start Using Magida</span>
+              <ArrowRight size={15} />
             </button>
           </div>
         )}

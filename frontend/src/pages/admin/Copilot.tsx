@@ -3,19 +3,12 @@ import { Link } from 'react-router-dom';
 import {
   Sparkles, Send, Loader2, ChevronRight, TrendingUp, TrendingDown,
   PackageX, AlertTriangle, ShieldAlert, CheckCircle2, Users, MessageSquareText,
+  ArrowRight
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { formatMoney, formatNumber } from '../../lib/format';
 import { PageHeader } from '../../components/ui/Surface';
 import { useT, type TranslationKey } from '../../lib/i18n';
-
-/**
- * MAGIDA COPILOT — ask the business a question.
- *
- * The server classifies the question and answers it from real sales data,
- * returning a translation key plus variables rather than a finished sentence,
- * so the answer renders in whichever of the five languages the device runs.
- */
 
 interface Insight {
   type: string;
@@ -77,13 +70,6 @@ const INSIGHT_ICONS: Record<string, React.ComponentType<any>> = {
   all_clear: CheckCircle2,
 };
 
-const SEVERITY_TONE: Record<string, string> = {
-  critical: 'bg-danger-soft text-danger',
-  warning: 'bg-amber-400/15 text-amber-600',
-  good: 'bg-royal-100 text-royal-600',
-  info: 'bg-ink/[0.06] text-ink/60',
-};
-
 const ACTION_LABEL: Record<string, TranslationKey> = {
   reorder: 'insights.actionReorder',
   create_po: 'copilot.actionCreatePO',
@@ -93,15 +79,15 @@ const ACTION_LABEL: Record<string, TranslationKey> = {
   review_customers: 'insights.actionReviewCustomers',
 };
 
-const STATUS_TONE: Record<string, string> = {
-  out_of_stock: 'bg-danger-soft text-danger',
-  critical: 'bg-danger-soft text-danger',
-  reorder: 'bg-amber-400/15 text-amber-600',
-  dead: 'bg-ink/[0.06] text-ink/60',
-  slow: 'bg-ink/[0.06] text-ink/60',
-  vip: 'bg-royal-100 text-royal-600',
-  at_risk: 'bg-amber-400/15 text-amber-600',
-  lost: 'bg-danger-soft text-danger',
+const STATUS_BADGE: Record<string, string> = {
+  out_of_stock: 'badge-danger',
+  critical: 'badge-danger',
+  reorder: 'badge-warning',
+  dead: 'badge-neutral',
+  slow: 'badge-neutral',
+  vip: 'badge-success',
+  at_risk: 'badge-warning',
+  lost: 'badge-danger',
 };
 
 export default function Copilot() {
@@ -129,7 +115,6 @@ export default function Copilot() {
     [loading, t]
   );
 
-  // Open with the briefing so the screen is useful before anything is typed.
   useEffect(() => {
     ask(t('copilot.qBriefing'));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -141,33 +126,38 @@ export default function Copilot() {
   };
 
   return (
-    <div className="space-y-4 max-w-4xl">
+    <div className="space-y-6 max-w-4xl">
       <PageHeader title={t('copilot.title')} subtitle={t('copilot.subtitle')} />
 
-      {/* Ask box */}
-      <form onSubmit={submit} className="card p-3 sm:p-4">
+      {/* Ask Box (Tactile Input Card) */}
+      <form onSubmit={submit} className="card p-4 sm:p-5 space-y-3">
         <div className="flex items-center gap-2">
-          <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-royal-500 to-royal-700 text-white
-                           flex items-center justify-center shrink-0 shadow-royal-glow">
-            <Sparkles size={18} />
-          </span>
-          <input
-            ref={inputRef}
-            value={question}
-            onChange={(e) => setQuestion(e.target.value)}
-            placeholder={t('copilot.placeholder')}
-            className="input flex-1 !min-h-[44px]"
-            maxLength={300}
-            aria-label={t('copilot.placeholder')}
-          />
-          <button type="submit" disabled={loading || !question.trim()} className="btn-primary !px-3 !min-h-[44px]">
-            {loading ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />}
+          <div className="relative flex-1">
+            <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400">
+              <Sparkles size={16} />
+            </span>
+            <input
+              ref={inputRef}
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              placeholder={t('copilot.placeholder')}
+              className="pill-search"
+              maxLength={300}
+              aria-label={t('copilot.placeholder')}
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={loading || !question.trim()}
+            className="pill-action shrink-0"
+          >
+            {loading ? <Loader2 size={15} className="animate-spin" /> : <Send size={14} />}
             <span className="hidden sm:inline">{t('copilot.ask')}</span>
           </button>
         </div>
 
-        {/* Starter questions */}
-        <div className="flex flex-wrap gap-1.5 mt-3">
+        {/* Starter Question Pills */}
+        <div className="flex flex-wrap gap-1.5 pt-1">
           {SUGGESTED.map((s) => (
             <button
               key={s.key}
@@ -176,8 +166,7 @@ export default function Copilot() {
                 setQuestion(t(s.q));
                 ask(t(s.q));
               }}
-              className="text-xs font-medium px-2.5 py-1.5 rounded-full border border-black/5
-                         bg-white/60 text-ink/60 hover:text-royal-600 hover:border-royal-200 transition"
+              className="chip chip-off !min-h-[32px] !py-1 text-[11px]"
             >
               {t(s.q)}
             </button>
@@ -186,35 +175,43 @@ export default function Copilot() {
       </form>
 
       {error && (
-        <div className="card p-4 text-sm text-danger bg-danger-soft border-danger/20">{error}</div>
+        <div className="card p-4 text-xs font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 animate-shake">
+          {error}
+        </div>
       )}
 
       {loading && !answer && (
-        <div className="card p-8 flex items-center justify-center gap-2 text-ink/40 text-sm">
-          <Loader2 size={16} className="animate-spin" /> {t('copilot.thinking')}
+        <div className="card p-12 flex flex-col items-center justify-center gap-2 text-stone-400 text-xs animate-fade-in">
+          <Loader2 size={20} className="animate-spin text-stone-900 dark:text-stone-100" />
+          <span>{t('copilot.thinking')}</span>
         </div>
       )}
 
       {answer && (
-        <div className="card p-4 sm:p-5 space-y-4">
-          {/* Headline — the actual answer, in the device's language */}
-          <div className="flex items-start gap-3">
-            <span className="w-8 h-8 rounded-lg bg-royal-100 text-royal-600 flex items-center justify-center shrink-0">
-              <MessageSquareText size={16} />
+        <div className="card p-5 sm:p-7 space-y-6 animate-scale-in">
+          {/* Headline Answer Block */}
+          <div className="flex items-start gap-3.5 pb-4 border-b border-stone-200/60 dark:border-stone-800">
+            <span className="w-10 h-10 rounded-2xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 flex items-center justify-center shrink-0 shadow-sm">
+              <MessageSquareText size={18} />
             </span>
-            <p className="text-[15px] leading-snug font-medium pt-1">
-              {t(answer.headline.code, formatVars(answer.headline.vars))}
-            </p>
+            <div className="min-w-0 pt-0.5">
+              <div className="text-[11px] font-bold text-stone-400 uppercase tracking-wider mb-0.5">
+                AI Copilot Response
+              </div>
+              <p className="text-base sm:text-lg font-bold text-ink-900 dark:text-ink-50 leading-snug">
+                {t(answer.headline.code, formatVars(answer.headline.vars))}
+              </p>
+            </div>
           </div>
 
-          {/* Headline figures */}
+          {/* Headline Stats Grid */}
           {answer.stats && answer.stats.length > 0 && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               {answer.stats.map((s, i) => (
-                <div key={i} className="rounded-xl bg-ink/[0.02] border border-black/5 px-3 py-2.5">
-                  <div className="text-[11px] text-ink/50">{t(s.label)}</div>
-                  <div className={`font-display font-bold text-base tabular-nums ${
-                    s.signed ? (s.value < 0 ? 'text-danger' : 'text-royal-600') : ''
+                <div key={i} className="inset-well p-3.5">
+                  <div className="meta-label mb-0.5">{t(s.label)}</div>
+                  <div className={`font-display font-extrabold text-lg tabular-nums text-ink-900 dark:text-ink-50 ${
+                    s.signed ? (s.value < 0 ? 'text-rose-600' : 'text-emerald-600') : ''
                   }`}>
                     {s.signed && s.value > 0 ? '+' : ''}
                     {s.money ? formatMoney(s.value) : formatNumber(s.value, 0)}
@@ -224,21 +221,26 @@ export default function Copilot() {
             </div>
           )}
 
-          {/* Briefing insights */}
-          {answer.insights && (
+          {/* Key Insights List */}
+          {answer.insights && answer.insights.length > 0 && (
             <div className="space-y-2">
               {answer.insights.map((insight, i) => {
                 const Icon = INSIGHT_ICONS[insight.type] || Sparkles;
                 const label = insight.action ? ACTION_LABEL[insight.action.kind] : null;
                 return (
-                  <div key={i} className="flex items-center gap-3 rounded-xl border border-black/5 bg-white/40 px-3 py-2.5">
-                    <span className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${SEVERITY_TONE[insight.severity]}`}>
-                      <Icon size={16} />
-                    </span>
-                    <p className="min-w-0 flex-1 text-sm leading-snug">{t(insight.code, formatVars(insight.vars))}</p>
+                  <div key={i} className="inset-well p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-8 h-8 rounded-full bg-white dark:bg-stone-800 text-stone-800 dark:text-stone-200 flex items-center justify-center shrink-0 shadow-xs">
+                        <Icon size={15} />
+                      </span>
+                      <p className="text-xs font-medium text-ink-900 dark:text-ink-50 leading-relaxed min-w-0">
+                        {t(insight.code, formatVars(insight.vars))}
+                      </p>
+                    </div>
                     {insight.action && label && (
-                      <Link to={insight.action.to} className="shrink-0 link-action whitespace-nowrap">
-                        {t(label)} <ChevronRight size={14} />
+                      <Link to={insight.action.to} className="pill-action text-[11px] !py-1.5 !px-3 shrink-0 self-end sm:self-auto">
+                        <span>{t(label)}</span>
+                        <ChevronRight size={12} />
                       </Link>
                     )}
                   </div>
@@ -247,25 +249,23 @@ export default function Copilot() {
             </div>
           )}
 
-          {/* Tabular results */}
+          {/* Tabular Structured Results */}
           {answer.rows && answer.rows.length > 0 && (
-            <div className="rounded-xl border border-black/5 overflow-hidden divide-y divide-black/5">
+            <div className="inset-well !p-0 overflow-hidden divide-y divide-stone-200/60 dark:divide-stone-800">
               {answer.rows.map((row, i) => (
-                <div key={i} className="flex items-center gap-3 px-3 py-2.5 bg-white/40">
-                  <span className="w-6 text-xs font-mono text-ink/30 shrink-0">{i + 1}</span>
+                <div key={i} className="flex items-center gap-3 p-3.5 hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition">
+                  <span className="w-6 text-xs font-mono font-bold text-stone-400 shrink-0">{i + 1}</span>
                   <div className="min-w-0 flex-1">
-                    <div className="text-sm font-medium truncate">{row.label}</div>
-                    <div className="text-[11px] text-ink/40 truncate">{rowCaption(row, answer.format, t)}</div>
+                    <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{row.label}</div>
+                    <div className="text-[11px] text-stone-400 truncate">{rowCaption(row, answer.format, t)}</div>
                   </div>
                   {row.status && (
-                    <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${
-                      STATUS_TONE[row.status] || 'bg-ink/[0.06] text-ink/60'
-                    }`}>
+                    <span className={`badge ${STATUS_BADGE[row.status] || 'badge-neutral'} shrink-0`}>
                       {t(`copilot.status_${row.status}` as TranslationKey)}
                     </span>
                   )}
-                  <div className={`text-sm font-bold tabular-nums shrink-0 ${
-                    row.signed ? (row.value < 0 ? 'text-danger' : 'text-royal-600') : ''
+                  <div className={`text-xs font-extrabold tabular-nums text-ink-900 dark:text-ink-50 shrink-0 ${
+                    row.signed ? (row.value < 0 ? 'text-rose-600' : 'text-emerald-600') : ''
                   }`}>
                     {rowValue(row, answer.format)}
                   </div>
@@ -274,13 +274,13 @@ export default function Copilot() {
             </div>
           )}
 
-          {/* One-tap actions */}
+          {/* Quick Actions */}
           {answer.actions && answer.actions.length > 0 && (
-            <div className="flex flex-wrap gap-2 pt-1">
+            <div className="flex flex-wrap gap-2 pt-2">
               {answer.actions.map((a, i) => (
-                <Link key={i} to={a.to} className="btn-secondary !min-h-[40px] text-xs">
-                  {t(ACTION_LABEL[a.kind] || 'insights.actionViewReports')}
-                  <ChevronRight size={14} />
+                <Link key={i} to={a.to} className="pill-action text-xs">
+                  <span>{t(ACTION_LABEL[a.kind] || 'insights.actionViewReports')}</span>
+                  <ArrowRight size={13} />
                 </Link>
               ))}
             </div>
@@ -291,9 +291,6 @@ export default function Copilot() {
   );
 }
 
-/* -------------------------------------------------------------------------- */
-
-/** Money-shaped variables are formatted for the device's locale before display. */
 function formatVars(vars: Record<string, string | number>): Record<string, string | number> {
   const out: Record<string, string | number> = { ...vars };
   for (const key of ['revenue', 'value', 'profit', 'average', 'current', 'previous']) {
@@ -302,7 +299,6 @@ function formatVars(vars: Record<string, string | number>): Record<string, strin
   return out;
 }
 
-/** The value column means something different per answer shape. */
 function rowValue(row: Row, format?: string): string {
   switch (format) {
     case 'reorder':
@@ -316,7 +312,6 @@ function rowValue(row: Row, format?: string): string {
   }
 }
 
-/** The caption under each row, explaining the number in context. */
 function rowCaption(row: Row, format: string | undefined, t: (k: TranslationKey, v?: any) => string): string {
   switch (format) {
     case 'product_revenue':

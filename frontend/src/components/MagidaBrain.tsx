@@ -2,21 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Sparkles, AlertTriangle, PackageX, TrendingUp, TrendingDown, ShieldAlert,
-  CheckCircle2, ChevronRight, Users,
+  CheckCircle2, ChevronRight, Users, ArrowRight
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatMoney, formatNumber, getLocale } from '../lib/format';
 import { useT, type TranslationKey } from '../lib/i18n';
-
-/**
- * MAGIDA BRAIN — the proactive briefing at the top of the dashboard.
- *
- * The server (`/reports/insights`) sends language-agnostic insights: a
- * translation `code`, raw `vars`, a `severity` and a one-tap `action`. This
- * component renders them in the device's language, formatting money and weekday
- * names locally. If the server is unreachable it renders nothing — the owner is
- * offline and the rest of the dashboard already tells that story.
- */
 
 interface Insight {
   type: string;
@@ -37,12 +27,11 @@ const ICONS: Record<string, typeof AlertTriangle> = {
   all_clear: CheckCircle2,
 };
 
-// Severity → colour. Mirrors the tones the dashboard already uses.
 const TONE: Record<Insight['severity'], string> = {
-  critical: 'bg-danger-soft text-danger',
-  warning: 'bg-amber-400/15 text-amber-600',
-  good: 'bg-royal-100 text-royal-600',
-  info: 'bg-ink/[0.06] text-ink/60',
+  critical: 'badge-danger',
+  warning: 'badge-warning',
+  good: 'badge-success',
+  info: 'badge-neutral',
 };
 
 const ACTION_LABEL: Record<string, TranslationKey> = {
@@ -53,9 +42,7 @@ const ACTION_LABEL: Record<string, TranslationKey> = {
   review_customers: 'insights.actionReviewCustomers',
 };
 
-/** Localised weekday name from a 0=Sunday..6=Saturday index. */
 function weekdayName(dow: number): string {
-  // 2023-01-01 was a Sunday; add the index to land on the right day.
   const d = new Date(Date.UTC(2023, 0, 1 + dow));
   return new Intl.DateTimeFormat(getLocale(), { weekday: 'long' }).format(d);
 }
@@ -80,53 +67,80 @@ export function MagidaBrain() {
     };
   }, []);
 
-  // Nothing to show yet, or offline: stay out of the way.
   if (failed || !insights || insights.length === 0) return null;
 
   const allClear = insights.length === 1 && insights[0].type === 'all_clear';
 
   return (
-    <div className="card p-4 sm:p-5">
-      <div className="flex items-center gap-2 mb-3">
-        <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-royal-500 to-royal-700 text-white
-                         flex items-center justify-center shrink-0 shadow-royal-glow">
-          <Sparkles size={16} />
-        </span>
-        <div className="min-w-0">
-          <h2 className="font-display font-bold text-sm leading-tight">{t('insights.heading')}</h2>
-          <p className="text-[11px] text-ink/40 leading-tight">
-            {allClear ? t('insights.allClearSub') : t('insights.subheading', { count: insights.length })}
-          </p>
+    <div className="card p-5 sm:p-6 relative overflow-hidden">
+      <div className="flex items-center justify-between mb-4">
+        <div className="flex items-center gap-2.5">
+          <span className="w-9 h-9 rounded-2xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 flex items-center justify-center shrink-0 shadow-sm">
+            <Sparkles size={17} strokeWidth={2.2} />
+          </span>
+          <div>
+            <h2 className="section-title">{t('insights.heading')}</h2>
+            <p className="meta-label">
+              {allClear ? t('insights.allClearSub') : t('insights.subheading', { count: insights.length })}
+            </p>
+          </div>
         </div>
+        <Link
+          to="/admin/copilot"
+          className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 text-stone-800 dark:text-stone-200 text-xs font-semibold transition active:scale-95"
+        >
+          <span>Ask Copilot</span>
+          <ArrowRight size={13} />
+        </Link>
       </div>
 
-      <div className="space-y-2">
-        {insights.map((insight, idx) => {
-          const Icon = ICONS[insight.type] || Sparkles;
-          const vars: Record<string, string | number> = { ...insight.vars };
-          if (insight.vars.value != null) vars.value = formatMoney(insight.vars.value);
-          if (insight.vars.weekday != null) vars.weekday = weekdayName(Number(insight.vars.weekday));
-          if (vars.qty != null) vars.qty = formatNumber(vars.qty as number, 0);
+      <div className="space-y-2.5">
+        {insights.map((it, idx) => {
+          const Icon = ICONS[it.type] || Sparkles;
+          const formattedVars: Record<string, any> = { ...it.vars };
+          if (typeof formattedVars.value === 'number') {
+            formattedVars.value = formatMoney(formattedVars.value);
+          }
+          if (typeof formattedVars.amount === 'number') {
+            formattedVars.amount = formatMoney(formattedVars.amount);
+          }
+          if (typeof formattedVars.count === 'number') {
+            formattedVars.count = formatNumber(formattedVars.count);
+          }
+          if (typeof formattedVars.weekday === 'number') {
+            formattedVars.weekday = weekdayName(formattedVars.weekday);
+          }
 
-          const actionLabel = insight.action ? ACTION_LABEL[insight.action.kind] : null;
+          const message = t(it.code, formattedVars);
+          const actionKey = it.action ? ACTION_LABEL[it.action.kind] : null;
 
           return (
             <div
               key={idx}
-              className="flex items-center gap-3 rounded-xl border border-black/5 bg-white/40 px-3 py-2.5"
+              className="inset-well p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
             >
-              <span className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${TONE[insight.severity]}`}>
-                <Icon size={16} />
-              </span>
-              <p className="min-w-0 flex-1 text-sm leading-snug">{t(insight.code, vars)}</p>
-              {insight.action && actionLabel && (
+              <div className="flex items-start gap-3 min-w-0">
+                <span className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
+                  it.severity === 'critical'
+                    ? 'bg-rose-100 dark:bg-rose-950/80 text-rose-600'
+                    : it.severity === 'warning'
+                    ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-600'
+                    : 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-600'
+                }`}>
+                  <Icon size={14} strokeWidth={2.2} />
+                </span>
+                <p className="text-xs font-medium text-ink-900 dark:text-ink-50 leading-relaxed min-w-0">
+                  {message}
+                </p>
+              </div>
+
+              {it.action && actionKey && (
                 <Link
-                  to={insight.action.to}
-                  className="shrink-0 inline-flex items-center gap-0.5 text-xs font-semibold text-royal-600
-                             hover:text-royal-700 whitespace-nowrap"
+                  to={it.action.to}
+                  className="pill-action text-[11px] !py-1.5 !px-3 shrink-0 self-end sm:self-auto"
                 >
-                  {t(actionLabel)}
-                  <ChevronRight size={14} />
+                  <span>{t(actionKey)}</span>
+                  <ChevronRight size={12} />
                 </Link>
               )}
             </div>
