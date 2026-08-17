@@ -18,16 +18,10 @@
  *      is throttled and always runs after the app is already usable.
  */
 
-import { isNativeApp } from './serverUrl';
+import { isNativeApp, getApiBase } from './serverUrl';
 
 /**
  * Where releases are published.
- *
- * This URL is compiled into every APK and cannot be changed for apps already
- * installed, so moving it later would strand them: any shop that does not
- * manually reinstall would silently stop being offered updates forever. It sits
- * under /downloads/ alongside the other published builds, and away from the
- * /magida page route.
  */
 const MANIFEST_URL = 'https://tchuekam.com/downloads/magida/latest.json';
 
@@ -38,13 +32,16 @@ const DISMISSED_KEY = 'magida_update_dismissed';
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 /** This build's version, injected from package.json at build time. */
-export const APP_VERSION: string = __APP_VERSION__;
+export const APP_VERSION: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.1.0';
+export const COMMIT_HASH: string = typeof __COMMIT_HASH__ !== 'undefined' ? __COMMIT_HASH__ : 'latest';
+export const BUILD_TIME: string = typeof __BUILD_TIME__ !== 'undefined' ? __BUILD_TIME__ : new Date().toISOString();
 
 export type UpdateInfo = {
   version: string;
   url: string;
   notes?: string;
   size?: string;
+  isWeb?: boolean;
 };
 
 /**
@@ -89,19 +86,16 @@ export function isDismissed(version: string): boolean {
 }
 
 /**
- * Look for a newer release. Resolves to null whenever there is nothing to offer
- * — including every failure case, because a till that cannot reach tchuekam.com
- * is a normal Tuesday and not something to report to a seller mid-sale.
+ * Look for a newer release. Resolves to null whenever there is nothing to offer.
+ * Queries tchuekam.com distribution manifest, and falls back to backend /api/mobile/version.
  */
 export async function checkForUpdate(force = false): Promise<UpdateInfo | null> {
-  // Browsers get new versions from the service worker; only the APK is stranded.
-  if (!isNativeApp()) return null;
-
   if (!force) {
     const last = Number(readStore(LAST_CHECK_KEY) || 0);
     if (last && Date.now() - last < CHECK_INTERVAL_MS) return null;
   }
 
+  // 1. Try fetching official distribution manifest from tchuekam.com
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
@@ -109,30 +103,62 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo | null> 
       cache: 'no-store',
       signal: controller.signal,
     });
-    if (!res.ok) return null;
+    if (res.ok) {
+      const manifest = await res.json();
+      writeStore(LAST_CHECK_KEY, String(Date.now()));
 
-    const manifest = await res.json();
-    writeStore(LAST_CHECK_KEY, String(Date.now()));
-
-    const version = String(manifest?.versionName || '');
-    const url = String(manifest?.url || '');
-    if (!version || !url) return null;
-    if (compareVersions(version, APP_VERSION) <= 0) return null;
-    if (isDismissed(version)) return null;
-
-    return {
-      version,
-      url,
-      notes: manifest?.notes ? String(manifest.notes) : undefined,
-      size: manifest?.size ? String(manifest.size) : undefined,
-    };
+      const version = String(manifest?.versionName || '');
+      const url = String(manifest?.url || '');
+      if (version && url && compareVersions(version, APP_VERSION) > 0) {
+        if (force || !isDismissed(version)) {
+          return {
+            version,
+            url,
+            notes: manifest?.notes ? String(manifest.notes) : undefined,
+            size: manifest?.size ? String(manifest.size) : undefined,
+            isWeb: !isNativeApp(),
+          };
+        }
+      }
+    }
   } catch {
-    // Offline, DNS down, tchuekam.com moved, malformed JSON — all the same
-    // answer to the only question that matters: no update to show right now.
-    return null;
+    // Continue to backend fallback
   } finally {
     clearTimeout(timer);
   }
+
+  // 2. Fallback: query backend API /api/mobile/version
+  try {
+    const apiBase = getApiBase();
+    if (apiBase && apiBase !== '/api') {
+      const apiRes = await fetch(`${apiBase}/mobile/version?t=${Date.now()}`, {
+        cache: 'no-store',
+      });
+      if (apiRes.ok) {
+        const apiData = await apiRes.json();
+        const v = String(apiData?.latestVersion || '');
+        const u = String(apiData?.downloadUrl || apiData?.latestApkUrl || '');
+        if (v && u && compareVersions(v, APP_VERSION) > 0) {
+          if (force || !isDismissed(v)) {
+            return {
+              version: v,
+              url: u,
+              notes: apiData?.releaseNotes,
+              isWeb: !isNativeApp(),
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    // Silent
+  }
+
+  return null;
+}
+
+export async function forceCheckForUpdate(): Promise<UpdateInfo | null> {
+  return checkForUpdate(true);
 }
 
 /**
@@ -148,3 +174,4 @@ export function openDownload(url: string) {
     window.location.href = url;
   }
 }
+

@@ -3,6 +3,7 @@ import {
   Boxes, AlertTriangle, PackageX, History, Plus, Minus, X, Loader2, Search, ArrowDownUp,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { getOfflineProducts, adjustOfflineStock } from '../../lib/offlineData';
 import { formatMoney, formatNumber, formatDateTime } from '../../lib/format';
 import { useToast } from '../../components/ui/Toast';
 import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
@@ -67,13 +68,54 @@ export default function Inventory() {
     setError(null);
     try {
       const [s, p] = await Promise.all([
-        api.get<Summary>('/inventory/summary'),
-        api.get<ProductRow[]>('/products'),
+        api.get<Summary>('/inventory/summary', { timeout: 4000 }),
+        api.get<ProductRow[]>('/products', { timeout: 4000 }),
       ]);
       setSummary(s);
       setProducts(p);
-    } catch (err: any) {
-      setError(err.message || 'Could not load inventory');
+    } catch {
+      // Fallback to offline products
+      try {
+        const localP = await getOfflineProducts();
+        let totalUnits = 0;
+        let costValue = 0;
+        let retailValue = 0;
+        const lowStock: any[] = [];
+        const outOfStock: any[] = [];
+
+        for (const prod of localP) {
+          const qty = Number(prod.stock_quantity) || 0;
+          totalUnits += qty;
+          costValue += qty * (Number(prod.cost) || 0);
+          retailValue += qty * (Number(prod.price) || 0);
+
+          if (qty <= 0) {
+            outOfStock.push({ id: prod.id, name: prod.name, unit: prod.unit, supplier: prod.supplier });
+          } else if (qty <= (prod.low_stock_threshold || 5)) {
+            lowStock.push({
+              id: prod.id,
+              name: prod.name,
+              stock_quantity: String(qty),
+              low_stock_threshold: String(prod.low_stock_threshold || 5),
+              unit: prod.unit,
+              supplier: prod.supplier,
+            });
+          }
+        }
+
+        setSummary({
+          product_count: localP.length,
+          total_units: totalUnits,
+          cost_value: costValue,
+          retail_value: retailValue,
+          potential_margin: retailValue > 0 ? ((retailValue - costValue) / retailValue) * 100 : 0,
+          low_stock: lowStock,
+          out_of_stock: outOfStock,
+        });
+        setProducts(localP as any);
+      } catch (err: any) {
+        setError(err.message || 'Could not load inventory');
+      }
     } finally {
       setLoading(false);
     }
@@ -492,12 +534,20 @@ function AdjustModal({
     setSaving(true);
     setError(null);
     try {
-      await api.post('/inventory/adjust', {
-        product_id: product.id,
-        type,
-        quantity: option.direction === 'either' ? Number(qty) : magnitude,
-        note: note.trim() || undefined,
-      });
+      try {
+        await api.post(
+          '/inventory/adjust',
+          {
+            product_id: product.id,
+            type,
+            quantity: option.direction === 'either' ? Number(qty) : magnitude,
+            note: note.trim() || undefined,
+          },
+          { timeout: 4000 }
+        );
+      } catch {
+        await adjustOfflineStock(product.id, delta, `${option.label}: ${note.trim() || 'Manual adjustment'}`);
+      }
       onDone(option.label);
     } catch (err: any) {
       setError(err.message || 'Could not record the adjustment');

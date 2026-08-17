@@ -1,5 +1,5 @@
 import { getDeviceId, setMeta, getMeta, setJsonMeta, getJsonMeta } from '../db/dexie';
-import { setServerUrl, normalizeServerUrl, getApiBase } from './serverUrl';
+import { setServerUrl, normalizeServerUrl, getApiBase, getSavedServerUrl } from './serverUrl';
 
 const DEVICE_TOKEN_KEY = 'magida_device_token';
 const DEVICE_NAME_KEY = 'magida_device_name';
@@ -77,6 +77,8 @@ export function getDeviceType(): 'pos' | 'tablet' | 'phone' | 'desktop' {
   return 'pos';
 }
 
+import { discoverLocalHubs } from './discovery';
+
 export interface PairingPayload {
   hub_url?: string;
   pairing_code?: string;
@@ -98,28 +100,71 @@ export async function completePairing(
       if (normalized) {
         setServerUrl(normalized);
       }
+    } else if (!getSavedServerUrl() || getApiBase() === '/api') {
+      // Auto-discover local Store Hub if no URL was explicitly provided
+      try {
+        const hubs = await discoverLocalHubs();
+        if (hubs.length > 0) {
+          setServerUrl(hubs[0].url);
+        }
+      } catch {}
     }
 
     const apiBase = getApiBase();
+    if (apiBase === '/api' && typeof window !== 'undefined' && (window as any).Capacitor?.isNativePlatform?.()) {
+      return {
+        ok: false,
+        error: 'Store Hub not found on local network. Please scan the QR code from the store computer screen or enter the Hub IP address.',
+      };
+    }
+
     const deviceId = await getDeviceId();
     const deviceName = payload.device_name || getDeviceName();
     const deviceType = getDeviceType();
 
-    const res = await fetch(`${apiBase}/devices/pairing/complete`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        pairing_code: payload.pairing_code,
-        token: payload.token,
-        device_id: deviceId,
-        device_name: deviceName,
-        device_type: deviceType,
-      }),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
 
-    const data = await res.json();
+    let res: Response;
+    try {
+      res = await fetch(`${apiBase}/devices/pairing/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          pairing_code: payload.pairing_code,
+          token: payload.token,
+          device_id: deviceId,
+          device_name: deviceName,
+          device_type: deviceType,
+        }),
+      });
+    } catch (fetchErr: any) {
+      if (fetchErr.name === 'AbortError') {
+        return { ok: false, error: 'Connection timed out. Please check that the Store Hub computer is running.' };
+      }
+      return { ok: false, error: `Could not reach Store Hub at ${apiBase}. (${fetchErr.message})` };
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        error: `Invalid response from server (${res.status}). Ensure the Store Hub is running on this address.`,
+      };
+    }
+
+    let data: any;
+    try {
+      data = await res.json();
+    } catch {
+      return { ok: false, error: 'Server returned a malformed response.' };
+    }
+
     if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error || 'Pairing failed. Please check the code.' };
+      return { ok: false, error: data.error || 'Pairing was rejected. Please check the code.' };
     }
 
     setDeviceToken(data.device_token);
@@ -130,7 +175,7 @@ export async function completePairing(
 
     return { ok: true, store: data.store };
   } catch (err: any) {
-    return { ok: false, error: err.message || 'Could not reach the Store Hub.' };
+    return { ok: false, error: err.message || 'Could not complete pairing with Store Hub.' };
   }
 }
 

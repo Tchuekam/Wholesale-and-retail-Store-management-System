@@ -302,3 +302,114 @@ export function offlineLoginMessage(
       return `Too many failed attempts. PIN entry locked for ${lockoutSeconds || 30} seconds.`;
   }
 }
+
+/**
+ * Initialize a store, owner admin, and cashiers completely offline without
+ * requiring an internet connection or remote backend server.
+ */
+export async function setupOfflineStoreAndUsers(params: {
+  store: {
+    name: string;
+    currency: string;
+    phone?: string | null;
+    address?: string | null;
+    receipt_footer?: string | null;
+  };
+  owner: {
+    name: string;
+    email: string;
+    password: string;
+    pin?: string;
+  };
+  staff: {
+    name: string;
+    role: 'seller' | 'manager';
+    pin: string;
+  }[];
+}): Promise<{ ok: boolean; token: string; user: OfflineUser; store: any }> {
+  const storeId = 1;
+  const storeProfile = {
+    id: storeId,
+    name: params.store.name.trim() || 'My Supermarket',
+    currency: params.store.currency.trim() || 'XAF',
+    phone: params.store.phone || null,
+    address: params.store.address || null,
+    receipt_footer: params.store.receipt_footer || 'Merci pour votre visite !',
+    created_at: new Date().toISOString(),
+  };
+
+  // Synthetic local token containing the store_id and user role
+  const tokenPayload = {
+    id: 1,
+    store_id: storeId,
+    role: 'admin',
+    email: params.owner.email.trim().toLowerCase(),
+    offline: true,
+  };
+  const token = `offline_jwt_${btoa(JSON.stringify(tokenPayload))}`;
+
+  const ownerUser: OfflineUser = {
+    id: 1,
+    store_id: storeId,
+    role: 'admin',
+    name: params.owner.name.trim() || 'Store Owner',
+    email: params.owner.email.trim().toLowerCase(),
+    max_discount_percent: 100,
+    has_pin: Boolean(params.owner.pin),
+  };
+
+  // 1. Remember owner password
+  await rememberCredential(ownerUser.email, params.owner.password, token, ownerUser, false);
+
+  // 2. If owner set a PIN, remember owner PIN as well
+  if (params.owner.pin) {
+    await rememberCredential(ownerUser.email, params.owner.pin, token, ownerUser, true);
+  }
+
+  // 3. Create cashier accounts with their individual PINs
+  const staffUsers: OfflineUser[] = [ownerUser];
+
+  for (let i = 0; i < params.staff.length; i++) {
+    const s = params.staff[i];
+    const staffId = i + 2;
+    const staffEmail = `cashier${i + 1}@store.local`;
+
+    const cashierUser: OfflineUser = {
+      id: staffId,
+      store_id: storeId,
+      role: s.role || 'seller',
+      name: s.name.trim() || `Caisse ${i + 1}`,
+      email: staffEmail,
+      max_discount_percent: 10,
+      has_pin: Boolean(s.pin),
+    };
+
+    const cashierTokenPayload = {
+      id: staffId,
+      store_id: storeId,
+      role: s.role || 'seller',
+      email: staffEmail,
+      offline: true,
+    };
+    const cashierToken = `offline_jwt_${btoa(JSON.stringify(cashierTokenPayload))}`;
+
+    if (s.pin) {
+      await rememberCredential(staffEmail, s.pin, cashierToken, cashierUser, true);
+    }
+    staffUsers.push(cashierUser);
+  }
+
+  await cacheStaffList(staffUsers);
+
+  // Save store profile into local Dexie meta
+  const { setJsonMeta, META } = await import('../db/dexie');
+  await setJsonMeta(META.storeProfile, storeProfile);
+  await setJsonMeta(META.permissions, { max_discount_percent: 10 });
+
+  // Seed default categories and initial products so the till is ready to sell
+  const { seedDefaultCatalogIfEmpty } = await import('./offlineData');
+  await seedDefaultCatalogIfEmpty();
+
+  return { ok: true, token, user: ownerUser, store: storeProfile };
+}
+

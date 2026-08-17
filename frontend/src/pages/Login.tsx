@@ -13,6 +13,7 @@ import {
   Server,
   RefreshCw,
   User,
+  Smartphone,
 } from 'lucide-react';
 import { useAuth, ApiError } from '../lib/auth';
 import { useT } from '../lib/i18n';
@@ -217,29 +218,57 @@ export default function Login() {
                 ))}
               </div>
             ) : (
-              <div className="py-6 text-center text-xs text-stone-400">
-                {t('auth.noCashiersFound')}
+              <div className="py-5 px-4 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200/60 dark:border-stone-800 text-center space-y-3.5 animate-scale-in">
+                <div className="w-10 h-10 rounded-2xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 mx-auto flex items-center justify-center shadow-xs">
+                  <Smartphone size={20} strokeWidth={2.2} />
+                </div>
+                <div>
+                  <h3 className="text-xs font-bold text-ink-900 dark:text-ink-50">First Time Opening Magida?</h3>
+                  <p className="text-[11px] text-stone-500 dark:text-stone-400 mt-0.5 leading-relaxed">
+                    Connect this device to the store computer or sign in with your store credentials.
+                  </p>
+                </div>
+                <div className="pt-1 flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setScannerOpen(true)}
+                    className="pill-action w-full text-xs !py-2.5"
+                  >
+                    <QrCode size={14} />
+                    <span>Connect to Store Computer</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode('password')}
+                    className="btn-secondary w-full text-xs !py-2.5"
+                  >
+                    <Lock size={13} />
+                    <span>Admin Email & Password</span>
+                  </button>
+                </div>
               </div>
             )}
 
-            {/* Bottom Actions */}
-            <div className="pt-3 border-t border-stone-200/60 dark:border-stone-800 flex flex-col gap-2">
-              <button
-                type="button"
-                onClick={() => setMode('password')}
-                className="btn-secondary w-full"
-              >
-                <Lock size={13} /> {t('auth.signInWithPassword')}
-              </button>
+            {/* Bottom Actions for when staff exist */}
+            {staff.length > 0 && (
+              <div className="pt-3 border-t border-stone-200/60 dark:border-stone-800 flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMode('password')}
+                  className="btn-secondary w-full"
+                >
+                  <Lock size={13} /> {t('auth.signInWithPassword')}
+                </button>
 
-              <button
-                type="button"
-                onClick={() => setScannerOpen(true)}
-                className="text-xs text-stone-700 dark:text-stone-300 font-semibold py-1.5 flex items-center justify-center gap-1.5 hover:underline"
-              >
-                <QrCode size={14} /> {t('auth.scanQr')}
-              </button>
-            </div>
+                <button
+                  type="button"
+                  onClick={() => setScannerOpen(true)}
+                  className="text-xs text-stone-700 dark:text-stone-300 font-semibold py-1.5 flex items-center justify-center gap-1.5 hover:underline"
+                >
+                  <QrCode size={14} /> {t('auth.scanQr')}
+                </button>
+              </div>
+            )}
           </div>
         )}
 

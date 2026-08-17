@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import {
   Sparkles, Send, Loader2, ChevronRight, TrendingUp, TrendingDown,
   PackageX, AlertTriangle, ShieldAlert, CheckCircle2, Users, MessageSquareText,
-  ArrowRight
+  ArrowRight, Lightbulb, Zap
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { formatMoney, formatNumber } from '../../lib/format';
@@ -42,12 +42,16 @@ interface Answer {
   confidence: number;
   period: string;
   headline: { code: TranslationKey; vars: Record<string, string | number> };
+  ai_summary?: string | null;
+  ai_action_tip?: string | null;
+  ai_provider?: string | null;
   rows?: Row[];
   stats?: Stat[];
   insights?: Insight[];
   format?: string;
   actions?: { kind: string; to: string }[];
 }
+
 
 const SUGGESTED: { key: TranslationKey; q: TranslationKey }[] = [
   { key: 'copilot.qBriefing', q: 'copilot.qBriefing' },
@@ -97,22 +101,26 @@ export default function Copilot() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const loadingRef = useRef(false);
 
   const ask = useCallback(
     async (text: string) => {
-      const q = text.trim();
-      if (!q || loading) return;
+      const q = text?.trim();
+      if (!q || loadingRef.current) return;
+      loadingRef.current = true;
       setLoading(true);
       setError(null);
       try {
-        setAnswer(await api.post<Answer>('/copilot/ask', { question: q }));
+        const res = await api.post<Answer>('/copilot/ask', { question: q });
+        setAnswer(res);
       } catch (err: any) {
         setError(err?.message || t('copilot.failed'));
       } finally {
+        loadingRef.current = false;
         setLoading(false);
       }
     },
-    [loading, t]
+    [t]
   );
 
   useEffect(() => {
@@ -122,7 +130,9 @@ export default function Copilot() {
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    ask(question);
+    const q = question.trim() || t('copilot.qBriefing');
+    setQuestion(q);
+    ask(q);
   };
 
   return (
@@ -148,13 +158,14 @@ export default function Copilot() {
           </div>
           <button
             type="submit"
-            disabled={loading || !question.trim()}
+            disabled={loading}
             className="pill-action shrink-0"
           >
             {loading ? <Loader2 size={15} className="animate-spin" /> : <Send size={14} />}
             <span className="hidden sm:inline">{t('copilot.ask')}</span>
           </button>
         </div>
+
 
         {/* Starter Question Pills */}
         <div className="flex flex-wrap gap-1.5 pt-1">
@@ -190,19 +201,49 @@ export default function Copilot() {
       {answer && (
         <div className="card p-5 sm:p-7 space-y-6 animate-scale-in">
           {/* Headline Answer Block */}
-          <div className="flex items-start gap-3.5 pb-4 border-b border-stone-200/60 dark:border-stone-800">
-            <span className="w-10 h-10 rounded-2xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 flex items-center justify-center shrink-0 shadow-sm">
-              <MessageSquareText size={18} />
-            </span>
-            <div className="min-w-0 pt-0.5">
-              <div className="text-[11px] font-bold text-stone-400 uppercase tracking-wider mb-0.5">
-                AI Copilot Response
+          <div className="flex items-start justify-between gap-3.5 pb-4 border-b border-stone-200/60 dark:border-stone-800">
+            <div className="flex items-start gap-3.5 min-w-0">
+              <span className="w-10 h-10 rounded-2xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 flex items-center justify-center shrink-0 shadow-sm">
+                <MessageSquareText size={18} />
+              </span>
+              <div className="min-w-0 pt-0.5">
+                <div className="flex items-center gap-2 mb-0.5 flex-wrap">
+                  <span className="text-[11px] font-bold text-stone-400 uppercase tracking-wider">
+                    AI Copilot Response
+                  </span>
+                  {answer.ai_provider && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60">
+                      <Zap size={10} className="text-amber-500" />
+                      {answer.ai_provider}
+                    </span>
+                  )}
+                </div>
+                <p className="text-base sm:text-lg font-bold text-ink-900 dark:text-ink-50 leading-snug">
+                  {t(answer.headline.code, formatVars(answer.headline.vars))}
+                </p>
               </div>
-              <p className="text-base sm:text-lg font-bold text-ink-900 dark:text-ink-50 leading-snug">
-                {t(answer.headline.code, formatVars(answer.headline.vars))}
-              </p>
             </div>
           </div>
+
+          {/* AI Grounded Executive Summary & Action Tip */}
+          {answer.ai_summary && (
+            <div className="rounded-2xl p-4 bg-gradient-to-br from-indigo-50/70 via-purple-50/40 to-stone-50/60 dark:from-indigo-950/30 dark:via-purple-950/20 dark:to-stone-900/40 border border-indigo-100 dark:border-indigo-900/50 space-y-2.5">
+              <div className="flex items-center gap-2 text-indigo-900 dark:text-indigo-200 font-semibold text-xs">
+                <Sparkles size={14} className="text-indigo-600 dark:text-indigo-400" />
+                <span>Executive AI Intelligence</span>
+              </div>
+              <p className="text-xs sm:text-sm text-stone-700 dark:text-stone-300 leading-relaxed font-medium">
+                {answer.ai_summary}
+              </p>
+              {answer.ai_action_tip && (
+                <div className="pt-2 border-t border-indigo-200/40 dark:border-indigo-800/40 flex items-start gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                  <Lightbulb size={14} className="text-amber-500 shrink-0 mt-0.5" />
+                  <span>{answer.ai_action_tip}</span>
+                </div>
+              )}
+            </div>
+          )}
+
 
           {/* Headline Stats Grid */}
           {answer.stats && answer.stats.length > 0 && (

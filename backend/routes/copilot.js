@@ -1,9 +1,10 @@
 const express = require('express');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
-const { parseQuestion, SUGGESTIONS } = require('../lib/copilot');
+const { parseQuestion, SUGGESTIONS, PERIODS } = require('../lib/copilot');
 const forecast = require('../lib/forecast');
 const { buildBriefing } = require('../lib/briefing');
+const { aiPool } = require('../lib/aiFallbackPool');
 
 const router = express.Router();
 
@@ -410,23 +411,77 @@ router.post('/ask', requireAuth, requireManager, async (req, res) => {
   const question = typeof req.body?.question === 'string' ? req.body.question.slice(0, 300) : '';
   if (!question.trim()) return res.status(400).json({ error: 'A question is required' });
 
-  const parsed = parseQuestion(question);
-  // A weak match is answered with the briefing rather than a wrong answer
-  // delivered confidently — the briefing is always relevant.
-  const intent = parsed.confidence < 0.25 ? 'daily_briefing' : parsed.intent;
-  const handler = HANDLERS[intent] || HANDLERS.daily_briefing;
+  let parsed = parseQuestion(question);
+  let resolvedIntent = parsed.intent;
+  let resolvedPeriod = parsed.period;
+  let providerUsed = 'Local Rule Engine';
+
+  // If local confidence is moderate/low, attempt AI understanding
+  if (parsed.confidence < 0.6) {
+    try {
+      const aiParsed = await aiPool.aiUnderstandQuestion(question);
+      if (aiParsed && HANDLERS[aiParsed.intent]) {
+        resolvedIntent = aiParsed.intent;
+        providerUsed = aiParsed.provider || 'AI Pool';
+        if (aiParsed.period) {
+          const found = PERIODS.find((p) => p.id === aiParsed.period);
+          if (found) resolvedPeriod = found;
+        }
+        parsed = {
+          ...parsed,
+          intent: resolvedIntent,
+          period: resolvedPeriod,
+          subject: aiParsed.subject || parsed.subject,
+          confidence: Math.max(parsed.confidence, aiParsed.confidence || 0.85),
+        };
+      }
+    } catch (e) {
+      console.warn('[copilot] AI classification error, keeping local parse:', e.message || e);
+    }
+  }
+
+  // A weak match falls back to briefing
+  const finalIntent = parsed.confidence < 0.25 ? 'daily_briefing' : resolvedIntent;
+  const handler = HANDLERS[finalIntent] || HANDLERS.daily_briefing;
 
   try {
     const result = await handler(req.user.store_id, parsed, req);
+
+    // Concurrently or fast-try AI grounded narrative summary
+    let aiSummary = null;
+    let aiActionTip = null;
+    try {
+      const aiGen = await aiPool.aiGenerateSummary({
+        question,
+        intent: finalIntent,
+        resultData: {
+          headline: result.headline,
+          stats: result.stats,
+          rows: result.rows?.slice(0, 5),
+          insights: result.insights?.slice(0, 5),
+        },
+      });
+      if (aiGen) {
+        aiSummary = aiGen.summary;
+        aiActionTip = aiGen.action_tip;
+        providerUsed = aiGen.provider || providerUsed;
+      }
+    } catch (summaryErr) {
+      console.warn('[copilot] AI summary error:', summaryErr.message || summaryErr);
+    }
+
     res.json({
       question,
-      intent,
+      intent: finalIntent,
       confidence: parsed.confidence,
       period: parsed.period.id,
+      ai_summary: aiSummary,
+      ai_action_tip: aiActionTip,
+      ai_provider: providerUsed,
       ...result,
     });
   } catch (err) {
-    console.error('[copilot] intent', intent, 'failed:', err);
+    console.error('[copilot] intent', finalIntent, 'failed:', err);
     res.status(500).json({ error: 'Could not answer that question right now' });
   }
 });
@@ -436,4 +491,10 @@ router.get('/suggestions', requireAuth, requireManager, (req, res) => {
   res.json({ suggestions: SUGGESTIONS });
 });
 
+/** GET /api/copilot/status — diagnostic health and fallback telemetry for AI provider pool. */
+router.get('/status', requireAuth, requireManager, (req, res) => {
+  res.json(aiPool.getPoolStatus());
+});
+
 module.exports = router;
+

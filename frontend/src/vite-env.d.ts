@@ -9,7 +9,9 @@ interface ImportMeta {
 }
 
 /**
- * This build's version, injected by vite.config.ts from package.json so there is
- * exactly one place a release number is written down.
+ * Build version and provenance metadata injected by vite.config.ts.
  */
 declare const __APP_VERSION__: string;
+declare const __COMMIT_HASH__: string;
+declare const __BUILD_TIME__: string;
+

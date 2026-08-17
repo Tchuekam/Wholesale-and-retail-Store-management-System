@@ -1,7 +1,7 @@
 import Dexie, { type Table } from 'dexie';
 
 export interface Product {
-  id: number; // server id
+  id: number; // server id or negative local id
   local_id: string;
   name: string;
   sku: string | null;
@@ -24,6 +24,39 @@ export interface Product {
 export interface Category {
   id: number;
   name: string;
+}
+
+export interface Customer {
+  id: number;
+  local_id: string;
+  name: string;
+  phone: string | null;
+  email?: string | null;
+  total_spent: number;
+  visit_count: number;
+  loyalty_points?: number;
+  created_at: string;
+}
+
+export interface Expense {
+  id: number;
+  local_id: string;
+  category: string;
+  amount: number;
+  description: string | null;
+  seller_id: number;
+  created_at: string;
+}
+
+export interface OutboxItem {
+  id: string; // uuid
+  entity_type: 'product' | 'inventory' | 'customer' | 'expense' | 'category' | 'store';
+  action: 'create' | 'update' | 'delete';
+  payload: Record<string, any>;
+  status: 'pending' | 'synced';
+  created_at: string;
+  attempts: number;
+  last_error?: string | null;
 }
 
 export interface QueuedSaleItem {
@@ -101,6 +134,9 @@ export interface CachedBroadcast {
 class MarketDB extends Dexie {
   products!: Table<Product, number>;
   categories!: Table<Category, number>;
+  customers!: Table<Customer, number>;
+  expenses!: Table<Expense, number>;
+  outboxQueue!: Table<OutboxItem, string>;
   salesQueue!: Table<QueuedSale, string>;
   meta!: Table<Meta, string>;
   telemetryEvents!: Table<TelemetryEvent, string>;
@@ -155,6 +191,19 @@ class MarketDB extends Dexie {
       telemetryEvents: 'id, event, status, created_at',
       cachedBroadcasts: 'id, type, start_at, expires_at, dismissed',
     });
+
+    // v4 adds full offline customers, expenses, and outbox queue
+    this.version(4).stores({
+      products: 'id, local_id, name, sku, barcode, category_id',
+      categories: 'id, name',
+      customers: 'id, local_id, name, phone, created_at',
+      expenses: 'id, local_id, category, amount, created_at, seller_id',
+      outboxQueue: 'id, entity_type, action, status, created_at',
+      salesQueue: 'local_id, status, created_at, seller_id',
+      meta: 'key',
+      telemetryEvents: 'id, event, status, created_at',
+      cachedBroadcasts: 'id, type, start_at, expires_at, dismissed',
+    });
   }
 }
 
@@ -196,6 +245,20 @@ export const META = {
 } as const;
 
 /**
+ * Standard RFC4122 v4 collision-resistant UUID generator using Web Crypto.
+ */
+export function generateUuid(): string {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+/**
  * A short, stable id for this installation. It makes receipt numbers unique
  * across tills without any coordination between devices — which matters because
  * two offline tills cannot agree on a shared counter.
@@ -219,10 +282,6 @@ export async function nextReceiptNumber(): Promise<string> {
 
 /**
  * Next quote reference for this device, e.g. `PRO-A7F2-0007`.
- *
- * Carries the device id for the same reason receipts do: two tills quoting the
- * same customer offline must never hand out the same reference. A clock-derived
- * number cannot promise that — every till shares the same clock.
  */
 export async function nextProformaNumber(): Promise<string> {
   const deviceId = await getDeviceId();

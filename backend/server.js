@@ -19,6 +19,9 @@ const copilotRoutes = require('./routes/copilot');
 const purchasingRoutes = require('./routes/purchasing');
 const customerRoutes = require('./routes/customers');
 
+const pool = require('./db');
+const { getCommitSha, getAppVersion, getVersionCode, BUILD_TIME } = require('./lib/version');
+
 const app = express();
 
 const corsOrigin = process.env.CORS_ORIGIN
@@ -31,10 +34,78 @@ app.use(
     credentials: true,
   })
 );
+
+// Response version headers
+app.use((req, res, next) => {
+  res.setHeader('X-App-Version', getAppVersion());
+  res.setHeader('X-Commit-Sha', getCommitSha());
+  next();
+});
+
 // A till that has been offline all day can push a large backlog in one go.
 app.use(express.json({ limit: '20mb' }));
 
-app.get('/api/health', (req, res) => res.json({ ok: true, time: new Date().toISOString() }));
+app.get('/api/health', async (req, res) => {
+  let dbStatus = 'disconnected';
+  let latencyMs = 0;
+  try {
+    const start = Date.now();
+    await pool.query('SELECT 1');
+    latencyMs = Date.now() - start;
+    dbStatus = 'connected';
+  } catch (err) {
+    dbStatus = `error: ${err.message}`;
+  }
+  res.json({
+    ok: dbStatus === 'connected',
+    time: new Date().toISOString(),
+    version: getAppVersion(),
+    commit: getCommitSha(),
+    database: { status: dbStatus, latencyMs },
+  });
+});
+
+app.get('/api/version', async (req, res) => {
+  const version = getAppVersion();
+  const commit = getCommitSha();
+  const versionCode = getVersionCode(version);
+  let dbStatus = 'disconnected';
+  let latencyMs = 0;
+  try {
+    const start = Date.now();
+    await pool.query('SELECT 1');
+    latencyMs = Date.now() - start;
+    dbStatus = 'connected';
+  } catch (err) {
+    dbStatus = `error: ${err.message}`;
+  }
+  res.json({
+    app: 'magida',
+    environment: process.env.NODE_ENV || 'production',
+    version,
+    versionCode,
+    commit,
+    buildTime: BUILD_TIME,
+    serverTime: new Date().toISOString(),
+    database: { status: dbStatus, latencyMs },
+  });
+});
+
+app.get('/api/mobile/version', (req, res) => {
+  const version = getAppVersion();
+  const versionCode = getVersionCode(version);
+  res.json({
+    latestVersion: version,
+    latestVersionCode: versionCode,
+    minimumSupportedVersionCode: 10000,
+    updateRequired: false,
+    downloadUrl: `https://tchuekam.com/downloads/magida/MAGIDA-${version}.apk`,
+    latestApkUrl: 'https://tchuekam.com/downloads/magida/MAGIDA-latest.apk',
+    manifestUrl: 'https://tchuekam.com/downloads/magida/latest.json',
+    releasedAt: BUILD_TIME,
+    releaseNotes: `MAGIDA v${version} release — modern tactile UI, full intelligence copilot, offline-first sync, and forensic hardening.`,
+  });
+});
 
 // Local discovery info endpoint for LAN subnet scanner
 app.get('/api/discovery/info', async (req, res) => {

@@ -2,15 +2,26 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import { readFileSync } from 'node:fs';
+import { execSync } from 'node:child_process';
 
 // package.json is the single place a release number is written down. The Android
 // versionName/versionCode are derived from it by scripts/sync-version.mjs, and
 // the running app compares this against the manifest on tchuekam.com.
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
+let commitSha = 'prod';
+try {
+  commitSha = execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+} catch {
+  commitSha = process.env.GIT_COMMIT || 'latest';
+}
+const buildTime = new Date().toISOString();
+
 export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
+    __COMMIT_HASH__: JSON.stringify(commitSha),
+    __BUILD_TIME__: JSON.stringify(buildTime),
   },
   plugins: [
     react(),

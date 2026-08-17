@@ -105,11 +105,11 @@ export const api = {
   get: <T>(path: string, opts?: { timeout?: number }) => request<T>(path, { method: 'GET', ...opts }),
   post: <T>(path: string, data?: unknown, opts?: { timeout?: number }) =>
     request<T>(path, { method: 'POST', body: data ? JSON.stringify(data) : undefined, ...opts }),
-  put: <T>(path: string, data?: unknown) =>
-    request<T>(path, { method: 'PUT', body: data ? JSON.stringify(data) : undefined }),
-  patch: <T>(path: string, data?: unknown) =>
-    request<T>(path, { method: 'PATCH', body: data ? JSON.stringify(data) : undefined }),
-  del: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
+  put: <T>(path: string, data?: unknown, opts?: { timeout?: number }) =>
+    request<T>(path, { method: 'PUT', body: data ? JSON.stringify(data) : undefined, ...opts }),
+  patch: <T>(path: string, data?: unknown, opts?: { timeout?: number }) =>
+    request<T>(path, { method: 'PATCH', body: data ? JSON.stringify(data) : undefined, ...opts }),
+  del: <T>(path: string, opts?: { timeout?: number }) => request<T>(path, { method: 'DELETE', ...opts }),
 };
 
 /**

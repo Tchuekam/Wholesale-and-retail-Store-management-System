@@ -3,12 +3,14 @@ import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom';
 import {
   Store, LogOut, LayoutDashboard, Package, Users, BarChart3, Boxes, ReceiptText, Settings as SettingsIcon,
   Smartphone, HardDrive, Sparkles, ShoppingCart, UsersRound, ShoppingBag, Plus, Menu, X, MoreHorizontal,
+  RefreshCw, CheckCircle2, ArrowUpCircle,
 } from 'lucide-react';
 import { useAuth } from '../../lib/auth';
 import { SyncIndicator } from '../../components/SyncIndicator';
 import { CanvasField } from '../../components/ui/Surface';
 import { LanguageToggle } from '../../components/LanguageCard';
 import { useT, type TranslationKey } from '../../lib/i18n';
+import { APP_VERSION, COMMIT_HASH, forceCheckForUpdate, openDownload, type UpdateInfo } from '../../lib/appUpdate';
 
 interface NavItem {
   to: string;
@@ -57,6 +59,31 @@ export default function AdminLayout() {
   const location = useLocation();
   const t = useT();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkMessage, setCheckMessage] = useState<string | null>(null);
+
+  async function handleCheckUpdate() {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    setCheckMessage(null);
+    try {
+      const found = await forceCheckForUpdate();
+      if (found) {
+        setUpdateInfo(found);
+        setCheckMessage(`New release v${found.version} available!`);
+      } else {
+        setCheckMessage('Up to date');
+        setTimeout(() => setCheckMessage(null), 3500);
+      }
+    } catch {
+      setCheckMessage('Check failed (offline)');
+      setTimeout(() => setCheckMessage(null), 3500);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
 
   const items = NAV.filter((item) => !item.adminOnly || user?.role === 'admin');
   const bottomBarItems = items.filter((i) => i.primary);
@@ -120,33 +147,33 @@ export default function AdminLayout() {
           </div>
         </div>
 
-        {/* Navigation Groups */}
-        <nav className="flex-1 px-3.5 space-y-4 overflow-y-auto scrollbar-none py-1">
+        {/* Grouped Navigation */}
+        <nav className="flex-1 overflow-y-auto px-3 space-y-4 text-xs font-medium">
           {NAV_GROUPS.map((group) => {
-            const groupItems = items.filter((item) => item.group === group.id);
+            const groupItems = items.filter((i) => i.group === group.id);
             if (groupItems.length === 0) return null;
             return (
-              <div key={group.id} className="space-y-1">
-                <div className="px-3.5 text-[10px] font-bold text-stone-400 dark:text-stone-500 uppercase tracking-wider">
+              <div key={group.id} className="space-y-0.5">
+                <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-stone-400 dark:text-stone-500">
                   {t(group.labelKey)}
                 </div>
-                {groupItems.map(({ to, end, icon: Icon, labelKey }) => (
+                {groupItems.map((item) => (
                   <NavLink
-                    key={to}
-                    to={to}
-                    end={end}
+                    key={item.to}
+                    to={item.to}
+                    end={item.end}
                     className={({ isActive }) =>
-                      `flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-xs font-semibold transition-all duration-150 ${
+                      `flex items-center gap-3 px-3 py-2 rounded-xl transition duration-150 ${
                         isActive
-                          ? 'bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 shadow-sm'
-                          : 'text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800/60 hover:text-stone-900 dark:hover:text-stone-100'
+                          ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 font-semibold shadow-sm'
+                          : 'text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800/60 hover:text-stone-900 dark:hover:text-stone-200'
                       }`
                     }
                   >
                     {({ isActive }) => (
                       <>
-                        <Icon size={17} strokeWidth={isActive ? 2.3 : 1.8} className="shrink-0" />
-                        <span className="truncate">{t(labelKey)}</span>
+                        <item.icon size={16} strokeWidth={isActive ? 2.2 : 1.8} className="shrink-0" />
+                        <span className="truncate">{t(item.labelKey)}</span>
                       </>
                     )}
                   </NavLink>
@@ -187,6 +214,35 @@ export default function AdminLayout() {
               <ShoppingBag size={12} /> Till
             </button>
           </div>
+
+          {/* System Version & Update Action */}
+          <div className="pt-2 border-t border-stone-200/40 dark:border-stone-800/40 flex items-center justify-between text-[10px] text-stone-400 dark:text-stone-500 font-mono">
+            <div className="flex items-center gap-1 truncate" title={`Commit: ${COMMIT_HASH}`}>
+              <span className="font-bold text-stone-700 dark:text-stone-300">v{APP_VERSION}</span>
+              <span className="text-[9px] opacity-60 truncate">#{COMMIT_HASH}</span>
+            </div>
+            <button
+              onClick={handleCheckUpdate}
+              disabled={checkingUpdate}
+              title="Check for software updates"
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-stone-200/60 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 transition"
+            >
+              <RefreshCw size={10} className={checkingUpdate ? 'animate-spin' : ''} />
+              <span className="text-[9px]">{checkMessage || (checkingUpdate ? 'Checking...' : 'Updates')}</span>
+            </button>
+          </div>
+
+          {updateInfo && (
+            <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-1">
+              <span className="truncate font-semibold">v{updateInfo.version} ready</span>
+              <button
+                onClick={() => openDownload(updateInfo.url)}
+                className="px-2 py-0.5 rounded-full bg-emerald-600 text-white font-bold text-[10px] shrink-0 hover:bg-emerald-700"
+              >
+                Update
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 

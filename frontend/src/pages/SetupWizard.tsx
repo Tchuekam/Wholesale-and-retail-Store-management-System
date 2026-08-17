@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { api, setToken } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { setupOfflineStoreAndUsers } from '../lib/offlineAuth';
 import { CanvasField } from '../components/ui/Surface';
 import { LanguageToggle } from '../components/LanguageCard';
 
@@ -70,31 +71,48 @@ export default function SetupWizard() {
   const handleFinishSetup = async () => {
     setLoading(true);
     setError(null);
+
+    const payload = {
+      store: {
+        name: storeName.trim() || 'My Supermarket',
+        phone: phone.trim() || null,
+        address: address.trim() || null,
+        currency: currency.trim() || 'XAF',
+        receipt_footer: receiptFooter.trim() || null,
+      },
+      owner: {
+        name: ownerName.trim() || 'Store Owner',
+        email: ownerEmail.trim() || 'admin@store.local',
+        password: ownerPassword.trim(),
+        pin: ownerPin.trim() || undefined,
+      },
+      staff: staffList.filter((s) => s.name.trim().length > 0),
+    };
+
     try {
-      const payload = {
-        store: {
-          name: storeName.trim() || 'My Supermarket',
-          phone: phone.trim() || null,
-          address: address.trim() || null,
-          currency: currency.trim() || 'XAF',
-          receipt_footer: receiptFooter.trim() || null,
-        },
-        owner: {
-          name: ownerName.trim() || 'Store Owner',
-          email: ownerEmail.trim() || 'admin@store.local',
-          password: ownerPassword.trim(),
-          pin: ownerPin.trim() || undefined,
-        },
-        staff: staffList.filter((s) => s.name.trim().length > 0),
-      };
+      // 1. Try remote API first with a short timeout
+      try {
+        const res = await api.post<{ ok: boolean; token: string; user: any; store: any }>(
+          '/setup/init',
+          payload,
+          { timeout: 5000 }
+        );
 
-      const res = await api.post<{ ok: boolean; token: string; user: any; store: any }>(
-        '/setup/init',
-        payload
-      );
+        if (res.ok && res.token) {
+          setToken(res.token);
+          await checkSetupStatus();
+          await refreshStore();
+          setStep(4);
+          return;
+        }
+      } catch (networkErr) {
+        console.warn('Remote setup initialization skipped, falling back to standalone offline setup:', networkErr);
+      }
 
-      if (res.ok && res.token) {
-        setToken(res.token);
+      // 2. Fallback to full offline store initialization
+      const offlineRes = await setupOfflineStoreAndUsers(payload);
+      if (offlineRes.ok && offlineRes.token) {
+        setToken(offlineRes.token);
         await checkSetupStatus();
         await refreshStore();
         setStep(4);

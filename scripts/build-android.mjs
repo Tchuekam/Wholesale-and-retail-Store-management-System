@@ -1,0 +1,124 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+const frontendDir = path.resolve(rootDir, 'frontend');
+const androidDir = path.resolve(frontendDir, 'android');
+
+const GIANT_CANDIDATES = [
+  process.env.GIANTEMPIRE_DIR,
+  path.resolve(rootDir, '..', '..', 'GIANTEMPIRE'),
+  path.resolve(rootDir, '..', 'GIANTEMPIRE'),
+  'C:\\Users\\Rostand\\Downloads\\GIANTEMPIRE',
+];
+const giantEmpireDir = GIANT_CANDIDATES.find((p) => p && fs.existsSync(p));
+
+// JDK and Android SDK auto-discovery
+const JDK_CANDIDATES = [
+  process.env.JAVA_HOME,
+  'C:\\Users\\Rostand\\android-build-tools\\jdk-17.0.20+8',
+  'C:\\Program Files\\Android\\Android Studio\\jbr',
+  'C:\\Program Files\\Java\\jdk-17',
+];
+const SDK_CANDIDATES = [
+  process.env.ANDROID_HOME,
+  process.env.ANDROID_SDK_ROOT,
+  'C:\\Users\\Rostand\\AppData\\Local\\Android\\Sdk',
+];
+
+const javaHome = JDK_CANDIDATES.find((p) => p && fs.existsSync(path.join(p, 'bin', 'java.exe')));
+const androidHome = SDK_CANDIDATES.find((p) => p && fs.existsSync(p));
+
+if (!javaHome) {
+  console.error('Error: Could not find valid JDK 17 installation.');
+  process.exit(1);
+}
+if (!androidHome) {
+  console.error('Error: Could not find valid Android SDK installation.');
+  process.exit(1);
+}
+
+console.log('====================================================');
+console.log(' MAGIDA ANDROID RELEASE BUILD PIPELINE');
+console.log('====================================================');
+console.log(` JDK:         ${javaHome}`);
+console.log(` Android SDK: ${androidHome}`);
+
+const env = {
+  ...process.env,
+  JAVA_HOME: javaHome,
+  ANDROID_HOME: androidHome,
+  PATH: `${path.join(javaHome, 'bin')};${process.env.PATH}`,
+};
+
+const pkg = JSON.parse(fs.readFileSync(path.join(frontendDir, 'package.json'), 'utf8'));
+const version = pkg.version || '1.1.0';
+console.log(` Target Release Version: v${version}`);
+
+// 1. Sync Android build.gradle versionCode and versionName
+console.log('\n[1/5] Synchronizing Gradle version...');
+execSync(`node scripts/sync-version.mjs`, { cwd: frontendDir, stdio: 'inherit' });
+
+// 2. Build mobile web assets
+console.log('\n[2/5] Compiling mobile web bundle (Vite --mode mobile)...');
+execSync(`cmd.exe /c "npm run build:mobile"`, { cwd: frontendDir, stdio: 'inherit', env });
+
+// 3. Sync with Capacitor
+console.log('\n[3/5] Syncing assets with Capacitor Android wrapper...');
+execSync(`cmd.exe /c "npx cap sync android"`, { cwd: frontendDir, stdio: 'inherit', env });
+
+// 4. Assemble Release APK
+console.log('\n[4/5] Building signed release APK with Gradle...');
+execSync(`cmd.exe /c "gradlew.bat assembleRelease --no-daemon"`, { cwd: androidDir, stdio: 'inherit', env });
+
+const apkSource = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
+if (!fs.existsSync(apkSource)) {
+  console.error(`Error: Release APK was not generated at expected path: ${apkSource}`);
+  process.exit(1);
+}
+
+const apkBuffer = fs.readFileSync(apkSource);
+const sha256 = createHash('sha256').update(apkBuffer).digest('hex');
+const bytes = fs.statSync(apkSource).size;
+const sizeMb = (bytes / (1024 * 1024)).toFixed(2);
+console.log(`\n✓ Release APK successfully generated: ${(bytes / 1024).toFixed(0)} KB (${sizeMb} MB)`);
+console.log(`  SHA-256: ${sha256}`);
+
+// 5. Stage to GIANTEMPIRE distribution folder
+console.log('\n[5/5] Staging release artifacts to website downloads folder...');
+if (!fs.existsSync(giantEmpireDir)) {
+  console.warn(`Warning: GIANTEMPIRE website checkout not found at ${giantEmpireDir}. Skipping website staging.`);
+} else {
+  const outDir = path.join(giantEmpireDir, 'static', 'downloads', 'magida');
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const apkName = `MAGIDA-${version}.apk`;
+  fs.copyFileSync(apkSource, path.join(outDir, apkName));
+  fs.copyFileSync(apkSource, path.join(outDir, 'MAGIDA-latest.apk'));
+
+  const parts = version.split('.').map((n) => parseInt(n, 10) || 0);
+  const versionCode = parts[0] * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0);
+
+  const manifest = {
+    versionName: version,
+    versionCode,
+    url: `https://tchuekam.com/downloads/magida/${apkName}`,
+    size: `${sizeMb} MB`,
+    bytes,
+    sha256,
+    minAndroid: '5.1',
+    notes: `MAGIDA v${version} — tactile UI, full intelligence copilot, offline-first sync, and forensic hardening.`,
+    releasedAt: new Date().toISOString(),
+  };
+
+  fs.writeFileSync(path.join(outDir, 'latest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+  console.log(`✓ Staged ${apkName} & latest.json in ${outDir}`);
+}
+
+console.log('\n====================================================');
+console.log(` ✓ ANDROID RELEASE BUILD COMPLETED (v${version})`);
+console.log('====================================================\n');

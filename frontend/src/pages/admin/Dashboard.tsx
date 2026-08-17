@@ -5,6 +5,7 @@ import {
   ShoppingBag, ChevronRight, ArrowUpRight, Clock, Sparkles, User, ArrowRight
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { getOfflineDashboardMetrics } from '../../lib/offlineData';
 import { formatMoney, formatNumber, formatTime, paymentLabel, getLocale } from '../../lib/format';
 import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
 import { MagidaBrain } from '../../components/MagidaBrain';
@@ -46,9 +47,45 @@ export default function Dashboard() {
     if (isRefresh) setRefreshing(true);
     setError(null);
     try {
-      setData(await api.get<DashboardData>('/reports/dashboard'));
-    } catch (err: any) {
-      setError(err.message || 'Could not load the dashboard');
+      setData(await api.get<DashboardData>('/reports/dashboard', { timeout: 4000 }));
+    } catch {
+      // Offline fallback: calculate live metrics directly from local Dexie database
+      try {
+        const off = await getOfflineDashboardMetrics();
+        setData({
+          today_revenue: off.todaySalesTotal,
+          today_sales_count: off.todaySalesCount,
+          today_discount: 0,
+          today_profit: off.todayProfit,
+          today_units_sold: off.topSellingProducts.reduce((acc, p) => acc + p.quantity, 0),
+          inventory_cost_value: 0,
+          inventory_retail_value: 0,
+          product_count: off.totalProductsCount,
+          low_stock: [],
+          top_products_today: off.topSellingProducts.map((p) => ({
+            product_name: p.name,
+            units_sold: String(p.quantity),
+            revenue: String(p.revenue),
+          })),
+          by_seller_today: [],
+          payment_methods_today: Object.entries(off.salesByPayment).map(([method, rev]) => ({
+            payment_method: method,
+            sales_count: '1',
+            revenue: String(rev),
+          })),
+          recent_sales: off.recentSales.map((s) => ({
+            id: s.local_id,
+            receipt_number: s.receipt_number || 'Receipt',
+            total: String(s.total),
+            payment_method: s.payment_method,
+            created_at: s.created_at,
+            seller_name: s.seller_name || 'Seller',
+            item_count: String(s.items?.length || 1),
+          })),
+        });
+      } catch (err: any) {
+        setError(err.message || 'Could not load the dashboard');
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);

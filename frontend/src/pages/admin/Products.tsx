@@ -3,6 +3,12 @@ import {
   Plus, Pencil, PackagePlus, Search, X, Trash2, Loader2, PackageX, Filter, RotateCcw,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import {
+  getOfflineProducts,
+  getOfflineCategories,
+  saveOfflineProduct,
+  deleteOfflineProduct,
+} from '../../lib/offlineData';
 import { formatMoney, formatNumber } from '../../lib/format';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { useToast } from '../../components/ui/Toast';
@@ -56,13 +62,23 @@ export default function Products() {
     setError(null);
     try {
       const [p, c] = await Promise.all([
-        api.get<ProductRow[]>('/products?include_inactive=1'),
-        api.get<Category[]>('/products/categories/all'),
+        api.get<ProductRow[]>('/products?include_inactive=1', { timeout: 4000 }),
+        api.get<Category[]>('/products/categories/all', { timeout: 4000 }),
       ]);
       setProducts(p);
       setCategories(c);
-    } catch (err: any) {
-      setError(err.message || 'Could not load products');
+    } catch {
+      // Fallback to local Dexie data
+      try {
+        const [localP, localC] = await Promise.all([
+          getOfflineProducts({ includeInactive: true }),
+          getOfflineCategories(),
+        ]);
+        setProducts(localP as any);
+        setCategories(localC);
+      } catch (err: any) {
+        setError(err.message || 'Could not load products');
+      }
     } finally {
       setLoading(false);
     }
@@ -100,7 +116,11 @@ export default function Products() {
     });
     if (!ok) return;
     try {
-      await api.del(`/products/${p.id}`);
+      try {
+        await api.del(`/products/${p.id}`, { timeout: 4000 });
+      } catch {
+        await deleteOfflineProduct(p.id);
+      }
       toast.success(t('products.removed', { name: p.name }));
       load();
     } catch (err: any) {
@@ -110,7 +130,11 @@ export default function Products() {
 
   async function handleReactivate(p: ProductRow) {
     try {
-      await api.put(`/products/${p.id}`, { ...p, active: true });
+      try {
+        await api.put(`/products/${p.id}`, { ...p, active: true }, { timeout: 4000 });
+      } catch {
+        await saveOfflineProduct({ ...p, active: true });
+      }
       toast.success(t('products.restored', { name: p.name }));
       load();
     } catch (err: any) {
@@ -499,8 +523,18 @@ function ProductModal({
         supplier: supplier.trim() || null,
         image_url: imageUrl.trim() || null,
       };
-      if (product) await api.put(`/products/${product.id}`, payload);
-      else await api.post('/products', payload);
+
+      try {
+        if (product) await api.put(`/products/${product.id}`, payload, { timeout: 4000 });
+        else await api.post('/products', payload, { timeout: 4000 });
+      } catch {
+        await saveOfflineProduct({
+          ...payload,
+          id: product?.id,
+          local_id: (product as any)?.local_id,
+        });
+      }
+
       onSaved(payload.name, !product);
     } catch (err: any) {
       setError(err.message || 'Could not save the product');

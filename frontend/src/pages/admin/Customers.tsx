@@ -5,6 +5,7 @@ import {
   Gift, RefreshCw, Check, TrendingDown,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { getOfflineCustomers, saveOfflineCustomer } from '../../lib/offlineData';
 import { formatMoney, formatNumber, formatDate } from '../../lib/format';
 import { PageHeader, EmptyState } from '../../components/ui/Surface';
 import { SkeletonList } from '../../components/ui/Skeleton';
@@ -94,14 +95,53 @@ export default function Customers() {
       const qs = new URLSearchParams({ segment });
       if (query.trim()) qs.set('q', query.trim());
       const [list, sum] = await Promise.all([
-        api.get<{ customers: Customer[]; counts: Record<string, number> }>(`/customers?${qs}`),
-        api.get<Summary>('/customers/summary'),
+        api.get<{ customers: Customer[]; counts: Record<string, number> }>(`/customers?${qs}`, { timeout: 4000 }),
+        api.get<Summary>('/customers/summary', { timeout: 4000 }),
       ]);
       setCustomers(list.customers);
       setCounts(list.counts);
       setSummary(sum);
-    } catch (err: any) {
-      toast.error(err?.message || t('customers.loadFailed'));
+    } catch {
+      // Offline fallback
+      try {
+        const local = await getOfflineCustomers();
+        const q = query.trim().toLowerCase();
+        const filtered = local.filter((c) => {
+          if (!q) return true;
+          return (c.name || '').toLowerCase().includes(q) || (c.phone || '').includes(q);
+        });
+
+        const formatted: Customer[] = filtered.map((c) => ({
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          email: c.email || null,
+          total_spent: c.total_spent || 0,
+          visit_count: c.visit_count || 0,
+          loyalty_points: String(c.loyalty_points || 0),
+          average_basket: c.visit_count ? Math.round(c.total_spent / c.visit_count) : 0,
+          days_since_last_purchase: null,
+          last_purchase_at: c.created_at,
+          segment: 'active',
+          is_vip: (c.total_spent || 0) > 50000,
+        }));
+
+        setCustomers(formatted);
+        setCounts({ all: formatted.length, active: formatted.length, vip: formatted.filter((c) => c.is_vip).length });
+        setSummary({
+          total: formatted.length,
+          active: formatted.length,
+          at_risk: 0,
+          lost: 0,
+          vip: formatted.filter((c) => c.is_vip).length,
+          at_risk_vip: 0,
+          at_risk_value: 0,
+          lifetime_value: formatted.reduce((acc, c) => acc + c.total_spent, 0),
+          average_basket: formatted.length ? Math.round(formatted.reduce((acc, c) => acc + c.total_spent, 0) / formatted.length) : 0,
+        });
+      } catch (err: any) {
+        toast.error(err?.message || t('customers.loadFailed'));
+      }
     } finally {
       setLoading(false);
     }
@@ -526,7 +566,11 @@ function AddCustomer({ onClose, onDone }: { onClose: () => void; onDone: () => v
     e.preventDefault();
     setBusy(true);
     try {
-      await api.post('/customers', form);
+      try {
+        await api.post('/customers', form, { timeout: 4000 });
+      } catch {
+        await saveOfflineCustomer(form);
+      }
       toast.success(t('customers.added'));
       onDone();
       onClose();

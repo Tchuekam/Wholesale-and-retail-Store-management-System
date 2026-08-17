@@ -1,4 +1,4 @@
-import { db, setMeta, setJsonMeta, META, type Product, type QueuedSale } from '../db/dexie';
+import { db, setMeta, setJsonMeta, META, type Product, type QueuedSale, type OutboxItem } from '../db/dexie';
 import { api, isServerReachable, ApiError } from './api';
 import { flushTelemetryQueue } from './telemetry';
 import { syncRemoteControl } from './remoteControl';
@@ -11,7 +11,7 @@ export interface SyncStatus {
   online: boolean;
   syncing: boolean;
   pendingCount: number;
-  /** Sales that have failed to push at least once. Still queued, still retrying. */
+  /** Sales and outbox operations that have failed to push at least once. */
   stuckCount: number;
   lastSyncedAt: string | null;
   lastError: string | null;
@@ -47,11 +47,22 @@ export function subscribeSyncStatus(listener: SyncListener): () => void {
 }
 
 export async function refreshPendingCount() {
-  const pending = await db.salesQueue.where('status').equals('pending').toArray();
-  emit({
-    pendingCount: pending.length,
-    stuckCount: pending.filter((s) => (s.attempts ?? 0) > 0).length,
-  });
+  try {
+    const [pendingSales, pendingOutbox] = await Promise.all([
+      db.salesQueue.where('status').equals('pending').toArray(),
+      db.outboxQueue.where('status').equals('pending').toArray(),
+    ]);
+
+    const totalPending = pendingSales.length + pendingOutbox.length;
+    const stuckCount =
+      pendingSales.filter((s) => (s.attempts ?? 0) > 0).length +
+      pendingOutbox.filter((o) => (o.attempts ?? 0) > 0).length;
+
+    emit({
+      pendingCount: totalPending,
+      stuckCount,
+    });
+  } catch {}
 }
 
 /**
@@ -96,6 +107,9 @@ export async function pullCatalog(): Promise<{ ok: boolean; error?: string }> {
       api.get<{ staff: any[] }>('/devices/staff-list').catch(() => ({ staff: [] })),
     ]);
 
+    // Keep any locally created products that haven't been pushed to the server yet
+    const localPendingProducts = await db.products.filter((p) => p.id < 0).toArray();
+
     await db.transaction('rw', db.products, db.categories, async () => {
       await db.products.clear();
       await db.products.bulkPut(
@@ -107,6 +121,11 @@ export async function pullCatalog(): Promise<{ ok: boolean; error?: string }> {
           low_stock_threshold: Number(p.low_stock_threshold),
         }))
       );
+      // Re-insert local offline-created products so they aren't lost
+      if (localPendingProducts.length > 0) {
+        await db.products.bulkPut(localPendingProducts);
+      }
+
       await db.categories.clear();
       await db.categories.bulkPut(data.categories);
     });
@@ -200,17 +219,83 @@ export async function pushQueuedSales(): Promise<{ ok: boolean; synced: number; 
   return { ok: true, synced };
 }
 
-async function pruneOldSyncedSales() {
+/**
+ * Push offline changes from outboxQueue (products, inventory adjustments, customers, expenses).
+ */
+export async function pushOutboxQueue(): Promise<{ ok: boolean; synced: number }> {
+  const pending = await db.outboxQueue.where('status').equals('pending').sortBy('created_at');
+  if (pending.length === 0) return { ok: true, synced: 0 };
+
+  let synced = 0;
+  for (const item of pending) {
+    try {
+      if (item.entity_type === 'product') {
+        if (item.action === 'create') {
+          const res = await api.post<any>('/products', item.payload);
+          if (res?.id && item.payload.id < 0) {
+            const existing = await db.products.get(item.payload.id);
+            if (existing) {
+              await db.products.delete(item.payload.id);
+              await db.products.put({ ...existing, id: res.id });
+            }
+          }
+        } else if (item.action === 'update') {
+          await api.put(`/products/${item.payload.id}`, item.payload);
+        } else if (item.action === 'delete') {
+          await api.del(`/products/${item.payload.id}`);
+        }
+      } else if (item.entity_type === 'inventory') {
+        await api.post(`/products/${item.payload.product_id}/adjust-stock`, {
+          adjustment: item.payload.delta,
+          reason: item.payload.reason,
+        });
+      } else if (item.entity_type === 'customer') {
+        if (item.action === 'create') {
+          const res = await api.post<any>('/customers', item.payload);
+          if (res?.id && item.payload.id < 0) {
+            const existing = await db.customers.get(item.payload.id);
+            if (existing) {
+              await db.customers.delete(item.payload.id);
+              await db.customers.put({ ...existing, id: res.id });
+            }
+          }
+        } else if (item.action === 'update') {
+          await api.put(`/customers/${item.payload.id}`, item.payload);
+        }
+      } else if (item.entity_type === 'expense') {
+        if (item.action === 'create') {
+          await api.post('/expenses', item.payload);
+        }
+      }
+
+      await db.outboxQueue.update(item.id, {
+        status: 'synced',
+        last_error: null,
+      });
+      synced++;
+    } catch (err: any) {
+      await db.outboxQueue.update(item.id, {
+        attempts: (item.attempts || 0) + 1,
+        last_error: err?.message || 'Outbox item push failed',
+      });
+    }
+  }
+  return { ok: true, synced };
+}
+
+async function pruneOldSyncedRecords() {
   const cutoff = new Date(Date.now() - KEEP_SYNCED_DAYS * 86400000).toISOString();
-  await db.salesQueue.where('status').equals('synced').and((s) => s.created_at < cutoff).delete();
+  await Promise.all([
+    db.salesQueue.where('status').equals('synced').and((s) => s.created_at < cutoff).delete(),
+    db.outboxQueue.where('status').equals('synced').and((o) => o.created_at < cutoff).delete(),
+  ]);
 }
 
 let syncing = false;
 
 /**
- * One full cycle: push local sales first so nothing can be lost, then refresh
- * the catalog. Also flushes offline telemetry and synchronizes remote control
- * policies and promotional broadcast campaigns.
+ * One full cycle: push local sales and outbox operations first so nothing can be
+ * lost, then refresh the catalog.
  */
 export async function runSync(): Promise<void> {
   if (syncing) return;
@@ -225,7 +310,11 @@ export async function runSync(): Promise<void> {
   syncing = true;
   emit({ syncing: true });
   try {
-    const push = await pushQueuedSales();
+    const [pushSales, pushOutbox] = await Promise.all([
+      pushQueuedSales(),
+      pushOutboxQueue().catch(() => ({ ok: false, synced: 0 })),
+    ]);
+
     const pull = await pullCatalog();
     await refreshPendingCount();
 
@@ -234,11 +323,11 @@ export async function runSync(): Promise<void> {
     syncRemoteControl().catch(() => {});
     syncBroadcastCampaigns().catch(() => {});
 
-    if (push.ok && pull.ok) {
-      await pruneOldSyncedSales();
+    if (pushSales.ok && pull.ok) {
+      await pruneOldSyncedRecords();
       emit({ lastSyncedAt: new Date().toISOString(), lastError: null });
     } else {
-      emit({ lastError: push.error || pull.error || 'Sync did not complete' });
+      emit({ lastError: pushSales.error || pull.error || 'Sync did not complete' });
     }
   } catch (err: any) {
     emit({ lastError: err?.message || 'Sync failed' });
@@ -269,7 +358,6 @@ export function startAutoSync() {
 
   window.addEventListener('online', handleOnline);
   window.addEventListener('offline', handleOffline);
-  // A phone that was asleep in a pocket gets no timer ticks; catch up on wake.
   document.addEventListener('visibilitychange', handleVisibility);
 
   runSync();

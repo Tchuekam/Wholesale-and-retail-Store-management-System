@@ -1,6 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { X, QrCode, KeyRound, Loader2, AlertCircle, CheckCircle2, Camera, CameraOff } from 'lucide-react';
+import {
+  X,
+  QrCode,
+  KeyRound,
+  Loader2,
+  AlertCircle,
+  CheckCircle2,
+  Camera,
+  CameraOff,
+  Server,
+  Wifi,
+  RefreshCw,
+} from 'lucide-react';
 import { completePairing, PairedStoreInfo } from '../lib/devicePairing';
+import { getSavedServerUrl, normalizeServerUrl, setServerUrl } from '../lib/serverUrl';
+import { discoverLocalHubs, DiscoveredHub } from '../lib/discovery';
 
 export function QRScannerModal({
   isOpen,
@@ -13,6 +27,11 @@ export function QRScannerModal({
 }) {
   const [tab, setTab] = useState<'qr' | 'code'>('qr');
   const [code, setCode] = useState('');
+  const [hubAddress, setHubAddress] = useState(() => getSavedServerUrl() || '');
+  const [showHubInput, setShowHubInput] = useState(false);
+  const [discoveredHub, setDiscoveredHub] = useState<DiscoveredHub | null>(null);
+  const [isScanningHubs, setIsScanningHubs] = useState(false);
+
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successStore, setSuccessStore] = useState<PairedStoreInfo | null>(null);
@@ -22,6 +41,26 @@ export function QRScannerModal({
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
+
+  const scanForHubs = useCallback(async () => {
+    setIsScanningHubs(true);
+    try {
+      const hubs = await discoverLocalHubs();
+      if (hubs.length > 0) {
+        setDiscoveredHub(hubs[0]);
+        if (!hubAddress) {
+          setHubAddress(hubs[0].url);
+        }
+      }
+    } catch {}
+    setIsScanningHubs(false);
+  }, [hubAddress]);
+
+  useEffect(() => {
+    if (isOpen) {
+      scanForHubs();
+    }
+  }, [isOpen, scanForHubs]);
 
   const stopCamera = useCallback(() => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
@@ -40,7 +79,7 @@ export function QRScannerModal({
     }, 1200);
   };
 
-  const handleProcessPayload = async (rawPayload: string) => {
+  const handleProcessPayload = async (rawPayload: string, explicitHubUrl?: string) => {
     setError(null);
     setLoading(true);
     try {
@@ -52,8 +91,15 @@ export function QRScannerModal({
         payload = { pairing_code: rawPayload.trim() };
       }
 
+      const targetHub =
+        explicitHubUrl ||
+        payload.hub_url ||
+        payload.url ||
+        hubAddress ||
+        discoveredHub?.url;
+
       const res = await completePairing({
-        hub_url: payload.hub_url || payload.url,
+        hub_url: targetHub,
         token: payload.token,
         pairing_code: payload.pairing_code || payload.code,
       });
@@ -61,7 +107,7 @@ export function QRScannerModal({
       if (res.ok && res.store) {
         handlePairingSuccess(res.store);
       } else {
-        setError(res.error || 'Pairing was rejected. Please check code or scan again.');
+        setError(res.error || 'Pairing was rejected. Please check the code or scan again.');
       }
     } catch (err: any) {
       setError(err?.message || 'Connection failed');
@@ -128,15 +174,16 @@ export function QRScannerModal({
   const handleManualCodeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!code.trim()) return;
-    await handleProcessPayload(code.trim().replace(/\s+/g, ''));
+    await handleProcessPayload(code.trim().replace(/\s+/g, ''), hubAddress.trim() || undefined);
   };
 
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+    <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
       <div className="bg-surface-card dark:bg-ink-950 border border-ink-200/80 dark:border-ink-800 rounded-3xl w-full max-w-sm overflow-hidden shadow-2xl p-6 relative">
         <button
+          type="button"
           onClick={() => {
             stopCamera();
             onClose();
@@ -156,12 +203,25 @@ export function QRScannerModal({
           </div>
         ) : (
           <>
-            <div className="text-center mb-5">
+            <div className="text-center mb-4">
               <h3 className="text-lg font-bold text-ink-900 dark:text-ink-50">Connect to Store Hub</h3>
               <p className="text-xs text-ink-500 mt-1">
                 Scan the QR code or enter the 6-digit code shown on the store computer.
               </p>
             </div>
+
+            {/* Local Hub Discovery Status Pill */}
+            {discoveredHub ? (
+              <div className="mb-4 px-3 py-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 flex items-center justify-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                <span>Found Hub: {discoveredHub.store_name} ({discoveredHub.url.replace(/^https?:\/\//, '')})</span>
+              </div>
+            ) : isScanningHubs ? (
+              <div className="mb-4 px-3 py-1.5 rounded-full bg-ink-100 dark:bg-ink-900 text-[11px] font-medium text-ink-500 flex items-center justify-center gap-1.5">
+                <Loader2 size={12} className="animate-spin" />
+                <span>Searching local Wi-Fi for Store Hub...</span>
+              </div>
+            ) : null}
 
             {/* Tabs */}
             <div className="flex rounded-xl bg-ink-100 dark:bg-ink-900 p-1 mb-4">
@@ -195,9 +255,9 @@ export function QRScannerModal({
             </div>
 
             {error && (
-              <div className="mb-4 p-3 rounded-xl bg-danger/10 text-danger text-xs font-medium flex items-start gap-2">
+              <div className="mb-4 p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200/60 dark:border-rose-800 text-rose-600 text-xs font-medium flex items-start gap-2 animate-shake">
                 <AlertCircle size={16} className="shrink-0 mt-0.5" />
-                <span>{error}</span>
+                <span className="leading-relaxed">{error}</span>
               </div>
             )}
 
@@ -220,20 +280,20 @@ export function QRScannerModal({
                   )}
                 </div>
                 <p className="text-[11px] text-ink-400 text-center mt-3">
-                  Point camera at the QR code on the Store Hub screen
+                  Point camera at the QR code in <strong>Admin → Connection Center</strong> on the store computer
                 </p>
               </div>
             ) : (
-              <form onSubmit={handleManualCodeSubmit} className="space-y-4">
+              <form onSubmit={handleManualCodeSubmit} className="space-y-3.5">
                 <div>
-                  <label className="block text-xs font-semibold text-ink-600 dark:text-ink-300 mb-1.5">
+                  <label className="block text-xs font-semibold text-ink-600 dark:text-ink-300 mb-1.5 text-center">
                     Pairing Code
                   </label>
                   <input
                     type="text"
                     inputMode="numeric"
                     autoFocus
-                    placeholder="e.g. 849201"
+                    placeholder="e.g. 199312"
                     maxLength={10}
                     value={code}
                     onChange={(e) => setCode(e.target.value)}
@@ -241,10 +301,43 @@ export function QRScannerModal({
                   />
                 </div>
 
+                {/* Hub IP input (toggleable or auto-filled) */}
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowHubInput(!showHubInput)}
+                    className="text-[11px] font-medium text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 flex items-center justify-center gap-1 mx-auto"
+                  >
+                    <Server size={11} /> {showHubInput ? 'Hide Hub IP Address' : 'Specify Store Hub IP Address'}
+                  </button>
+
+                  {showHubInput && (
+                    <div className="mt-2 space-y-1.5 animate-fade-in">
+                      <div className="flex items-center justify-between text-[11px] text-ink-500">
+                        <span>Store Computer IP:</span>
+                        <button
+                          type="button"
+                          onClick={scanForHubs}
+                          className="text-royal-600 font-semibold flex items-center gap-1 text-[11px]"
+                        >
+                          <RefreshCw size={10} className={isScanningHubs ? 'animate-spin' : ''} /> Rescan Wi-Fi
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={hubAddress}
+                        onChange={(e) => setHubAddress(e.target.value)}
+                        placeholder="e.g. 192.168.1.50:4000"
+                        className="input text-xs py-2 font-mono text-center"
+                      />
+                    </div>
+                  )}
+                </div>
+
                 <button
                   type="submit"
                   disabled={loading || !code.trim()}
-                  className="btn-primary w-full py-3.5 rounded-xl text-sm font-semibold flex items-center justify-center gap-2"
+                  className="btn-primary w-full py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2"
                 >
                   {loading && <Loader2 size={16} className="animate-spin" />}
                   Connect Device

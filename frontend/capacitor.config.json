@@ -1,0 +1,12 @@
+{
+  "appId": "com.tchuekam.magida",
+  "appName": "MAGIDA",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": true
+  },
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  }
+}

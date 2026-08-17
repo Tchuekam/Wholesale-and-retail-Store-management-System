@@ -87,7 +87,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSetupRequired(Boolean(res.setup_required));
       return Boolean(res.setup_required);
     } catch {
-      return false;
+      const cachedStore = await getJsonMeta(META.storeProfile);
+      const cachedStaff = getCachedStaffList();
+      const needsLocalSetup = !cachedStore && cachedStaff.length === 0;
+      setSetupRequired(needsLocalSetup);
+      return needsLocalSetup;
     }
   }, []);
 
