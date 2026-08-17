@@ -100,6 +100,11 @@ export const en = {
   'nav.mySales': 'My sales',
   'nav.adminPanel': '{role} panel',
   'nav.pointOfSale': 'Point of Sale',
+  'nav.more': 'More',
+  'nav.menu': 'Menu',
+  'nav.operations': 'Operations',
+  'nav.analytics': 'Analytics & Growth',
+  'nav.administration': 'Administration',
 
   // --- Sync ---
   'sync.offline': 'Offline',

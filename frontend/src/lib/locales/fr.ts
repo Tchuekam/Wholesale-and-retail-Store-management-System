@@ -102,6 +102,11 @@ export const fr: Record<keyof typeof en, string> = {
   'nav.mySales': 'Mes ventes',
   'nav.adminPanel': 'Espace {role}',
   'nav.pointOfSale': 'Caisse',
+  'nav.more': 'Plus',
+  'nav.menu': 'Menu',
+  'nav.operations': 'Opérations',
+  'nav.analytics': 'Analyses & Croissance',
+  'nav.administration': 'Administration',
 
   // --- Sync ---
   'update.available': 'MAGIDA {version} est disponible',

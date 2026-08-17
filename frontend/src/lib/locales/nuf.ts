@@ -93,6 +93,11 @@ export const nuf: Record<keyof typeof en, string> = {
   'nav.mySales': 'Mes ventes',
   'nav.adminPanel': 'Espace {role}',
   'nav.pointOfSale': 'Caisse',
+  'nav.more': 'Plus',
+  'nav.menu': 'Menu',
+  'nav.operations': 'Opérations',
+  'nav.analytics': 'Analyses & Croissance',
+  'nav.administration': 'Administration',
   // TODO(nuf): French fallback, like the sync strings below. Needs a Fe'efe'e
   // speaker — an invented translation on a shop floor is worse than French,
   // which every user of this locale already reads.

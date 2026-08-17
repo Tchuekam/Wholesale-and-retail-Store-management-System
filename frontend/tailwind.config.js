@@ -105,6 +105,10 @@ export default {
           '0%': { transform: 'translate(-50%, 20px)', opacity: '0' },
           '100%': { transform: 'translate(-50%, 0)', opacity: '1' },
         },
+        'slide-right': {
+          from: { transform: 'translateX(-100%)' },
+          to: { transform: 'translateX(0)' },
+        },
         shimmer: {
           from: { backgroundPosition: '200% 0' },
           to: { backgroundPosition: '-200% 0' },
@@ -116,6 +120,7 @@ export default {
         'toast-in': 'toast-in 180ms cubic-bezier(0.16, 1, 0.3, 1)',
         'pop-in': 'pop-in 220ms cubic-bezier(0.16, 1, 0.3, 1)',
         'dock-bounce': 'dock-bounce 300ms cubic-bezier(0.16, 1, 0.3, 1)',
+        'slide-right': 'slide-right 220ms cubic-bezier(0.16, 1, 0.3, 1)',
         shimmer: 'shimmer 1.4s linear infinite',
       },
     },
