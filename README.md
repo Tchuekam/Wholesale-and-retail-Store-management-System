@@ -527,14 +527,17 @@ Magida includes a **consumer-grade, zero-friction local retail system**:
 
 ### Netlify Deployment
 The frontend is pre-configured for Netlify deployment via `netlify.toml`:
+- **Live Production URL**: [https://magida-pos.netlify.app](https://magida-pos.netlify.app)
 - **Base directory**: `frontend`
 - **Publish directory**: `dist`
 - **Build command**: `npm run build`
 - **SPA Redirects**: Included (`/*` $\rightarrow$ `/index.html` with status 200).
 
-To deploy with Netlify CLI:
+#### 1-Click Netlify Deploy
+Run the automated deployment script:
 ```bash
-npx netlify deploy --prod --dir=frontend/dist
+node scripts/deploy-netlify.mjs
 ```
-Or connect the GitHub repository in the Netlify Dashboard and set the build settings as defined in `netlify.toml`.
+The script packages `frontend/dist` and publishes the update to Netlify instantly.
+
 
