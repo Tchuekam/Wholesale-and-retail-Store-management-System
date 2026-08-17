@@ -4,12 +4,9 @@ import {
   Store,
   Loader2,
   Lock,
-  User,
-  Smartphone,
   QrCode,
   Sparkles,
   ArrowRight,
-  ShieldCheck,
   AlertCircle,
   Eye,
   EyeOff,
@@ -20,7 +17,6 @@ import { useAuth, ApiError } from '../lib/auth';
 import { useT } from '../lib/i18n';
 import { api } from '../lib/api';
 import { getCachedStaffList, cacheStaffList, type OfflineUser } from '../lib/offlineAuth';
-import { getPairedStore, PairedStoreInfo } from '../lib/devicePairing';
 import { discoverLocalHubs, DiscoveredHub } from '../lib/discovery';
 import { setServerUrl, getSavedServerUrl, normalizeServerUrl, testServerUrl } from '../lib/serverUrl';
 import { PinPad } from '../components/PinPad';
@@ -93,7 +89,7 @@ export default function Login() {
     fetchStaff();
   }, []);
 
-  // If already logged in, redirect (MUST be after all hooks)
+  // If already logged in, redirect (after all hooks)
   if (user) return <Navigate to={user.role === 'seller' ? '/pos' : '/admin'} replace />;
 
   // Handle PIN submission
@@ -105,7 +101,7 @@ export default function Login() {
       await loginWithPin(selectedStaff.id, pin);
       navigate('/', { replace: true });
     } catch (err: any) {
-      setError(err instanceof ApiError ? err.message : 'Incorrect PIN');
+      setError(err instanceof ApiError ? err.message : t('auth.incorrectPin'));
     } finally {
       setLoading(false);
     }
@@ -144,13 +140,13 @@ export default function Login() {
   };
 
   return (
-    <CanvasField className="flex items-center justify-center min-h-screen px-4 py-8">
-      <div className="w-full max-w-md bg-surface-card dark:bg-ink-950 border border-ink-200/80 dark:border-ink-800 rounded-3xl p-6 sm:p-8 shadow-2xl animate-fade-in relative">
-        {/* Top Language Toggle */}
-        <div className="absolute top-6 right-6">
-          <LanguageToggle />
-        </div>
+    <CanvasField className="flex flex-col items-center justify-center min-h-screen px-4 py-8">
+      {/* Top Floating Language Switcher */}
+      <div className="w-full max-w-md flex justify-end mb-2.5">
+        <LanguageToggle />
+      </div>
 
+      <div className="w-full max-w-md bg-surface-card dark:bg-ink-950 border border-ink-200/80 dark:border-ink-800 rounded-3xl p-6 sm:p-8 shadow-2xl animate-fade-in relative">
         {/* Store Brand Header */}
         <div className="flex flex-col items-center text-center mb-6">
           <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-royal-500 to-royal-700 shadow-royal-glow flex items-center justify-center mb-3">
@@ -159,23 +155,23 @@ export default function Login() {
           <h1 className="font-display font-extrabold text-2xl text-ink-900 dark:text-ink-50">
             {store?.name || discoveredHub?.store_name || 'MAGIDA'}
           </h1>
-          <p className="text-xs text-ink-400 mt-0.5">Offline-First Supermarket System</p>
+          <p className="text-xs text-ink-400 mt-0.5">{t('auth.systemSubtitle')}</p>
         </div>
 
         {/* Setup Wizard Banner for fresh installs */}
         {setupRequired && (
           <div className="mb-6 p-4 rounded-2xl bg-royal-50 dark:bg-royal-950/60 border border-royal-200 dark:border-royal-800 text-center animate-scale-in">
             <Sparkles className="mx-auto text-royal-600 dark:text-royal-400 mb-1.5" size={24} />
-            <h2 className="text-sm font-bold text-ink-900 dark:text-ink-50">Welcome to Magida!</h2>
+            <h2 className="text-sm font-bold text-ink-900 dark:text-ink-50">{t('auth.welcomeTitle')}</h2>
             <p className="text-xs text-ink-500 mt-1 mb-3">
-              No store is configured yet. Set up your store in 1 minute.
+              {t('auth.setupNeeded')}
             </p>
             <button
               type="button"
               onClick={() => navigate('/setup')}
               className="btn-primary w-full py-2.5 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 shadow-royal-glow"
             >
-              Start Setup Wizard <ArrowRight size={14} />
+              {t('auth.startSetup')} <ArrowRight size={14} />
             </button>
           </div>
         )}
@@ -184,7 +180,7 @@ export default function Login() {
         {discoveredHub && (
           <div className="mb-5 px-3 py-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/60 flex items-center justify-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            <span>Store Connected ({discoveredHub.store_name})</span>
+            <span>{t('auth.storeConnected', { name: discoveredHub.store_name })}</span>
           </div>
         )}
 
@@ -193,15 +189,15 @@ export default function Login() {
           <div className="space-y-4 animate-scale-in">
             <div className="text-center">
               <h2 className="text-sm font-bold text-ink-700 dark:text-ink-200 uppercase tracking-wider">
-                Select Your Account
+                {t('auth.selectAccount')}
               </h2>
-              <p className="text-xs text-ink-400 mt-0.5">Tap your profile to enter your PIN</p>
+              <p className="text-xs text-ink-400 mt-0.5">{t('auth.selectAccountSubtitle')}</p>
             </div>
 
             {loadingStaff && staff.length === 0 ? (
               <div className="py-8 flex flex-col items-center justify-center">
                 <Loader2 size={24} className="animate-spin text-royal-600 mb-2" />
-                <span className="text-xs text-ink-400">Loading cashiers...</span>
+                <span className="text-xs text-ink-400">{t('auth.loadingCashiers')}</span>
               </div>
             ) : staff.length > 0 ? (
               <div className="grid grid-cols-2 gap-3 max-h-72 overflow-y-auto pr-1">
@@ -232,7 +228,7 @@ export default function Login() {
               </div>
             ) : (
               <div className="py-6 text-center text-xs text-ink-400">
-                No cashiers found. Please sign in with administrator password.
+                {t('auth.noCashiersFound')}
               </div>
             )}
 
@@ -243,7 +239,7 @@ export default function Login() {
                 onClick={() => setMode('password')}
                 className="btn-secondary w-full py-2.5 text-xs font-medium rounded-xl flex items-center justify-center gap-1.5"
               >
-                <Lock size={13} /> Sign in with Password / Email
+                <Lock size={13} /> {t('auth.signInWithPassword')}
               </button>
 
               <button
@@ -251,7 +247,7 @@ export default function Login() {
                 onClick={() => setScannerOpen(true)}
                 className="text-xs text-royal-600 dark:text-royal-400 font-semibold py-2 flex items-center justify-center gap-1.5 hover:underline"
               >
-                <QrCode size={14} /> Connect to Store (Scan QR / Code)
+                <QrCode size={14} /> {t('auth.scanQr')}
               </button>
             </div>
           </div>
@@ -262,7 +258,7 @@ export default function Login() {
           <div className="animate-scale-in">
             <PinPad
               title={selectedStaff.name}
-              subtitle={`Enter 4-digit PIN (${selectedStaff.role})`}
+              subtitle={t('auth.enterPinFor', { role: selectedStaff.role })}
               onComplete={handlePinSubmit}
               onCancel={() => {
                 setMode('staff_select');
@@ -279,9 +275,9 @@ export default function Login() {
           <form onSubmit={handlePasswordSubmit} className="space-y-4 animate-scale-in">
             <div>
               <h2 className="text-sm font-bold text-ink-900 dark:text-ink-50 text-center mb-1">
-                Administrator Sign In
+                {t('auth.adminSignIn')}
               </h2>
-              <p className="text-xs text-ink-400 text-center mb-3">Enter your store email and password</p>
+              <p className="text-xs text-ink-400 text-center mb-3">{t('auth.adminSignInSubtitle')}</p>
             </div>
 
             {error && (
@@ -293,7 +289,7 @@ export default function Login() {
 
             <div>
               <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1">
-                Email or Username
+                {t('auth.emailOrUser')}
               </label>
               <input
                 type="text"
@@ -308,7 +304,7 @@ export default function Login() {
 
             <div>
               <label className="block text-xs font-semibold text-ink-700 dark:text-ink-300 mb-1">
-                Password
+                {t('auth.password')}
               </label>
               <div className="relative">
                 <input
@@ -335,7 +331,7 @@ export default function Login() {
               className="btn-primary w-full py-3.5 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 shadow-royal-glow"
             >
               {loading && <Loader2 size={16} className="animate-spin" />}
-              Sign In
+              {t('auth.signIn')}
             </button>
 
             <button
@@ -346,7 +342,7 @@ export default function Login() {
               }}
               className="w-full text-xs text-ink-500 font-medium py-2 text-center hover:text-ink-800"
             >
-              Back to Cashier Selection
+              {t('auth.backToCashiers')}
             </button>
           </form>
         )}
@@ -358,7 +354,7 @@ export default function Login() {
             onClick={() => setShowAdvanced(!showAdvanced)}
             className="text-[11px] font-medium text-ink-400 hover:text-royal-600 flex items-center justify-center gap-1 mx-auto"
           >
-            <Server size={12} /> {showAdvanced ? 'Hide Network Settings' : 'Advanced Network Settings'}
+            <Server size={12} /> {showAdvanced ? t('auth.hideNetwork') : t('auth.advancedNetwork')}
           </button>
         </div>
 
@@ -366,9 +362,9 @@ export default function Login() {
         {showAdvanced && (
           <div className="mt-3 p-4 rounded-2xl bg-ink-50 dark:bg-ink-900/80 border border-ink-200 dark:border-ink-800 space-y-3 animate-fade-in">
             <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-ink-600 dark:text-ink-300">Store Hub URL</span>
+              <span className="font-semibold text-ink-600 dark:text-ink-300">{t('auth.hubUrl')}</span>
               <button onClick={runDiscovery} className="text-royal-600 text-[11px] flex items-center gap-1 font-semibold">
-                <RefreshCw size={11} className={isDiscovering ? 'animate-spin' : ''} /> Rescan LAN
+                <RefreshCw size={11} className={isDiscovering ? 'animate-spin' : ''} /> {t('auth.rescanLan')}
               </button>
             </div>
             <input
@@ -388,11 +384,11 @@ export default function Login() {
                 disabled={manualState === 'testing'}
                 className="btn-secondary text-xs flex-1 py-1.5 rounded-lg"
               >
-                {manualState === 'testing' ? 'Testing...' : 'Save & Test'}
+                {manualState === 'testing' ? 'Testing...' : t('auth.saveAndTest')}
               </button>
             </div>
-            {manualState === 'ok' && <p className="text-[11px] text-success font-medium">✓ Connection successful</p>}
-            {manualState === 'fail' && <p className="text-[11px] text-danger font-medium">✗ Could not reach server</p>}
+            {manualState === 'ok' && <p className="text-[11px] text-success font-medium">✓ {t('auth.connSuccess')}</p>}
+            {manualState === 'fail' && <p className="text-[11px] text-danger font-medium">✗ {t('auth.connFail')}</p>}
           </div>
         )}
       </div>
@@ -401,7 +397,7 @@ export default function Login() {
       <QRScannerModal
         isOpen={scannerOpen}
         onClose={() => setScannerOpen(false)}
-        onSuccess={(paired) => {
+        onSuccess={() => {
           fetchStaff();
         }}
       />

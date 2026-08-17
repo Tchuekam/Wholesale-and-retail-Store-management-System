@@ -234,6 +234,215 @@ CREATE INDEX IF NOT EXISTS idx_stock_movements_product ON stock_movements(produc
 CREATE INDEX IF NOT EXISTS idx_stock_movements_store_prod ON stock_movements(store_id, product_id, created_at DESC);
 
 -- =============================================================================
+-- SUPPLIERS & PROCUREMENT
+--
+-- `products.supplier` was, and remains, a free-text field. Rather than force a
+-- migration that could lose data, `supplier_id` is added beside it: the text
+-- stays as the legacy value and is used to seed real supplier rows. Nothing
+-- reads the text column any more, but nothing breaks that still writes it.
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS suppliers (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  phone TEXT,
+  email TEXT,
+  address TEXT,
+  notes TEXT,
+  -- Days between placing an order and goods arriving. Drives how early a
+  -- stockout warning has to fire to still be actionable.
+  lead_time_days INTEGER NOT NULL DEFAULT 3,
+  active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_suppliers_store ON suppliers(store_id);
+DO $$
+BEGIN
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_suppliers_store_name ON suppliers(store_id, lower(name));
+EXCEPTION WHEN unique_violation THEN
+  RAISE NOTICE 'Skipped unique index on supplier names — duplicates exist. Merge them and re-run this file.';
+END $$;
+
+ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL;
+-- Optional per-product overrides. NULL means "let the forecast decide", which is
+-- the right default: a shop should not have to tune 500 products by hand.
+ALTER TABLE products ADD COLUMN IF NOT EXISTS reorder_point NUMERIC(12,2);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS reorder_quantity NUMERIC(12,2);
+
+CREATE TABLE IF NOT EXISTS purchase_orders (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL,
+  reference TEXT,
+  status TEXT NOT NULL DEFAULT 'draft',
+  note TEXT,
+  expected_total NUMERIC(14,2) NOT NULL DEFAULT 0,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  sent_at TIMESTAMPTZ,
+  received_at TIMESTAMPTZ
+);
+
+ALTER TABLE purchase_orders DROP CONSTRAINT IF EXISTS purchase_orders_status_check;
+ALTER TABLE purchase_orders ADD CONSTRAINT purchase_orders_status_check
+  CHECK (status IN ('draft', 'sent', 'partial', 'received', 'cancelled'));
+
+CREATE INDEX IF NOT EXISTS idx_po_store ON purchase_orders(store_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_po_supplier ON purchase_orders(supplier_id);
+
+CREATE TABLE IF NOT EXISTS purchase_order_items (
+  id SERIAL PRIMARY KEY,
+  purchase_order_id INTEGER REFERENCES purchase_orders(id) ON DELETE CASCADE,
+  product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+  -- Snapshot, exactly like sale_items: a renamed product must not rewrite the
+  -- order that was sent to the supplier last month.
+  product_name TEXT NOT NULL,
+  quantity_ordered NUMERIC(12,2) NOT NULL,
+  quantity_received NUMERIC(12,2) NOT NULL DEFAULT 0,
+  unit_cost NUMERIC(12,2) NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_po_items_po ON purchase_order_items(purchase_order_id);
+
+-- =============================================================================
+-- CUSTOMERS, LOYALTY & RETENTION
+--
+-- Sales already carried customer_name / customer_phone as free text typed at the
+-- till. That stays: it is the offline-safe capture path and it prints on the
+-- receipt. `customer_id` is resolved server-side on sync by matching the phone
+-- number, so a till needs no customer database to keep working offline and the
+-- back office still gets a real profile with history.
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS customers (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  name TEXT,
+  phone TEXT,
+  email TEXT,
+  notes TEXT,
+  loyalty_points NUMERIC(12,2) NOT NULL DEFAULT 0,
+  -- Denormalised rollups. Recomputed on every sync rather than derived at read
+  -- time: the segment queries below run on every dashboard load and a shop with
+  -- three years of history should not pay for a full scan to answer them.
+  total_spent NUMERIC(14,2) NOT NULL DEFAULT 0,
+  visit_count INTEGER NOT NULL DEFAULT 0,
+  first_purchase_at TIMESTAMPTZ,
+  last_purchase_at TIMESTAMPTZ,
+  active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_customers_store ON customers(store_id);
+CREATE INDEX IF NOT EXISTS idx_customers_last_purchase ON customers(store_id, last_purchase_at DESC);
+-- A phone number is the identity a Cameroonian shop actually has for a customer.
+-- Unique per store, and only when present — plenty of walk-ins never give one.
+DO $$
+BEGIN
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_store_phone
+    ON customers(store_id, phone) WHERE phone IS NOT NULL AND phone <> '';
+EXCEPTION WHEN unique_violation THEN
+  RAISE NOTICE 'Skipped unique index on customer phones — duplicates exist. Merge them and re-run this file.';
+END $$;
+
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_sales_customer ON sales(customer_id, created_at DESC);
+
+-- Every points change leaves a row, for the same reason every stock change does:
+-- a balance nobody can explain is a balance nobody trusts.
+CREATE TABLE IF NOT EXISTS loyalty_events (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  customer_id INTEGER REFERENCES customers(id) ON DELETE CASCADE,
+  sale_id INTEGER REFERENCES sales(id) ON DELETE SET NULL,
+  points NUMERIC(12,2) NOT NULL,
+  type TEXT NOT NULL,
+  note TEXT,
+  balance_after NUMERIC(12,2),
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+ALTER TABLE loyalty_events DROP CONSTRAINT IF EXISTS loyalty_events_type_check;
+ALTER TABLE loyalty_events ADD CONSTRAINT loyalty_events_type_check
+  CHECK (type IN ('earn', 'redeem', 'adjustment', 'expiry'));
+
+CREATE INDEX IF NOT EXISTS idx_loyalty_customer ON loyalty_events(customer_id, created_at DESC);
+
+-- Loyalty is off until a shop turns it on: points appearing on receipts nobody
+-- asked for would be a surprise, not a feature.
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS loyalty_enabled BOOLEAN NOT NULL DEFAULT false;
+-- Points earned per unit of currency spent (0.01 => 1 point per 100 XAF).
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS loyalty_points_per_currency NUMERIC(12,4) NOT NULL DEFAULT 0.01;
+-- Currency value of one point when redeemed.
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS loyalty_point_value NUMERIC(12,4) NOT NULL DEFAULT 1;
+
+-- A campaign here is a recorded intent to re-engage a segment, plus the list it
+-- was aimed at. Magida does not send the WhatsApp message itself — it prepares
+-- the text and the numbers, and the owner sends from their own phone.
+CREATE TABLE IF NOT EXISTS customer_campaigns (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  segment TEXT NOT NULL,
+  message TEXT,
+  customer_count INTEGER NOT NULL DEFAULT 0,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_campaigns_store ON customer_campaigns(store_id, created_at DESC);
+
+-- =============================================================================
+-- BACKFILL — turn the history the shop already has into profiles it can use
+-- =============================================================================
+
+-- Seed suppliers from the legacy free-text column.
+INSERT INTO suppliers (store_id, name)
+SELECT DISTINCT p.store_id, btrim(p.supplier)
+FROM products p
+WHERE p.supplier IS NOT NULL AND btrim(p.supplier) <> '' AND p.store_id IS NOT NULL
+ON CONFLICT DO NOTHING;
+
+UPDATE products p SET supplier_id = s.id
+FROM suppliers s
+WHERE p.supplier_id IS NULL AND p.supplier IS NOT NULL
+  AND s.store_id = p.store_id AND lower(s.name) = lower(btrim(p.supplier));
+
+-- Seed customers from sales that already carry a phone number.
+INSERT INTO customers (store_id, name, phone, first_purchase_at, last_purchase_at)
+SELECT s.store_id,
+       (ARRAY_AGG(s.customer_name ORDER BY s.created_at DESC))[1],
+       s.customer_phone,
+       MIN(s.created_at),
+       MAX(s.created_at)
+FROM sales s
+WHERE s.customer_phone IS NOT NULL AND btrim(s.customer_phone) <> '' AND s.store_id IS NOT NULL
+GROUP BY s.store_id, s.customer_phone
+ON CONFLICT DO NOTHING;
+
+UPDATE sales s SET customer_id = c.id
+FROM customers c
+WHERE s.customer_id IS NULL AND s.customer_phone IS NOT NULL
+  AND c.store_id = s.store_id AND c.phone = s.customer_phone;
+
+-- Recompute the rollups from the linked history, so a freshly migrated database
+-- has correct totals rather than zeroes waiting for the next sale.
+UPDATE customers c SET
+  total_spent = agg.total_spent,
+  visit_count = agg.visit_count,
+  first_purchase_at = agg.first_at,
+  last_purchase_at = agg.last_at
+FROM (
+  SELECT customer_id, SUM(total) AS total_spent, COUNT(*) AS visit_count,
+         MIN(created_at) AS first_at, MAX(created_at) AS last_at
+  FROM sales WHERE customer_id IS NOT NULL GROUP BY customer_id
+) agg
+WHERE c.id = agg.customer_id;
+
+-- =============================================================================
 -- 2. SEED
 -- =============================================================================
 

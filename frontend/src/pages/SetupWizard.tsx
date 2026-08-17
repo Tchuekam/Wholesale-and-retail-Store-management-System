@@ -16,6 +16,7 @@ import {
 import { api, setToken } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { CanvasField } from '../components/ui/Surface';
+import { LanguageToggle } from '../components/LanguageCard';
 
 interface StaffDraft {
   name: string;
@@ -98,17 +99,22 @@ export default function SetupWizard() {
         await refreshStore();
         setStep(4);
       } else {
-        setError('Could not initialize store. Please try again.');
+        setError('Setup failed. Please try again.');
       }
     } catch (err: any) {
-      setError(err?.message || 'Initialization failed');
+      setError(err.message || 'Setup initialization error');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <CanvasField className="flex items-center justify-center min-h-screen px-4 py-8">
+    <CanvasField className="flex flex-col items-center justify-center min-h-screen px-4 py-8">
+      {/* Top Floating Language Switcher */}
+      <div className="w-full max-w-lg flex justify-end mb-2.5">
+        <LanguageToggle />
+      </div>
+
       <div className="w-full max-w-lg bg-surface-card dark:bg-ink-950 border border-ink-200/80 dark:border-ink-800 rounded-3xl p-6 sm:p-8 shadow-2xl animate-fade-in relative">
         {/* Header Branding */}
         <div className="flex items-center justify-between mb-6 pb-4 border-b border-ink-100 dark:border-ink-800">
