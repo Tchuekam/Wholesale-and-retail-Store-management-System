@@ -1,5 +1,9 @@
 import { db, setMeta, setJsonMeta, META, type Product, type QueuedSale } from '../db/dexie';
 import { api, isServerReachable, ApiError } from './api';
+import { flushTelemetryQueue } from './telemetry';
+import { syncRemoteControl } from './remoteControl';
+import { syncBroadcastCampaigns } from './broadcasts';
+import { cacheStaffList } from './offlineAuth';
 
 type SyncListener = (status: SyncStatus) => void;
 
@@ -77,8 +81,6 @@ async function applyPendingSalesToLocalStock() {
     }
   });
 }
-
-import { cacheStaffList } from './offlineAuth';
 
 /** Pull the catalog, store profile, permissions and staff list into local storage. */
 export async function pullCatalog(): Promise<{ ok: boolean; error?: string }> {
@@ -207,7 +209,8 @@ let syncing = false;
 
 /**
  * One full cycle: push local sales first so nothing can be lost, then refresh
- * the catalog.
+ * the catalog. Also flushes offline telemetry and synchronizes remote control
+ * policies and promotional broadcast campaigns.
  */
 export async function runSync(): Promise<void> {
   if (syncing) return;
@@ -225,6 +228,11 @@ export async function runSync(): Promise<void> {
     const push = await pushQueuedSales();
     const pull = await pullCatalog();
     await refreshPendingCount();
+
+    // Secondary tasks (telemetry flush & remote control sync) — non-blocking
+    flushTelemetryQueue().catch(() => {});
+    syncRemoteControl().catch(() => {});
+    syncBroadcastCampaigns().catch(() => {});
 
     if (push.ok && pull.ok) {
       await pruneOldSyncedSales();

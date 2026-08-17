@@ -66,6 +66,31 @@ export interface Meta {
   value: string;
 }
 
+export interface TelemetryEvent {
+  id: string; // uuid
+  event: string;
+  properties: Record<string, any>;
+  created_at: string;
+  status: 'pending' | 'flushed';
+  attempts: number;
+}
+
+export interface CachedBroadcast {
+  id: string;
+  title: string;
+  message: string;
+  badge?: string;
+  image_url?: string;
+  cta_label?: string;
+  cta_url?: string;
+  type: 'banner' | 'modal' | 'ticker';
+  start_at: string;
+  expires_at: string;
+  dismissed: boolean;
+  impressions_count: number;
+  last_shown_at?: string;
+}
+
 /**
  * Local database for one device.
  *
@@ -78,6 +103,8 @@ class MarketDB extends Dexie {
   categories!: Table<Category, number>;
   salesQueue!: Table<QueuedSale, string>;
   meta!: Table<Meta, string>;
+  telemetryEvents!: Table<TelemetryEvent, string>;
+  cachedBroadcasts!: Table<CachedBroadcast, string>;
 
   constructor() {
     super('SupermarketPOS');
@@ -118,6 +145,16 @@ class MarketDB extends Dexie {
             }));
           });
       });
+
+    // v3 adds offline telemetry and broadcast ads caching
+    this.version(3).stores({
+      products: 'id, local_id, name, sku, barcode, category_id',
+      categories: 'id, name',
+      salesQueue: 'local_id, status, created_at, seller_id',
+      meta: 'key',
+      telemetryEvents: 'id, event, status, created_at',
+      cachedBroadcasts: 'id, type, start_at, expires_at, dismissed',
+    });
   }
 }
 

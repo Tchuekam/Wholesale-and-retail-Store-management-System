@@ -8,6 +8,9 @@ import { I18nProvider, useI18n, localeTag } from './lib/i18n';
 import { startAutoSync, stopAutoSync } from './lib/sync';
 import { startConnectionMonitoring } from './lib/connectionState';
 import { setCurrency, setLocale } from './lib/format';
+import { initTelemetry, trackEvent } from './lib/telemetry';
+import { syncRemoteControl } from './lib/remoteControl';
+import { syncBroadcastCampaigns } from './lib/broadcasts';
 
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { UpdateBanner } from './components/UpdateBanner';
@@ -42,11 +45,30 @@ function HomeRedirect() {
 
 /**
  * Cross-cutting concerns that need the signed-in user: background sync, and the
- * currency every screen formats with.
+ * currency every screen formats with. Also manages telemetry and remote control.
  */
 function SessionEffects() {
   const { user, store } = useAuth();
   const { language } = useI18n();
+
+  useEffect(() => {
+    initTelemetry().catch(() => {});
+    syncRemoteControl().catch(() => {});
+    syncBroadcastCampaigns().catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (user && store) {
+      trackEvent('user_session', {
+        user_id: user.id,
+        user_name: user.name,
+        user_role: user.role,
+        store_id: store.id,
+        store_name: store.name,
+      }).catch(() => {});
+      syncRemoteControl({ id: store.id, name: store.name, email: user.email }).catch(() => {});
+    }
+  }, [user, store]);
 
   useEffect(() => {
     setCurrency(store?.currency);

@@ -20,6 +20,7 @@ import { EmptyState } from '../../components/ui/Surface';
 import { BarcodeScanner, scannerSupported } from '../../components/BarcodeScanner';
 import { proformaValidUntil, type ReceiptData } from '../../lib/receipt';
 import { MoMoQRCode } from '../../components/MoMoQRCode';
+import { trackEvent } from '../../lib/telemetry';
 
 interface CartLine {
   product_id: number;
@@ -487,6 +488,17 @@ export default function POS() {
 
         await db.meta.delete(META.cart);
       });
+
+      trackEvent('sale_completed', {
+        receipt_number: receiptNumber,
+        total,
+        discount,
+        payment_method: payment,
+        item_count: items.length,
+        seller_id: user?.id,
+        seller_name: user?.name,
+        has_customer: Boolean(buyerPhone || buyerName),
+      }).catch(() => {});
 
       setReceipt({
         receipt_number: receiptNumber,

@@ -8,6 +8,7 @@ import { api } from '../../lib/api';
 import { formatMoney, formatNumber, formatTime, paymentLabel, getLocale } from '../../lib/format';
 import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
 import { MagidaBrain } from '../../components/MagidaBrain';
+import { PromoBanner } from '../../components/PromoBanner';
 import { useT } from '../../lib/i18n';
 
 interface DashboardData {
@@ -189,6 +190,9 @@ export default function Dashboard() {
           </div>
         </div>
       </div>
+
+      {/* Promotional Ads & Broadcasts Banner */}
+      <PromoBanner />
 
       {/* 3. Magida Brain — Intelligence & Proactive Briefing */}
       <MagidaBrain />
