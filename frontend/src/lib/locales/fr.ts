@@ -476,4 +476,20 @@ export const fr: Record<keyof typeof en, string> = {
   'momo.notConfiguredTitle': 'Aucun numéro {provider} enregistré',
   'momo.notConfiguredBody':
     "Un administrateur doit enregistrer le numéro {provider} de la boutique dans Paramètres → Boutique avant d'encaisser ainsi.",
+
+  // Magida Brain — briefing intelligent
+  'insights.heading': 'Cerveau Magida',
+  'insights.subheading': '{count} points à surveiller',
+  'insights.allClearSub': 'Tout semble en ordre',
+  'insights.stockoutCritical': "{name} va bientôt être en rupture — commandez ~{qty} {unit}.",
+  'insights.stockoutSoon': "{name} sera épuisé dans environ {days} jours — commandez ~{qty} {unit}.",
+  'insights.deadStock': "{count} produits invendus depuis {days}+ jours — {value} immobilisés.",
+  'insights.salesUp': "Les recettes de {weekday} étaient {percent}% au-dessus de votre moyenne.",
+  'insights.salesDown': "Les recettes de {weekday} étaient {percent}% en dessous de votre moyenne.",
+  'insights.belowFloor': "{count} ventes sous le prix plancher cette semaine — à vérifier.",
+  'insights.allClear': "Tout semble en ordre. Rien ne requiert votre attention pour le moment.",
+  'insights.actionReorder': 'Commander',
+  'insights.actionReviewStock': 'Vérifier',
+  'insights.actionViewReports': 'Voir',
+  'insights.actionReviewSales': 'Vérifier',
 };

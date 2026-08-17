@@ -1,6 +1,7 @@
 const express = require('express');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
+const { buildInsights, DEFAULTS } = require('../lib/insights');
 
 const router = express.Router();
 
@@ -107,6 +108,100 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
     payment_methods_today: payments.rows,
     recent_sales: recentSales.rows,
   });
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/reports/insights — the "Magida Brain" proactive briefing.
+//
+// Turns the data the shop already generates — sales velocity, the stock ledger,
+// the price-floor flag — into a short, ranked list of things the owner should
+// know and act on, each with a one-tap action. Read-only: it computes, it never
+// writes. All the language-specific wording lives on the client; this endpoint
+// speaks in translation keys + variables so one response serves all five
+// languages and never needs re-fetching when the language changes.
+// ---------------------------------------------------------------------------
+router.get('/insights', requireAuth, requireManager, async (req, res) => {
+  const storeId = req.user.store_id;
+  const cfg = DEFAULTS;
+
+  const [velocity, deadStock, dayTrend, belowFloor] = await Promise.all([
+    // Per active product: units sold in the trailing velocity window, joined to
+    // current stock. LEFT JOIN so a product with no recent sales still appears
+    // (units_sold_window = 0) — the engine simply skips it for stockout risk.
+    pool.query(
+      `SELECT p.id, p.name, p.unit, p.stock_quantity,
+              COALESCE(SUM(si.quantity), 0) AS units_sold_window
+       FROM products p
+       LEFT JOIN sale_items si ON si.product_id = p.id
+       LEFT JOIN sales s ON s.id = si.sale_id
+         AND s.store_id = p.store_id
+         AND ${localDate('s.created_at')} > ${today()} - $2::int
+       WHERE p.store_id = $1 AND p.active = true
+       GROUP BY p.id, p.name, p.unit, p.stock_quantity`,
+      [storeId, cfg.windowDays]
+    ),
+    // Active products holding stock that has not sold within the dead-stock
+    // window — count and the capital tied up (at cost).
+    pool.query(
+      `SELECT COUNT(*) AS count,
+              COALESCE(SUM(p.stock_quantity * p.cost), 0) AS value
+       FROM products p
+       WHERE p.store_id = $1 AND p.active = true AND p.stock_quantity > 0
+         AND NOT EXISTS (
+           SELECT 1 FROM sale_items si JOIN sales s ON s.id = si.sale_id
+           WHERE si.product_id = p.id AND s.store_id = p.store_id
+             AND ${localDate('s.created_at')} > ${today()} - $2::int
+         )`,
+      [storeId, cfg.deadDays]
+    ),
+    // Last COMPLETE trading day's revenue vs the trailing daily average that
+    // precedes it (both in shop-local dates), plus that day's weekday index for
+    // the client to name. Excludes today, whose total is still moving.
+    pool.query(
+      `WITH days AS (
+         SELECT ${localDate('s.created_at')} AS d, SUM(s.total) AS revenue
+         FROM sales s
+         WHERE s.store_id = $1
+           AND ${localDate('s.created_at')} < ${today()}
+           AND ${localDate('s.created_at')} >= ${today()} - 28
+         GROUP BY 1
+       ),
+       last_day AS (SELECT d, revenue FROM days ORDER BY d DESC LIMIT 1)
+       SELECT (SELECT revenue FROM last_day) AS last_day_revenue,
+              (SELECT AVG(revenue) FROM days WHERE d < (SELECT d FROM last_day)) AS avg_day_revenue,
+              (SELECT EXTRACT(DOW FROM d) FROM last_day) AS weekday`,
+      [storeId]
+    ),
+    // Lines that synced below their price floor in the trailing week.
+    pool.query(
+      `SELECT COUNT(*) AS count
+       FROM sale_items si JOIN sales s ON s.id = si.sale_id
+       WHERE s.store_id = $1 AND si.below_min_price = true
+         AND ${localDate('s.created_at')} > ${today()} - 7`,
+      [storeId]
+    ),
+  ]);
+
+  const dt = dayTrend.rows[0] || {};
+  const insights = buildInsights({
+    products: velocity.rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      unit: r.unit,
+      stock_quantity: Number(r.stock_quantity),
+      units_sold_window: Number(r.units_sold_window),
+    })),
+    deadStock: { count: Number(deadStock.rows[0].count), value: Number(deadStock.rows[0].value) },
+    dayTrend: {
+      lastDayRevenue: dt.last_day_revenue == null ? 0 : Number(dt.last_day_revenue),
+      avgDayRevenue: dt.avg_day_revenue == null ? 0 : Number(dt.avg_day_revenue),
+      // 0 = Sunday .. 6 = Saturday, matching JS getDay() so the client can name it.
+      weekday: dt.weekday == null ? null : Number(dt.weekday),
+    },
+    belowFloor: { count: Number(belowFloor.rows[0].count) },
+  });
+
+  res.json({ generated_at: new Date().toISOString(), insights });
 });
 
 // ---------------------------------------------------------------------------

@@ -420,4 +420,20 @@ export const pcm: Record<keyof typeof en, string> = {
   'momo.confirmHint': 'Confam only when {provider} confirmation SMS don enter.',
   'momo.notConfiguredTitle': 'No {provider} number dey',
   'momo.notConfiguredBody': 'Admin must put this shop {provider} number for Settings → Shop before you fit collect money this way.',
+
+  // Magida Brain — sabi wey dey helep you
+  'insights.heading': 'Magida Brain',
+  'insights.subheading': '{count} tin wey you suppose check',
+  'insights.allClearSub': 'Everytin dey okay',
+  'insights.stockoutCritical': '{name} wan finish — order ~{qty} {unit} again.',
+  'insights.stockoutSoon': '{name} go finish for around {days} days — order ~{qty} {unit}.',
+  'insights.deadStock': '{count} products no sell for {days}+ days — {value} just dey siddon.',
+  'insights.salesUp': '{weekday} sales pass your average by {percent}%.',
+  'insights.salesDown': '{weekday} sales dey {percent}% under your average.',
+  'insights.belowFloor': '{count} sales go under di floor price dis week — check am.',
+  'insights.allClear': 'Everytin dey okay. Nothing dey wey need your attention now.',
+  'insights.actionReorder': 'Order',
+  'insights.actionReviewStock': 'Check',
+  'insights.actionViewReports': 'See',
+  'insights.actionReviewSales': 'Check',
 };

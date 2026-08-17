@@ -468,4 +468,20 @@ export const en = {
   'momo.notConfiguredTitle': 'No {provider} number set',
   'momo.notConfiguredBody':
     "An admin must add this shop's {provider} number under Settings → Store before taking payment this way.",
+
+  // Magida Brain — proactive insights briefing
+  'insights.heading': 'Magida Brain',
+  'insights.subheading': '{count} things need your attention',
+  'insights.allClearSub': 'Everything looks healthy',
+  'insights.stockoutCritical': '{name} is about to sell out — reorder ~{qty} {unit}.',
+  'insights.stockoutSoon': '{name} runs out in about {days} days — reorder ~{qty} {unit}.',
+  'insights.deadStock': "{count} products haven't sold in {days}+ days — {value} sitting idle.",
+  'insights.salesUp': '{weekday} takings were {percent}% above your average.',
+  'insights.salesDown': '{weekday} takings were {percent}% below your average.',
+  'insights.belowFloor': '{count} sales went below the price floor this week — worth a look.',
+  'insights.allClear': 'Everything looks healthy. Nothing needs your attention right now.',
+  'insights.actionReorder': 'Reorder',
+  'insights.actionReviewStock': 'Review',
+  'insights.actionViewReports': 'View',
+  'insights.actionReviewSales': 'Review',
 } as const;

@@ -56,9 +56,6 @@ export default function Login() {
   const [manualServerUrl, setManualServerUrl] = useState(() => getSavedServerUrl() || '');
   const [manualState, setManualState] = useState<'idle' | 'testing' | 'ok' | 'fail'>('idle');
 
-  // If already logged in, redirect
-  if (user) return <Navigate to={user.role === 'seller' ? '/pos' : '/admin'} replace />;
-
   // 1. Check for local LAN hub discovery
   const runDiscovery = async () => {
     setIsDiscovering(true);
@@ -95,6 +92,9 @@ export default function Login() {
     runDiscovery();
     fetchStaff();
   }, []);
+
+  // If already logged in, redirect (MUST be after all hooks)
+  if (user) return <Navigate to={user.role === 'seller' ? '/pos' : '/admin'} replace />;
 
   // Handle PIN submission
   const handlePinSubmit = async (pin: string) => {

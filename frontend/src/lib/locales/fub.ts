@@ -234,4 +234,20 @@ export const fub: Record<string, string> = {
   'sync.pendingHint': 'Yeeyre mogaama e maachine — ɗon yaara e internet',
   'sync.lastSynced': 'Sync ragare: {time}',
   'sync.upToDate': 'Yeeyre pat yotti e server',
+
+  // Magida Brain — humpito faayre (ɗon fewti e ɓeydugol ɗemngal)
+  'insights.heading': 'Hakkille Magida',
+  'insights.subheading': '{count} kuuje njiɗ-ɗaa ndaaraa',
+  'insights.allClearSub': 'Fof no moƴƴi',
+  'insights.stockoutCritical': '{name} no ɓadii lannude — soodu ~{qty} {unit} kesun.',
+  'insights.stockoutSoon': '{name} lannay e ñalɗe {days} — soodu ~{qty} {unit}.',
+  'insights.deadStock': "{count} kuuje njeeyaaka gila ñalɗe {days}+ — {value} no leeli.",
+  'insights.salesUp': 'Yeeyre {weekday} ɓurii hakkunde maa {percent}%.',
+  'insights.salesDown': 'Yeeyre {weekday} ustii e hakkunde maa {percent}%.',
+  'insights.belowFloor': '{count} njeeygu les coggu jaɓaangu e ndee yontere — ndaaru.',
+  'insights.allClear': 'Fof no moƴƴi. Alaa ko naamnii faayre maa jooni.',
+  'insights.actionReorder': 'Soodu',
+  'insights.actionReviewStock': 'Ndaaru',
+  'insights.actionViewReports': 'Yiy',
+  'insights.actionReviewSales': 'Ndaaru',
 };

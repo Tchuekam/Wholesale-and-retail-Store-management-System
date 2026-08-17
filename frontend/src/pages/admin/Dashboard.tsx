@@ -7,6 +7,7 @@ import {
 import { api } from '../../lib/api';
 import { formatMoney, formatNumber, formatTime, paymentLabel, getLocale } from '../../lib/format';
 import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
+import { MagidaBrain } from '../../components/MagidaBrain';
 import { useT } from '../../lib/i18n';
 
 interface DashboardData {
@@ -139,6 +140,9 @@ export default function Dashboard() {
           {t('common.refresh')}
         </button>
       </div>
+
+      {/* Magida Brain — proactive briefing, above the raw figures. */}
+      <MagidaBrain />
 
       {/* Headline figures */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
