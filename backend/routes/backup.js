@@ -1,0 +1,253 @@
+const express = require('express');
+const crypto = require('crypto');
+const pool = require('../db');
+const { requireAuth, requireAdmin } = require('../middleware/auth');
+
+const router = express.Router();
+
+function computeChecksum(data) {
+  return crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
+}
+
+// GET /api/backup/status
+router.get('/status', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const storeId = req.user.store_id;
+    const [products, sales, movements, staff] = await Promise.all([
+      pool.query('SELECT COUNT(*) FROM products WHERE store_id = $1', [storeId]),
+      pool.query('SELECT COUNT(*), MAX(created_at) as last_sale FROM sales WHERE store_id = $1', [storeId]),
+      pool.query('SELECT COUNT(*) FROM stock_movements WHERE store_id = $1', [storeId]),
+      pool.query('SELECT COUNT(*) FROM users WHERE store_id = $1', [storeId]),
+    ]);
+
+    res.json({
+      store_id: storeId,
+      product_count: parseInt(products.rows[0].count, 10),
+      sales_count: parseInt(sales.rows[0].count, 10),
+      last_sale_at: sales.rows[0].last_sale,
+      stock_movements_count: parseInt(movements.rows[0].count, 10),
+      staff_count: parseInt(staff.rows[0].count, 10),
+      system_time: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.error('Backup status error:', err);
+    res.status(500).json({ error: 'Failed to retrieve backup status' });
+  }
+});
+
+// GET /api/backup/export — Download 1-click full JSON backup
+router.get('/export', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const storeId = req.user.store_id;
+
+    const [storeRes, categoriesRes, productsRes, stockRes, salesRes, saleItemsRes, usersRes] = await Promise.all([
+      pool.query('SELECT * FROM stores WHERE id = $1', [storeId]),
+      pool.query('SELECT * FROM categories WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query('SELECT * FROM products WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query('SELECT * FROM stock_movements WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query('SELECT * FROM sales WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query(
+        `SELECT si.* FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id
+         WHERE s.store_id = $1 ORDER BY si.id ASC`,
+        [storeId]
+      ),
+      pool.query('SELECT id, name, email, role, active, max_discount_percent, pin_hash FROM users WHERE store_id = $1', [
+        storeId,
+      ]),
+    ]);
+
+    const backupData = {
+      store: storeRes.rows[0],
+      categories: categoriesRes.rows,
+      products: productsRes.rows,
+      stock_movements: stockRes.rows,
+      sales: salesRes.rows,
+      sale_items: saleItemsRes.rows,
+      staff: usersRes.rows,
+    };
+
+    const checksum = computeChecksum(backupData);
+
+    const snapshot = {
+      magida_backup_version: '1.0',
+      exported_at: new Date().toISOString(),
+      store_id: storeId,
+      store_name: storeRes.rows[0]?.name || 'Magida Store',
+      checksum,
+      data: backupData,
+    };
+
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="magida-backup-${storeId}-${new Date().toISOString().slice(0, 10)}.json"`
+    );
+    res.json(snapshot);
+  } catch (err) {
+    console.error('Backup export error:', err);
+    res.status(500).json({ error: 'Failed to generate backup export' });
+  }
+});
+
+// POST /api/backup/import — Restore from JSON backup file
+router.post('/import', requireAuth, requireAdmin, async (req, res) => {
+  const { snapshot } = req.body;
+  if (!snapshot?.data || !snapshot?.magida_backup_version) {
+    return res.status(400).json({ error: 'Invalid Magida backup format' });
+  }
+
+  const { store, categories = [], products = [], sales = [], sale_items = [], stock_movements = [] } = snapshot.data;
+  const storeId = req.user.store_id;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Update store details if present
+    if (store) {
+      await client.query(
+        `UPDATE stores SET
+           name = COALESCE($1, name),
+           phone = COALESCE($2, phone),
+           address = COALESCE($3, address),
+           currency = COALESCE($4, currency),
+           receipt_footer = COALESCE($5, receipt_footer)
+         WHERE id = $6`,
+        [store.name, store.phone, store.address, store.currency, store.receipt_footer, storeId]
+      );
+    }
+
+    // Categories map (old id -> new id)
+    const categoryMap = new Map();
+    for (const cat of categories) {
+      const existing = await client.query(
+        'SELECT id FROM categories WHERE store_id = $1 AND lower(name) = lower($2)',
+        [storeId, cat.name]
+      );
+      if (existing.rows[0]) {
+        categoryMap.set(cat.id, existing.rows[0].id);
+      } else {
+        const inserted = await client.query(
+          'INSERT INTO categories (store_id, name) VALUES ($1, $2) RETURNING id',
+          [storeId, cat.name]
+        );
+        categoryMap.set(cat.id, inserted.rows[0].id);
+      }
+    }
+
+    // Products map (old id -> new id)
+    const productMap = new Map();
+    for (const prod of products) {
+      const catId = prod.category_id ? (categoryMap.get(prod.category_id) ?? null) : null;
+      const inserted = await client.query(
+        `INSERT INTO products
+           (local_id, store_id, name, barcode, sku, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier, active)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         ON CONFLICT (local_id) DO UPDATE SET
+           name = EXCLUDED.name,
+           barcode = EXCLUDED.barcode,
+           sku = EXCLUDED.sku,
+           category_id = EXCLUDED.category_id,
+           price = EXCLUDED.price,
+           min_price = EXCLUDED.min_price,
+           cost = EXCLUDED.cost,
+           stock_quantity = EXCLUDED.stock_quantity,
+           unit = EXCLUDED.unit,
+           low_stock_threshold = EXCLUDED.low_stock_threshold,
+           active = EXCLUDED.active
+         RETURNING id`,
+        [
+          prod.local_id || crypto.randomUUID(),
+          storeId,
+          prod.name,
+          prod.barcode || null,
+          prod.sku || null,
+          catId,
+          prod.price || 0,
+          prod.min_price || prod.price || 0,
+          prod.cost || 0,
+          prod.stock_quantity || 0,
+          prod.unit || 'pcs',
+          prod.low_stock_threshold || 5,
+          prod.supplier || null,
+          prod.active !== false,
+        ]
+      );
+      productMap.set(prod.id, inserted.rows[0].id);
+    }
+
+    // Sales and Sale Items
+    let restoredSalesCount = 0;
+    for (const sale of sales) {
+      if (!sale.local_id) continue;
+      const existingSale = await client.query('SELECT id FROM sales WHERE local_id = $1', [sale.local_id]);
+      if (existingSale.rows[0]) continue;
+
+      const insertedSale = await client.query(
+        `INSERT INTO sales
+           (local_id, store_id, seller_id, subtotal, discount, total, payment_method, amount_paid, status, created_at, receipt_number, device_id, customer_name, customer_phone, synced_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now())
+         RETURNING id`,
+        [
+          sale.local_id,
+          storeId,
+          req.user.id,
+          sale.subtotal || sale.total,
+          sale.discount || 0,
+          sale.total,
+          sale.payment_method || 'cash',
+          sale.amount_paid || sale.total,
+          sale.status || 'completed',
+          sale.created_at || new Date().toISOString(),
+          sale.receipt_number || null,
+          sale.device_id || null,
+          sale.customer_name || null,
+          sale.customer_phone || null,
+        ]
+      );
+      const newSaleId = insertedSale.rows[0].id;
+      restoredSalesCount++;
+
+      // Insert matching sale items
+      const items = sale_items.filter((i) => i.sale_id === sale.id);
+      for (const item of items) {
+        const newProductId = item.product_id ? (productMap.get(item.product_id) ?? null) : null;
+        await client.query(
+          `INSERT INTO sale_items
+             (sale_id, product_id, product_name, category_name, quantity, unit_price, cost_price, subtotal)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [
+            newSaleId,
+            newProductId,
+            item.product_name,
+            item.category_name || null,
+            item.quantity,
+            item.unit_price,
+            item.cost_price || 0,
+            item.subtotal,
+          ]
+        );
+      }
+    }
+
+    await client.query('COMMIT');
+
+    res.json({
+      ok: true,
+      restored: {
+        categories_count: categories.length,
+        products_count: products.length,
+        sales_count: restoredSalesCount,
+      },
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Backup restore error:', err);
+    res.status(500).json({ error: err.message || 'Backup restore failed' });
+  } finally {
+    client.release();
+  }
+});
+
+module.exports = router;

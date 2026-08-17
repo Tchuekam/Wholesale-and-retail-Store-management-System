@@ -69,6 +69,8 @@ export const en = {
   'nav.sales': 'Sales',
   'nav.reports': 'Reports',
   'nav.staff': 'Staff',
+  'nav.devices': 'Devices & Network',
+  'nav.backup': 'Data & Backups',
   'nav.settings': 'Settings',
   'nav.sell': 'Sell',
   'nav.mySales': 'My sales',

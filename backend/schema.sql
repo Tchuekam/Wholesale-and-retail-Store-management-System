@@ -24,6 +24,7 @@ ALTER TABLE stores ADD COLUMN IF NOT EXISTS receipt_footer TEXT;
 ALTER TABLE stores ADD COLUMN IF NOT EXISTS momo_number TEXT;
 ALTER TABLE stores ADD COLUMN IF NOT EXISTS om_number TEXT;
 ALTER TABLE stores ADD COLUMN IF NOT EXISTS logo_url TEXT;
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS setup_completed BOOLEAN NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS users (
   id SERIAL PRIMARY KEY,
@@ -44,6 +45,57 @@ ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('admin', 'mana
 ALTER TABLE users ADD COLUMN IF NOT EXISTS max_discount_percent NUMERIC(5,2) NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_hash TEXT;
+
+-- =============================================================================
+-- DEVICE MANAGEMENT & SECURE PAIRING
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS devices (
+  id SERIAL PRIMARY KEY,
+  device_id TEXT UNIQUE NOT NULL,
+  store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  device_name TEXT NOT NULL,
+  device_type TEXT NOT NULL DEFAULT 'pos',
+  device_token_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  ip_address TEXT,
+  paired_at TIMESTAMPTZ DEFAULT now(),
+  last_seen_at TIMESTAMPTZ DEFAULT now()
+);
+
+ALTER TABLE devices DROP CONSTRAINT IF EXISTS devices_status_check;
+ALTER TABLE devices ADD CONSTRAINT devices_status_check CHECK (status IN ('active', 'revoked'));
+
+CREATE INDEX IF NOT EXISTS idx_devices_store ON devices(store_id);
+CREATE INDEX IF NOT EXISTS idx_devices_device_id ON devices(device_id);
+
+CREATE TABLE IF NOT EXISTS pairing_sessions (
+  id SERIAL PRIMARY KEY,
+  session_id TEXT UNIQUE NOT NULL,
+  store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  pairing_code TEXT NOT NULL,
+  token TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  claimed_at TIMESTAMPTZ,
+  claimed_by_device_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pairing_code ON pairing_sessions(pairing_code);
+CREATE INDEX IF NOT EXISTS idx_pairing_session_id ON pairing_sessions(session_id);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  device_id TEXT,
+  action TEXT NOT NULL,
+  details JSONB,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_store ON audit_logs(store_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS categories (
   id SERIAL PRIMARY KEY,

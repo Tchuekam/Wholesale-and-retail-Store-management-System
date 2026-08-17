@@ -78,16 +78,21 @@ async function applyPendingSalesToLocalStock() {
   });
 }
 
-/** Pull the catalog, store profile and permissions into local storage. */
+import { cacheStaffList } from './offlineAuth';
+
+/** Pull the catalog, store profile, permissions and staff list into local storage. */
 export async function pullCatalog(): Promise<{ ok: boolean; error?: string }> {
   try {
-    const data = await api.get<{
-      products: Product[];
-      categories: { id: number; name: string }[];
-      store: unknown;
-      permissions: { max_discount_percent: number };
-      synced_at: string;
-    }>('/sync/catalog');
+    const [data, staffRes] = await Promise.all([
+      api.get<{
+        products: Product[];
+        categories: { id: number; name: string }[];
+        store: unknown;
+        permissions: { max_discount_percent: number };
+        synced_at: string;
+      }>('/sync/catalog'),
+      api.get<{ staff: any[] }>('/devices/staff-list').catch(() => ({ staff: [] })),
+    ]);
 
     await db.transaction('rw', db.products, db.categories, async () => {
       await db.products.clear();
@@ -110,6 +115,7 @@ export async function pullCatalog(): Promise<{ ok: boolean; error?: string }> {
 
     if (data.store) await setJsonMeta(META.storeProfile, data.store);
     if (data.permissions) await setJsonMeta(META.permissions, data.permissions);
+    if (staffRes?.staff?.length) await cacheStaffList(staffRes.staff);
     await setMeta(META.lastCatalogPull, data.synced_at);
     return { ok: true };
   } catch (err: any) {

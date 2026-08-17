@@ -1,0 +1,161 @@
+import { getApiBase, getSavedServerUrl, setServerUrl, normalizeServerUrl } from './serverUrl';
+import { getPairedStore } from './devicePairing';
+
+export interface DiscoveredHub {
+  store_id: number;
+  store_name: string;
+  url: string;
+  version?: string;
+  setup_completed?: boolean;
+  latency_ms: number;
+}
+
+let isScanning = false;
+
+/** Probe a single candidate URL for Magida Hub presence. */
+export async function probeHub(rawUrl: string, timeoutMs = 1200): Promise<DiscoveredHub | null> {
+  const base = normalizeServerUrl(rawUrl);
+  if (!base) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const start = performance.now();
+
+  try {
+    const res = await fetch(`${base}/discovery/info`, {
+      method: 'GET',
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    const latency = Math.round(performance.now() - start);
+
+    if (res.ok) {
+      const data = await res.json();
+      if (data.type === 'magida_hub') {
+        return {
+          store_id: data.store_id,
+          store_name: data.store_name || 'Magida Store',
+          url: base,
+          version: data.version,
+          setup_completed: data.setup_completed,
+          latency_ms: latency,
+        };
+      }
+    }
+  } catch {
+    // Fallback: check /health if /discovery/info is not responding
+    try {
+      const res = await fetch(`${base}/health`, {
+        method: 'GET',
+        signal: controller.signal,
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const latency = Math.round(performance.now() - start);
+        return {
+          store_id: 1,
+          store_name: 'Magida Store',
+          url: base,
+          latency_ms: latency,
+        };
+      }
+    } catch {
+      return null;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  return null;
+}
+
+/**
+ * Scan candidate IP addresses on the local subnet to locate Magida Hubs.
+ */
+export async function discoverLocalHubs(): Promise<DiscoveredHub[]> {
+  if (isScanning) return [];
+  isScanning = true;
+
+  const candidates: string[] = [];
+  const current = getSavedServerUrl();
+  if (current) candidates.push(current);
+
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    candidates.push(window.location.origin);
+  }
+  candidates.push('http://localhost:4000');
+  candidates.push('http://127.0.0.1:4000');
+
+  // If we have a past IP, sweep that subnet first
+  const knownSubnets = new Set<string>();
+  if (current) {
+    const match = current.match(/https?:\/\/(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}/);
+    if (match) knownSubnets.add(match[1]);
+  }
+  // Standard local hotspot/router subnets
+  knownSubnets.add('192.168.1');
+  knownSubnets.add('192.168.0');
+  knownSubnets.add('192.168.43'); // Android Hotspot
+  knownSubnets.add('172.20.10');  // iOS Hotspot
+  knownSubnets.add('10.0.0');
+
+  const foundMap = new Map<string, DiscoveredHub>();
+
+  // 1. Check priority candidates first
+  const priorityResults = await Promise.all(candidates.map((c) => probeHub(c, 1000)));
+  for (const res of priorityResults) {
+    if (res && !foundMap.has(res.url)) {
+      foundMap.set(res.url, res);
+    }
+  }
+
+  // If already found on current/local, return fast
+  if (foundMap.size > 0) {
+    isScanning = false;
+    return Array.from(foundMap.values());
+  }
+
+  // 2. Parallel sweep across likely subnets in batches
+  for (const subnet of knownSubnets) {
+    const batchSize = 25;
+    for (let start = 1; start <= 254; start += batchSize) {
+      const urls: string[] = [];
+      for (let i = start; i < start + batchSize && i <= 254; i++) {
+        urls.push(`http://${subnet}.${i}:4000`);
+      }
+
+      const results = await Promise.all(urls.map((u) => probeHub(u, 750)));
+      for (const res of results) {
+        if (res && !foundMap.has(res.url)) {
+          foundMap.set(res.url, res);
+        }
+      }
+
+      // If we found a store, stop sweeping
+      if (foundMap.size > 0) break;
+    }
+    if (foundMap.size > 0) break;
+  }
+
+  isScanning = false;
+  return Array.from(foundMap.values());
+}
+
+/**
+ * Automatically recover from DHCP / IP changes.
+ * Scans the local network, finds the store hub, and seamlessly updates the address.
+ */
+export async function autoHealConnection(): Promise<boolean> {
+  const paired = getPairedStore();
+  const hubs = await discoverLocalHubs();
+
+  if (hubs.length === 0) return false;
+
+  // Find matching store or take first available
+  const match = paired ? hubs.find((h) => h.store_id === paired.id) || hubs[0] : hubs[0];
+  if (match) {
+    setServerUrl(match.url);
+    console.log(`[AutoHeal] Seamlessly reconnected to Magida Hub at ${match.url}`);
+    return true;
+  }
+  return false;
+}

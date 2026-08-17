@@ -24,7 +24,7 @@ function tokenPayload(user) {
 // POST /api/auth/login
 router.post('/login', loginRateLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password, device_id } = req.body;
     if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
 
     const { rows } = await pool.query(
@@ -41,11 +41,15 @@ router.post('/login', loginRateLimiter, async (req, res) => {
       .query('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id])
       .catch((err) => console.error('last_login_at update failed:', err));
 
+    if (device_id) {
+      pool
+        .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1', [device_id])
+        .catch(() => {});
+    }
+
     const payload = tokenPayload(user);
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '30d' });
 
-    // The store travels with the login so a device can print a complete receipt
-    // (store name, address, phone) while it is entirely offline.
     const store = await pool.query(
       'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
       [user.store_id]
@@ -54,6 +58,63 @@ router.post('/login', loginRateLimiter, async (req, res) => {
     res.json({ token, user: payload, store: store.rows[0] || null });
   } catch (err) {
     console.error('Login error:', err);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// POST /api/auth/pin-login — Fast PIN authentication for cashiers and managers
+router.post('/pin-login', loginRateLimiter, async (req, res) => {
+  try {
+    const { user_id, email, pin, device_id } = req.body;
+    if (!pin || (!user_id && !email)) {
+      return res.status(400).json({ error: 'User and PIN are required' });
+    }
+
+    let user;
+    if (user_id) {
+      const { rows } = await pool.query('SELECT * FROM users WHERE id = $1 AND active = true', [user_id]);
+      user = rows[0];
+    } else if (email) {
+      const { rows } = await pool.query('SELECT * FROM users WHERE lower(email) = lower($1) AND active = true', [
+        String(email).trim(),
+      ]);
+      user = rows[0];
+    }
+
+    if (!user) {
+      return res.status(401).json({ error: 'User not found or inactive' });
+    }
+
+    if (!user.pin_hash) {
+      return res.status(401).json({ error: 'PIN not configured for this user. Please sign in with password.' });
+    }
+
+    const valid = await bcrypt.compare(String(pin), user.pin_hash);
+    if (!valid) {
+      return res.status(401).json({ error: 'Incorrect PIN' });
+    }
+
+    pool
+      .query('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id])
+      .catch((err) => console.error('last_login_at update failed:', err));
+
+    if (device_id) {
+      pool
+        .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1', [device_id])
+        .catch(() => {});
+    }
+
+    const payload = tokenPayload(user);
+    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '30d' });
+
+    const store = await pool.query(
+      'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
+      [user.store_id]
+    );
+
+    res.json({ token, user: payload, store: store.rows[0] || null });
+  } catch (err) {
+    console.error('PIN Login error:', err);
     res.status(500).json({ error: 'Server error' });
   }
 });
@@ -79,6 +140,7 @@ router.get('/sellers', requireAuth, requireAdmin, async (req, res) => {
   const { rows } = await pool.query(
     `SELECT u.id, u.name, u.email, u.role, u.active, u.created_at,
             u.max_discount_percent, u.last_login_at,
+            (u.pin_hash IS NOT NULL) AS has_pin,
             COALESCE(perf.sales_count, 0)  AS sales_count_30d,
             COALESCE(perf.revenue, 0)      AS revenue_30d,
             perf.last_sale_at
@@ -99,7 +161,7 @@ router.get('/sellers', requireAuth, requireAdmin, async (req, res) => {
 // POST /api/auth/sellers — create a seller or manager
 router.post('/sellers', requireAuth, requireAdmin, async (req, res) => {
   try {
-    const { name, email, password, role, max_discount_percent } = req.body;
+    const { name, email, password, role, max_discount_percent, pin } = req.body;
     if (!name || !email || !password) {
       return res.status(400).json({ error: 'Name, email and password required' });
     }
@@ -110,11 +172,13 @@ router.post('/sellers', requireAuth, requireAdmin, async (req, res) => {
     const discount = Math.min(100, Math.max(0, Number(max_discount_percent) || 0));
 
     const hash = await bcrypt.hash(password, 10);
+    const pinHash = pin ? await bcrypt.hash(String(pin), 10) : null;
+
     const { rows } = await pool.query(
-      `INSERT INTO users (store_id, name, email, password_hash, role, max_discount_percent)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, name, email, role, active, created_at, max_discount_percent`,
-      [req.user.store_id, String(name).trim(), String(email).toLowerCase().trim(), hash, staffRole, discount]
+      `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, name, email, role, active, created_at, max_discount_percent, (pin_hash IS NOT NULL) AS has_pin`,
+      [req.user.store_id, String(name).trim(), String(email).toLowerCase().trim(), hash, pinHash, staffRole, discount]
     );
     res.status(201).json(rows[0]);
   } catch (err) {
@@ -126,25 +190,64 @@ router.post('/sellers', requireAuth, requireAdmin, async (req, res) => {
 
 // PATCH /api/auth/sellers/:id — activate/deactivate, change role or discount limit
 router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
-  const { active, role, max_discount_percent, name } = req.body;
+  const { active, role, max_discount_percent, name, pin } = req.body;
   if (role !== undefined && !STAFF_ROLES.includes(role)) {
     return res.status(400).json({ error: 'Role must be manager or seller' });
   }
   const discount =
     max_discount_percent === undefined ? null : Math.min(100, Math.max(0, Number(max_discount_percent) || 0));
 
+  let pinHash = undefined;
+  if (pin !== undefined) {
+    pinHash = pin ? await bcrypt.hash(String(pin), 10) : null;
+  }
+
   const { rows } = await pool.query(
     `UPDATE users SET
        active = COALESCE($1, active),
        role = COALESCE($2, role),
        max_discount_percent = COALESCE($3, max_discount_percent),
-       name = COALESCE($4, name)
-     WHERE id = $5 AND store_id = $6 AND role <> 'admin'
-     RETURNING id, name, email, role, active, max_discount_percent`,
-    [active ?? null, role ?? null, discount, name ?? null, req.params.id, req.user.store_id]
+       name = COALESCE($4, name),
+       pin_hash = CASE WHEN $5::boolean THEN $6 ELSE pin_hash END
+     WHERE id = $7 AND store_id = $8 AND role <> 'admin'
+     RETURNING id, name, email, role, active, max_discount_percent, (pin_hash IS NOT NULL) AS has_pin`,
+    [
+      active ?? null,
+      role ?? null,
+      discount,
+      name ?? null,
+      pin !== undefined,
+      pinHash ?? null,
+      req.params.id,
+      req.user.store_id,
+    ]
   );
   if (!rows[0]) return res.status(404).json({ error: 'Staff member not found' });
   res.json(rows[0]);
+});
+
+// POST /api/auth/sellers/:id/pin — admin sets a staff member's 4-digit PIN
+router.post('/sellers/:id/pin', requireAuth, requireAdmin, async (req, res) => {
+  const { pin } = req.body;
+  const pinHash = pin ? await bcrypt.hash(String(pin), 10) : null;
+
+  const { rows } = await pool.query(
+    `UPDATE users SET pin_hash = $1
+     WHERE id = $2 AND store_id = $3 AND role <> 'admin'
+     RETURNING id, name, email, (pin_hash IS NOT NULL) AS has_pin`,
+    [pinHash, req.params.id, req.user.store_id]
+  );
+  if (!rows[0]) return res.status(404).json({ error: 'Staff member not found' });
+  res.json({ ok: true, user: rows[0] });
+});
+
+// POST /api/auth/pin — any signed-in user sets or updates their own PIN
+router.post('/pin', requireAuth, async (req, res) => {
+  const { pin } = req.body;
+  const pinHash = pin ? await bcrypt.hash(String(pin), 10) : null;
+
+  await pool.query('UPDATE users SET pin_hash = $1 WHERE id = $2', [pinHash, req.user.id]);
+  res.json({ ok: true });
 });
 
 // POST /api/auth/sellers/:id/password — admin resets a staff password

@@ -1,19 +1,20 @@
 /**
- * Offline sign-in.
+ * Robust Multi-User Offline Authentication & Cashier PIN Verification.
  *
- * A till that has been power-cycled overnight must still open in the morning
- * when the internet is down. To allow that without ever storing a password, the
- * first successful online login saves a PBKDF2 verifier: enough to check a
- * password typed later, not enough to recover it.
+ * Tills and mobile POS devices in offline markets must allow authorized cashiers
+ * and managers to sign in with their PIN or password even when the network is
+ * completely down.
  *
- * The saved credential expires so a device cannot stay signed in indefinitely
- * after an account has been disabled — a disabled account is also rejected on
- * the very next sync.
+ * To maintain security without storing plaintext secrets:
+ * - PBKDF2 (150,000 iterations, SHA-256) verifiers are generated and stored locally.
+ * - PIN attempts are rate-limited on the device to prevent local brute force.
+ * - Credentials carry expiration timestamps (30 days maximum offline window).
  */
 
 const STORAGE_KEY = 'offline_credentials';
+const MULTI_USERS_KEY = 'magida_offline_users';
+const PIN_LOCKOUT_KEY = 'magida_pin_lockout';
 const PBKDF2_ITERATIONS = 150_000;
-/** How long a device may keep signing in offline before it must reach the server. */
 const MAX_AGE_DAYS = 30;
 
 export interface OfflineUser {
@@ -24,16 +25,25 @@ export interface OfflineUser {
   email: string;
   max_discount_percent: number;
   avatar_url?: string | null;
+  has_pin?: boolean;
 }
 
 interface StoredCredential {
+  id: number;
   email: string;
   salt: string;
   iterations: number;
   verifier: string;
+  pin_salt?: string;
+  pin_verifier?: string;
   token: string;
   user: OfflineUser;
   saved_at: string;
+}
+
+interface PinLockout {
+  attempts: number;
+  lockedUntil: number;
 }
 
 const cryptoApi = globalThis.crypto;
@@ -47,8 +57,8 @@ function fromBase64(value: string): Uint8Array {
   return Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
 }
 
-async function derive(password: string, salt: Uint8Array, iterations: number): Promise<string> {
-  const keyMaterial = await cryptoApi.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, [
+async function derive(secret: string, salt: Uint8Array, iterations: number): Promise<string> {
+  const keyMaterial = await cryptoApi.subtle.importKey('raw', new TextEncoder().encode(secret), 'PBKDF2', false, [
     'deriveBits',
   ]);
   const bits = await cryptoApi.subtle.deriveBits(
@@ -59,7 +69,7 @@ async function derive(password: string, salt: Uint8Array, iterations: number): P
   return toBase64(bits);
 }
 
-/** Length-independent comparison so a wrong password leaks no timing signal. */
+/** Length-independent constant-time comparison to prevent timing side-channels. */
 function constantTimeEquals(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -67,7 +77,22 @@ function constantTimeEquals(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function readStored(): StoredCredential | null {
+function readAllStored(): Record<string, StoredCredential> {
+  try {
+    const raw = localStorage.getItem(MULTI_USERS_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveAllStored(records: Record<string, StoredCredential>) {
+  try {
+    localStorage.setItem(MULTI_USERS_KEY, JSON.stringify(records));
+  } catch {}
+}
+
+function readSingleStored(): StoredCredential | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     return raw ? (JSON.parse(raw) as StoredCredential) : null;
@@ -76,37 +101,37 @@ function readStored(): StoredCredential | null {
   }
 }
 
-/** Called after a successful online login. */
-export async function rememberCredential(
-  email: string,
-  password: string,
-  token: string,
-  user: OfflineUser
-): Promise<void> {
-  if (!offlineLoginSupported) return;
-  const salt = cryptoApi.getRandomValues(new Uint8Array(16));
-  const verifier = await derive(password, salt, PBKDF2_ITERATIONS);
-  const record: StoredCredential = {
-    email: email.trim().toLowerCase(),
-    salt: toBase64(salt.buffer as ArrayBuffer),
-    iterations: PBKDF2_ITERATIONS,
-    verifier,
-    token,
-    user,
-    saved_at: new Date().toISOString(),
-  };
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(record));
+function checkPinLockout(userId: number): { locked: boolean; waitSeconds: number } {
+  try {
+    const raw = localStorage.getItem(`${PIN_LOCKOUT_KEY}_${userId}`);
+    if (!raw) return { locked: false, waitSeconds: 0 };
+    const data: PinLockout = JSON.parse(raw);
+    const now = Date.now();
+    if (data.lockedUntil > now) {
+      return { locked: true, waitSeconds: Math.ceil((data.lockedUntil - now) / 1000) };
+    }
+  } catch {}
+  return { locked: false, waitSeconds: 0 };
 }
 
-export function forgetCredential() {
-  localStorage.removeItem(STORAGE_KEY);
+function recordPinFailure(userId: number) {
+  try {
+    const key = `${PIN_LOCKOUT_KEY}_${userId}`;
+    const raw = localStorage.getItem(key);
+    const data: PinLockout = raw ? JSON.parse(raw) : { attempts: 0, lockedUntil: 0 };
+    data.attempts += 1;
+    if (data.attempts >= 5) {
+      data.lockedUntil = Date.now() + 30 * 1000; // 30s lockout
+      data.attempts = 0;
+    }
+    localStorage.setItem(key, JSON.stringify(data));
+  } catch {}
 }
 
-/** Which account, if any, this device can sign in offline. */
-export function offlineAccountEmail(): string | null {
-  const stored = readStored();
-  if (!stored) return null;
-  return isExpired(stored) ? null : stored.email;
+function resetPinFailures(userId: number) {
+  try {
+    localStorage.removeItem(`${PIN_LOCKOUT_KEY}_${userId}`);
+  } catch {}
 }
 
 function isExpired(stored: StoredCredential): boolean {
@@ -114,16 +139,140 @@ function isExpired(stored: StoredCredential): boolean {
   return age > MAX_AGE_DAYS * 86400000;
 }
 
+/** Called after a successful online password or PIN login. */
+export async function rememberCredential(
+  email: string,
+  passwordOrPin: string,
+  token: string,
+  user: OfflineUser,
+  isPin = false
+): Promise<void> {
+  if (!offlineLoginSupported) return;
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const all = readAllStored();
+  const existing = all[normalizedEmail] || all[user.id] || null;
+
+  const salt = cryptoApi.getRandomValues(new Uint8Array(16));
+  const verifier = await derive(passwordOrPin, salt, PBKDF2_ITERATIONS);
+
+  const record: StoredCredential = {
+    id: user.id,
+    email: normalizedEmail,
+    salt: isPin ? (existing?.salt || toBase64(salt.buffer as ArrayBuffer)) : toBase64(salt.buffer as ArrayBuffer),
+    iterations: PBKDF2_ITERATIONS,
+    verifier: isPin ? (existing?.verifier || '') : verifier,
+    pin_salt: isPin ? toBase64(salt.buffer as ArrayBuffer) : existing?.pin_salt,
+    pin_verifier: isPin ? verifier : existing?.pin_verifier,
+    token,
+    user: { ...user, has_pin: Boolean(isPin || existing?.pin_verifier || user.has_pin) },
+    saved_at: new Date().toISOString(),
+  };
+
+  all[normalizedEmail] = record;
+  all[String(user.id)] = record;
+  saveAllStored(all);
+
+  // Backward compatibility with single-account reader
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(record));
+}
+
+/** Cache staff list for offline avatar display on lock screen. */
+export async function cacheStaffList(staff: OfflineUser[]): Promise<void> {
+  try {
+    const all = readAllStored();
+    for (const member of staff) {
+      const email = member.email.trim().toLowerCase();
+      const existing = all[email] || all[String(member.id)];
+      if (existing) {
+        existing.user = { ...existing.user, ...member };
+        all[email] = existing;
+        all[String(member.id)] = existing;
+      }
+    }
+    saveAllStored(all);
+    localStorage.setItem('magida_cached_staff', JSON.stringify(staff));
+  } catch {}
+}
+
+export function getCachedStaffList(): OfflineUser[] {
+  try {
+    const raw = localStorage.getItem('magida_cached_staff');
+    if (raw) return JSON.parse(raw);
+  } catch {}
+
+  // Fallback from multi-user store
+  const all = readAllStored();
+  const list: OfflineUser[] = [];
+  const seen = new Set<number>();
+  for (const record of Object.values(all)) {
+    if (record.user && !seen.has(record.user.id)) {
+      seen.add(record.user.id);
+      list.push(record.user);
+    }
+  }
+  return list;
+}
+
+export function forgetCredential() {
+  localStorage.removeItem(STORAGE_KEY);
+  localStorage.removeItem(MULTI_USERS_KEY);
+  localStorage.removeItem('magida_cached_staff');
+}
+
+export function offlineAccountEmail(): string | null {
+  const stored = readSingleStored();
+  if (!stored) return null;
+  return isExpired(stored) ? null : stored.email;
+}
+
 export type OfflineLoginResult =
   | { ok: true; token: string; user: OfflineUser }
-  | { ok: false; reason: 'unsupported' | 'no-credential' | 'wrong-account' | 'expired' | 'bad-password' };
+  | {
+      ok: false;
+      reason: 'unsupported' | 'no-credential' | 'wrong-account' | 'expired' | 'bad-password' | 'bad-pin' | 'locked';
+      lockoutSeconds?: number;
+    };
 
+/** Offline PIN authentication for cashiers. */
+export async function tryOfflinePinLogin(userIdOrEmail: number | string, pin: string): Promise<OfflineLoginResult> {
+  if (!offlineLoginSupported) return { ok: false, reason: 'unsupported' };
+
+  const all = readAllStored();
+  const key = String(userIdOrEmail).trim().toLowerCase();
+  const stored = all[key];
+
+  if (!stored || !stored.pin_verifier || !stored.pin_salt) {
+    return { ok: false, reason: 'no-credential' };
+  }
+
+  const lockout = checkPinLockout(stored.id);
+  if (lockout.locked) {
+    return { ok: false, reason: 'locked', lockoutSeconds: lockout.waitSeconds };
+  }
+
+  if (isExpired(stored)) return { ok: false, reason: 'expired' };
+
+  const candidate = await derive(pin, fromBase64(stored.pin_salt), stored.iterations);
+  if (!constantTimeEquals(candidate, stored.pin_verifier)) {
+    recordPinFailure(stored.id);
+    return { ok: false, reason: 'bad-pin' };
+  }
+
+  resetPinFailures(stored.id);
+  return { ok: true, token: stored.token, user: stored.user };
+}
+
+/** Offline password authentication for owners and managers. */
 export async function tryOfflineLogin(email: string, password: string): Promise<OfflineLoginResult> {
   if (!offlineLoginSupported) return { ok: false, reason: 'unsupported' };
 
-  const stored = readStored();
+  const all = readAllStored();
+  const normalized = email.trim().toLowerCase();
+  const stored = all[normalized] || readSingleStored();
+
   if (!stored) return { ok: false, reason: 'no-credential' };
-  if (stored.email !== email.trim().toLowerCase()) return { ok: false, reason: 'wrong-account' };
+  if (stored.email !== normalized) return { ok: false, reason: 'wrong-account' };
   if (isExpired(stored)) return { ok: false, reason: 'expired' };
 
   const candidate = await derive(password, fromBase64(stored.salt), stored.iterations);
@@ -132,33 +281,24 @@ export async function tryOfflineLogin(email: string, password: string): Promise<
   return { ok: true, token: stored.token, user: stored.user };
 }
 
-/**
- * Explain the failure in terms of what the person can actually do about it.
- *
- * `deviceOffline` distinguishes the two very different situations that both
- * surface as a failed fetch: the device genuinely has no network, versus the
- * device is online but the store's server did not answer. Telling someone with
- * four bars of signal that they "need an internet connection" is both wrong and
- * infuriating, and sends them chasing the wrong problem.
- */
 export function offlineLoginMessage(
   reason: Exclude<OfflineLoginResult, { ok: true }>['reason'],
-  deviceOffline = !navigator.onLine
+  lockoutSeconds?: number
 ): string {
   switch (reason) {
     case 'unsupported':
-      return 'Offline sign-in needs a secure (https) connection. Ask your administrator to enable HTTPS.';
+      return 'Offline authentication requires a secure context (HTTPS / local app).';
     case 'no-credential':
-      return deviceOffline
-        ? 'You need an internet connection the first time you sign in on this device.'
-        : 'Cannot reach the store server. Your device is online, so the server may be down — ask your administrator to check it.';
+      return 'This till has not yet cached this user account. Sign in online once to enable offline PIN.';
     case 'wrong-account':
-      return deviceOffline
-        ? 'Only the last account used on this device can sign in offline.'
-        : 'Cannot reach the store server, and this account has not signed in on this device before.';
+      return 'Account not recognized on this device for offline access.';
     case 'expired':
-      return 'This device has been offline too long. Connect to the store server once to sign in again.';
+      return 'Offline authorization has expired (30 days limit). Please reconnect to the Store Hub once.';
     case 'bad-password':
       return 'Invalid email or password.';
+    case 'bad-pin':
+      return 'Incorrect PIN.';
+    case 'locked':
+      return `Too many failed attempts. PIN entry locked for ${lockoutSeconds || 30} seconds.`;
   }
 }

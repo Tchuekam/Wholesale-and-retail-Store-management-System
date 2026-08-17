@@ -476,3 +476,65 @@ existing files use double quotes for this throughout; follow them.
 
 Every table carries `store_id` and every query filters by it. To go multi-store, add a store
 switcher and scope the admin's `store_id`; the data model does not need to change.
+
+---
+
+## 8. Zero-Friction Offline-First Retail Platform
+
+Magida includes a **consumer-grade, zero-friction local retail system**:
+
+### A. Consumer First-Run Setup Wizard (`/setup`)
+- **Automatic Detection**: When no store profile exists, Magida opens a 4-step onboarding wizard.
+- **4 Fast Steps**: Store details $\rightarrow$ Owner account + Master PIN $\rightarrow$ Cashier setup with quick PINs $\rightarrow$ Ready to sell in $< 60$ seconds.
+- **Auto-Migrations**: Database schema updates execute automatically on server boot via `backend/lib/migrate.js`.
+
+### B. Hub LAN Discovery & DHCP Auto-Healing
+- **UDP Beacon Engine**: Broadcasts discovery beacons on port 4001 every 3 seconds.
+- **Subnet Scanner (`/24`)**: Client phones and tablets sweep the local Wi-Fi subnet and auto-detect the Store Hub without typing IP addresses or ports.
+- **DHCP Auto-Healing**: If the router assigns a new IP address to the Store Hub PC, client devices auto-detect the new IP and update their connection silently.
+
+### C. Cryptographic QR & 6-Digit Device Pairing (`/admin/connection`)
+- **Connection Center**: Displays connected devices, status, and 1-click revocation.
+- **Connect New Device**: Generates a live QR code + temporary 6-digit code valid for 10 minutes.
+- **Handshake Protocol**: Clients scan the QR code or enter the 6-digit code to receive a 365-day revocable device token.
+
+### D. Cashier Lock Screen with 4–6 Digit Quick PIN (`/login`)
+- **Avatar Cards**: Cashiers tap their name on the POS screen.
+- **Tactile PIN Pad**: 4-digit PIN for instant access.
+- **Multi-User Offline PBKDF2**: Client-side PBKDF2 (150,000 rounds SHA-256) verifiers allow offline PIN verification even when the Hub is unreachable, with a 30s lockout on 5 failed attempts.
+
+### E. 1-Click Data Protection & Snapshots (`/admin/backup`)
+- **Export Snapshot**: 1-click full JSON backup download with SHA-256 integrity checksum.
+- **Atomic Restore**: Drag-and-drop snapshot restore executed in an ACID transaction.
+
+### F. Windows 1-Click Launchers
+- `start-magida-hub.cmd`: Starts the server and opens the browser.
+- `start-magida-hidden.vbs`: Launches the server in the background for Windows startup.
+- `stop-magida-hub.cmd`: Gracefully shuts down the background processes.
+
+---
+
+## 9. Deployment Guide (GitHub & Netlify)
+
+### Continuous Integration & Source Control
+- Repository: `https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System.git`
+- To push updates:
+  ```bash
+  git add .
+  git commit -m "feat: zero-friction offline platform, discovery, pairing and netlify config"
+  git push origin main
+  ```
+
+### Netlify Deployment
+The frontend is pre-configured for Netlify deployment via `netlify.toml`:
+- **Base directory**: `frontend`
+- **Publish directory**: `dist`
+- **Build command**: `npm run build`
+- **SPA Redirects**: Included (`/*` $\rightarrow$ `/index.html` with status 200).
+
+To deploy with Netlify CLI:
+```bash
+npx netlify deploy --prod --dir=frontend/dist
+```
+Or connect the GitHub repository in the Netlify Dashboard and set the build settings as defined in `netlify.toml`.
+

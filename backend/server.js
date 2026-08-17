@@ -4,11 +4,17 @@ const fs = require('fs');
 const express = require('express');
 const cors = require('cors');
 
+const { runMigrations } = require('./lib/migrate');
+const { startHubDiscovery, getHubInfo, getLocalIPv4Addresses } = require('./lib/discovery');
+
 const authRoutes = require('./routes/auth');
 const productRoutes = require('./routes/products');
 const inventoryRoutes = require('./routes/inventory');
 const syncRoutes = require('./routes/sync');
 const reportRoutes = require('./routes/reports');
+const setupRoutes = require('./routes/setup');
+const deviceRoutes = require('./routes/devices');
+const backupRoutes = require('./routes/backup');
 
 const app = express();
 
@@ -23,10 +29,20 @@ app.use(
   })
 );
 // A till that has been offline all day can push a large backlog in one go.
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '20mb' }));
 
 app.get('/api/health', (req, res) => res.json({ ok: true, time: new Date().toISOString() }));
 
+// Local discovery info endpoint for LAN subnet scanner
+app.get('/api/discovery/info', async (req, res) => {
+  const port = process.env.PORT || 4000;
+  const info = await getHubInfo(port);
+  res.json(info);
+});
+
+app.use('/api/setup', setupRoutes);
+app.use('/api/devices', deviceRoutes);
+app.use('/api/backup', backupRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/products', productRoutes);
 app.use('/api/inventory', inventoryRoutes);
@@ -45,10 +61,6 @@ const staticDir = process.env.STATIC_DIR
   : path.resolve(__dirname, '../frontend/dist');
 
 if (process.env.SERVE_STATIC !== 'false' && fs.existsSync(path.join(staticDir, 'index.html'))) {
-  // Filenames under assets/ carry a content hash, so a stale one is a file that
-  // no longer exists rather than a wrong file. index.html has no hash and is the
-  // thing that names the current build, so it must never be served from cache —
-  // otherwise a till keeps loading yesterday's app after an update.
   app.use(
     express.static(staticDir, {
       index: false,
@@ -61,8 +73,6 @@ if (process.env.SERVE_STATIC !== 'false' && fs.existsSync(path.join(staticDir, '
   );
 
   app.get('*', (req, res, next) => {
-    // An unknown /api path is a client bug and must stay a JSON 404. Handing it
-    // index.html would turn it into a parse error somewhere far from the cause.
     if (req.path.startsWith('/api/')) return next();
     res.sendFile(path.join(staticDir, 'index.html'));
   });
@@ -78,16 +88,31 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 4000;
-app.listen(PORT, () => {
-  console.log(`Supermarket API running on port ${PORT}`);
-  // The address staff type into the phone app. It is a DHCP address that can
-  // change when the router restarts, so print it on every boot rather than
-  // making someone go hunting through network settings for it.
-  for (const [, addrs] of Object.entries(require('os').networkInterfaces())) {
-    for (const a of addrs || []) {
-      if (a.family === 'IPv4' && !a.internal && !a.address.startsWith('169.254.')) {
-        console.log(`  On this network:  http://${a.address}:${PORT}`);
+
+async function startServer() {
+  // 1. Auto-run database schema migrations idempotently
+  await runMigrations();
+
+  // 2. Start Express HTTP server
+  app.listen(PORT, () => {
+    console.log(`=========================================`);
+    console.log(` MAGIDA STORE HUB RUNNING ON PORT ${PORT} `);
+    console.log(`=========================================`);
+
+    const ips = getLocalIPv4Addresses();
+    if (ips.length === 0) {
+      console.log(`  Local only: http://localhost:${PORT}`);
+    } else {
+      for (const ip of ips) {
+        console.log(`  Store Hub URL: http://${ip}:${PORT}`);
       }
     }
-  }
+
+    // 3. Start local network discovery beacon
+    startHubDiscovery(PORT);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Magida Hub:', err);
 });

@@ -2,6 +2,7 @@ import React from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import {
   Store, LogOut, LayoutDashboard, Package, Users, BarChart3, Boxes, ReceiptText, Settings as SettingsIcon,
+  Smartphone, HardDrive,
 } from 'lucide-react';
 import { useAuth } from '../../lib/auth';
 import { SyncIndicator } from '../../components/SyncIndicator';
@@ -25,6 +26,8 @@ const NAV: NavItem[] = [
   { to: '/admin/sales', end: false, icon: ReceiptText, labelKey: 'nav.sales', primary: true },
   { to: '/admin/reports', end: false, icon: BarChart3, labelKey: 'nav.reports', primary: true },
   { to: '/admin/sellers', end: false, icon: Users, labelKey: 'nav.staff', primary: false, adminOnly: true },
+  { to: '/admin/connection', end: false, icon: Smartphone, labelKey: 'nav.devices', primary: false, adminOnly: true },
+  { to: '/admin/backup', end: false, icon: HardDrive, labelKey: 'nav.backup', primary: false, adminOnly: true },
   { to: '/admin/settings', end: false, icon: SettingsIcon, labelKey: 'nav.settings', primary: false, adminOnly: true },
 ];
 

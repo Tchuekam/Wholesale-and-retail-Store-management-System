@@ -6,18 +6,22 @@ import { ToastProvider } from './components/ui/Toast';
 import { ConfirmProvider } from './components/ui/ConfirmDialog';
 import { I18nProvider, useI18n, localeTag } from './lib/i18n';
 import { startAutoSync, stopAutoSync } from './lib/sync';
+import { startConnectionMonitoring } from './lib/connectionState';
 import { setCurrency, setLocale } from './lib/format';
 
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { UpdateBanner } from './components/UpdateBanner';
 
 import Login from './pages/Login';
+import SetupWizard from './pages/SetupWizard';
 import AdminLayout from './pages/admin/AdminLayout';
 import Dashboard from './pages/admin/Dashboard';
 import Products from './pages/admin/Products';
 import Inventory from './pages/admin/Inventory';
 import SalesHistory from './pages/admin/SalesHistory';
 import Sellers from './pages/admin/Sellers';
+import ConnectionCenter from './pages/admin/ConnectionCenter';
+import BackupRestore from './pages/admin/BackupRestore';
 import Reports from './pages/admin/Reports';
 import Settings from './pages/admin/Settings';
 import POSLayout from './pages/pos/POSLayout';
@@ -26,8 +30,9 @@ import MySales from './pages/pos/MySales';
 import SellerSettings from './pages/pos/SellerSettings';
 
 function HomeRedirect() {
-  const { user, loading } = useAuth();
+  const { user, loading, setupRequired } = useAuth();
   if (loading) return null;
+  if (setupRequired) return <Navigate to="/setup" replace />;
   if (!user) return <Navigate to="/login" replace />;
   return <Navigate to={homeFor(user.role)} replace />;
 }
@@ -49,6 +54,13 @@ function SessionEffects() {
   }, [language]);
 
   useEffect(() => {
+    const stopMonitoring = startConnectionMonitoring();
+    return () => {
+      stopMonitoring?.();
+    };
+  }, []);
+
+  useEffect(() => {
     if (!user) return;
     startAutoSync();
     return () => stopAutoSync();
@@ -61,72 +73,86 @@ export default function App() {
   return (
     <ErrorBoundary>
       <I18nProvider>
-      <ToastProvider>
-        <ConfirmProvider>
-          <AuthProvider>
-            <BrowserRouter>
-              <SessionEffects />
-              <Routes>
-                <Route path="/login" element={<Login />} />
+        <ToastProvider>
+          <ConfirmProvider>
+            <AuthProvider>
+              <BrowserRouter>
+                <SessionEffects />
+                <Routes>
+                  <Route path="/login" element={<Login />} />
+                  <Route path="/setup" element={<SetupWizard />} />
 
-                {/* Admin + manager. Staff and settings are admin-only, enforced
-                  again on the server. */}
-                <Route
-                  path="/admin"
-                  element={
-                    <ProtectedRoute roles={['admin', 'manager']}>
-                      <AdminLayout />
-                    </ProtectedRoute>
-                  }
-                >
-                  <Route index element={<Dashboard />} />
-                  <Route path="products" element={<Products />} />
-                  <Route path="inventory" element={<Inventory />} />
-                  <Route path="sales" element={<SalesHistory />} />
-                  <Route path="reports" element={<Reports />} />
+                  {/* Admin + manager. Staff and settings are admin-only, enforced again on the server. */}
                   <Route
-                    path="sellers"
+                    path="/admin"
                     element={
-                      <ProtectedRoute roles={['admin']}>
-                        <Sellers />
+                      <ProtectedRoute roles={['admin', 'manager']}>
+                        <AdminLayout />
                       </ProtectedRoute>
                     }
-                  />
+                  >
+                    <Route index element={<Dashboard />} />
+                    <Route path="products" element={<Products />} />
+                    <Route path="inventory" element={<Inventory />} />
+                    <Route path="sales" element={<SalesHistory />} />
+                    <Route path="reports" element={<Reports />} />
+                    <Route
+                      path="sellers"
+                      element={
+                        <ProtectedRoute roles={['admin']}>
+                          <Sellers />
+                        </ProtectedRoute>
+                      }
+                    />
+                    <Route
+                      path="connection"
+                      element={
+                        <ProtectedRoute roles={['admin']}>
+                          <ConnectionCenter />
+                        </ProtectedRoute>
+                      }
+                    />
+                    <Route
+                      path="backup"
+                      element={
+                        <ProtectedRoute roles={['admin']}>
+                          <BackupRestore />
+                        </ProtectedRoute>
+                      }
+                    />
+                    <Route
+                      path="settings"
+                      element={
+                        <ProtectedRoute roles={['admin']}>
+                          <Settings />
+                        </ProtectedRoute>
+                      }
+                    />
+                  </Route>
+
+                  {/* The till. Managers and admins can open it too — small shops share a device. */}
                   <Route
-                    path="settings"
+                    path="/pos"
                     element={
-                      <ProtectedRoute roles={['admin']}>
-                        <Settings />
+                      <ProtectedRoute>
+                        <POSLayout />
                       </ProtectedRoute>
                     }
-                  />
-                </Route>
+                  >
+                    <Route index element={<POS />} />
+                    <Route path="my-sales" element={<MySales />} />
+                    <Route path="settings" element={<SellerSettings />} />
+                  </Route>
 
-                {/* The till. Managers and admins can open it too — small shops
-                  share a device. */}
-                <Route
-                  path="/pos"
-                  element={
-                    <ProtectedRoute>
-                      <POSLayout />
-                    </ProtectedRoute>
-                  }
-                >
-                  <Route index element={<POS />} />
-                  <Route path="my-sales" element={<MySales />} />
-                  <Route path="settings" element={<SellerSettings />} />
-                </Route>
-
-                <Route path="/" element={<HomeRedirect />} />
-                <Route path="*" element={<HomeRedirect />} />
-              </Routes>
-              {/* Outside Routes: a published update is worth knowing about on
-                  any screen, including the sign-in one. */}
-              <UpdateBanner />
-            </BrowserRouter>
-          </AuthProvider>
-        </ConfirmProvider>
-      </ToastProvider>
+                  <Route path="/" element={<HomeRedirect />} />
+                  <Route path="*" element={<HomeRedirect />} />
+                </Routes>
+                {/* Outside Routes: a published update is worth knowing about on any screen */}
+                <UpdateBanner />
+              </BrowserRouter>
+            </AuthProvider>
+          </ConfirmProvider>
+        </ToastProvider>
       </I18nProvider>
     </ErrorBoundary>
   );

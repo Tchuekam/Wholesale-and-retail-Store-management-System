@@ -4,11 +4,15 @@ import {
   rememberCredential,
   forgetCredential,
   tryOfflineLogin,
+  tryOfflinePinLogin,
   offlineLoginMessage,
   offlineAccountEmail,
+  cacheStaffList,
+  getCachedStaffList,
   type OfflineUser,
 } from './offlineAuth';
-import { db, getJsonMeta, setJsonMeta, META } from '../db/dexie';
+import { db, getJsonMeta, setJsonMeta, getDeviceId, META } from '../db/dexie';
+import { getPairedStore, setPairedStore } from './devicePairing';
 
 export type Role = 'admin' | 'manager' | 'seller';
 export type AuthUser = OfflineUser;
@@ -16,11 +20,11 @@ export type AuthUser = OfflineUser;
 export interface StoreProfile {
   id: number;
   name: string;
-  address: string | null;
-  phone: string | null;
-  email: string | null;
+  address?: string | null;
+  phone?: string | null;
+  email?: string | null;
   currency: string;
-  receipt_footer: string | null;
+  receipt_footer?: string | null;
   momo_number?: string | null;
   om_number?: string | null;
   logo_url?: string | null;
@@ -30,15 +34,14 @@ interface AuthContextValue {
   user: AuthUser | null;
   store: StoreProfile | null;
   loading: boolean;
-  /** True when the session was restored from the device rather than the server. */
   offlineSession: boolean;
+  setupRequired: boolean;
+  checkSetupStatus: () => Promise<boolean>;
   login: (email: string, password: string) => Promise<void>;
+  loginWithPin: (userId: number, pin: string) => Promise<void>;
   logout: () => void;
-  /** Signs out and also removes this device's ability to sign in offline. */
   forgetDevice: () => void;
-  /** Re-reads the store profile from the server after Settings changes it. */
   refreshStore: () => Promise<void>;
-  /** Admins and managers share operational access; sellers do not. */
   isManager: boolean;
 }
 
@@ -62,13 +65,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [store, setStore] = useState<StoreProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [offlineSession, setOfflineSession] = useState(false);
+  const [setupRequired, setSetupRequired] = useState(false);
 
-  /**
-   * Ends the session but deliberately keeps the offline credential. A seller who
-   * signs out at closing time must still be able to sign in next morning with the
-   * internet down — and they still need the correct password to do it. The
-   * credential is replaced when someone else signs in, and expires on its own.
-   */
   const logout = useCallback(() => {
     setToken(null);
     localStorage.removeItem(USER_KEY);
@@ -78,14 +76,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setOfflineSession(false);
   }, []);
 
-  /** Full wipe, for handing the device to someone else or losing it. */
   const forgetDevice = useCallback(() => {
     forgetCredential();
     logout();
   }, [logout]);
 
-  // Restore the previous session immediately — the app must open without a
-  // network round-trip.
+  const checkSetupStatus = useCallback(async (): Promise<boolean> => {
+    try {
+      const res = await api.get<{ setup_required: boolean }>('/setup/status', { timeout: 3000 });
+      setSetupRequired(Boolean(res.setup_required));
+      return Boolean(res.setup_required);
+    } catch {
+      return false;
+    }
+  }, []);
+
+  // Restore the previous session immediately — the app must open without a network round-trip.
   useEffect(() => {
     const storedUser = localStorage.getItem(USER_KEY);
     const storedStore = localStorage.getItem(STORE_KEY);
@@ -103,13 +109,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         localStorage.removeItem(STORE_KEY);
       }
     } else {
-      getJsonMeta<StoreProfile>(META.storeProfile).then((cached) => cached && setStore(cached));
+      const paired = getPairedStore();
+      if (paired) {
+        setStore(paired);
+      } else {
+        getJsonMeta<StoreProfile>(META.storeProfile).then((cached) => cached && setStore(cached));
+      }
     }
     setLoading(false);
-  }, []);
+    checkSetupStatus();
+  }, [checkSetupStatus]);
 
-  // A revoked or expired token should sign the user out rather than leave the
-  // app failing silently in the background.
   useEffect(() => {
     onAuthError(() => {
       if (navigator.onLine) logout();
@@ -123,6 +133,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (nextStore) {
       localStorage.setItem(STORE_KEY, JSON.stringify(nextStore));
       setStore(nextStore);
+      setPairedStore(nextStore);
       setJsonMeta(META.storeProfile, nextStore);
     }
   }, []);
@@ -146,28 +157,60 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const login = useCallback(
     async (email: string, password: string) => {
+      const deviceId = await getDeviceId();
       try {
         const res = await api.post<{ token: string; user: AuthUser; store: StoreProfile | null }>('/auth/login', {
           email,
           password,
+          device_id: deviceId,
         });
         setToken(res.token);
         persist(res.user, res.store ?? DEFAULT_STORE);
         setOfflineSession(false);
-        await rememberCredential(email, password, res.token, res.user);
-
-        // A different person signing in on this till must not inherit the
-        // previous user's half-finished cart.
+        await rememberCredential(email, password, res.token, res.user, false);
         await db.meta.delete(META.cart);
         return;
       } catch (err) {
         const unreachable = err instanceof ApiError && err.offline;
         if (!unreachable) throw err;
 
-        // Server unreachable — fall back to the credential saved on this device.
+        // Server unreachable — fall back to offline credential
         const offline = await tryOfflineLogin(email, password);
         if (!offline.ok) {
           throw new ApiError(offlineLoginMessage(offline.reason), 0, true);
+        }
+        setToken(offline.token);
+        const cachedStore = (await getJsonMeta<StoreProfile>(META.storeProfile)) ?? store ?? DEFAULT_STORE;
+        persist(offline.user, cachedStore);
+        setOfflineSession(true);
+      }
+    },
+    [persist, store]
+  );
+
+  const loginWithPin = useCallback(
+    async (userId: number, pin: string) => {
+      const deviceId = await getDeviceId();
+      try {
+        const res = await api.post<{ token: string; user: AuthUser; store: StoreProfile | null }>('/auth/pin-login', {
+          user_id: userId,
+          pin,
+          device_id: deviceId,
+        });
+        setToken(res.token);
+        persist(res.user, res.store ?? DEFAULT_STORE);
+        setOfflineSession(false);
+        await rememberCredential(res.user.email, pin, res.token, res.user, true);
+        await db.meta.delete(META.cart);
+        return;
+      } catch (err) {
+        const unreachable = err instanceof ApiError && err.offline;
+        if (!unreachable) throw err;
+
+        // Server unreachable — fall back to offline PIN verification
+        const offline = await tryOfflinePinLogin(userId, pin);
+        if (!offline.ok) {
+          throw new ApiError(offlineLoginMessage(offline.reason, offline.lockoutSeconds), 0, true);
         }
         setToken(offline.token);
         const cachedStore = (await getJsonMeta<StoreProfile>(META.storeProfile)) ?? store ?? DEFAULT_STORE;
@@ -184,13 +227,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       store: store ?? DEFAULT_STORE,
       loading,
       offlineSession,
+      setupRequired,
+      checkSetupStatus,
       login,
+      loginWithPin,
       logout,
       forgetDevice,
       refreshStore,
       isManager: user?.role === 'admin' || user?.role === 'manager',
     }),
-    [user, store, loading, offlineSession, login, logout, forgetDevice, refreshStore]
+    [user, store, loading, offlineSession, setupRequired, checkSetupStatus, login, loginWithPin, logout, forgetDevice, refreshStore]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

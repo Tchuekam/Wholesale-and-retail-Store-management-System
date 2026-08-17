@@ -62,6 +62,8 @@ export const pcm: Record<keyof typeof en, string> = {
   'nav.sales': 'Sales History',
   'nav.reports': 'Reports',
   'nav.staff': 'Personnel',
+  'nav.devices': 'Machines & Network',
+  'nav.backup': 'Data & Backups',
   'nav.settings': 'Settings',
   'nav.sell': 'Vendre',
   'nav.mySales': 'Mes ventes',

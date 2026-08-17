@@ -317,30 +317,31 @@ function AddStaffModal({ onClose, onAdded }: { onClose: () => void; onAdded: (na
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState(suggestPassword);
+  const [pin, setPin] = useState('1234');
   const [role, setRole] = useState<'seller' | 'manager'>('seller');
   const [discount, setDiscount] = useState('0');
-  const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setError(null);
-    if (!name.trim() || !email.trim() || password.length < 6) {
-      setError('Name, email and a password of at least 6 characters are required.');
-      return;
-    }
+    if (!name.trim()) return setError('Name is required.');
+    if (!email.trim()) return setError('Email is required.');
+    if (password.length < 6) return setError('Password must be at least 6 characters.');
     setSaving(true);
+    setError(null);
     try {
       await api.post('/auth/sellers', {
         name: name.trim(),
         email: email.trim(),
         password,
+        pin: pin.trim() || undefined,
         role,
         max_discount_percent: Number(discount) || 0,
       });
       onAdded(name.trim());
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not create the account');
+    } catch (err: any) {
+      setError(err.message || 'Could not create that account');
     } finally {
       setSaving(false);
     }
@@ -354,7 +355,7 @@ function AddStaffModal({ onClose, onAdded }: { onClose: () => void; onAdded: (na
       }}
     >
       <form onSubmit={handleSubmit} className="sheet sm:!max-w-sm" onClick={(e) => e.stopPropagation()}>
-        <div className="sticky top-0 bg-white flex items-center justify-between px-5 py-4 border-b border-black/5 z-10">
+        <div className="sticky top-0 bg-white dark:bg-ink-950 flex items-center justify-between px-5 py-4 border-b border-black/5 dark:border-ink-800 z-10">
           <h2 className="font-display font-bold text-lg">Add staff</h2>
           <button type="button" onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label="Close">
             <X size={20} />
@@ -392,27 +393,38 @@ function AddStaffModal({ onClose, onAdded }: { onClose: () => void; onAdded: (na
             </div>
           </div>
 
-          <div>
-            <label className="label">Discount limit (%)</label>
-            <input
-              type="number"
-              inputMode="decimal"
-              min="0"
-              max="100"
-              className="input"
-              value={discount}
-              onChange={(e) => setDiscount(e.target.value)}
-            />
-            <p className="text-xs text-ink/40 mt-1">
-              The most this person may take off a sale. Leave at 0 to block discounts entirely.
-            </p>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="label">Quick PIN (4 digits)</label>
+              <input
+                type="text"
+                maxLength={6}
+                inputMode="numeric"
+                className="input font-mono text-center tracking-widest"
+                value={pin}
+                onChange={(e) => setPin(e.target.value)}
+                placeholder="1234"
+              />
+            </div>
+            <div>
+              <label className="label">Discount limit (%)</label>
+              <input
+                type="number"
+                inputMode="decimal"
+                min="0"
+                max="100"
+                className="input"
+                value={discount}
+                onChange={(e) => setDiscount(e.target.value)}
+              />
+            </div>
           </div>
 
           <PasswordField value={password} onChange={setPassword} />
-          <p className="text-xs text-ink/40 -mt-1">Share this with them — they can sign in with it right away.</p>
+          <p className="text-xs text-ink/40 -mt-1">Share password or PIN with them for quick till sign-in.</p>
         </div>
 
-        <div className="sticky bottom-0 bg-white border-t border-black/5 p-4 pb-safe">
+        <div className="sticky bottom-0 bg-white dark:bg-ink-950 border-t border-black/5 dark:border-ink-800 p-4 pb-safe">
           <button type="submit" disabled={saving} className="btn-primary w-full !py-3.5">
             {saving && <Loader2 size={16} className="animate-spin" />}
             {saving ? 'Creating…' : 'Create account'}
@@ -439,7 +451,7 @@ function RoleButton({
       type="button"
       onClick={onClick}
       className={`rounded-xl py-2.5 px-3 text-left transition active:scale-95 ${
-        active ? 'bg-royal-600 text-white' : 'bg-black/5 text-ink/60'
+        active ? 'bg-royal-600 text-white' : 'bg-black/5 dark:bg-ink-900 text-ink/60'
       }`}
     >
       <div className="text-sm font-semibold">{title}</div>
@@ -459,6 +471,7 @@ function PermissionsModal({
 }) {
   const [role, setRole] = useState<'seller' | 'manager'>(staff.role);
   const [discount, setDiscount] = useState(String(Number(staff.max_discount_percent) || 0));
+  const [pin, setPin] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -467,7 +480,11 @@ function PermissionsModal({
     setSaving(true);
     setError(null);
     try {
-      await api.patch(`/auth/sellers/${staff.id}`, { role, max_discount_percent: Number(discount) || 0 });
+      await api.patch(`/auth/sellers/${staff.id}`, {
+        role,
+        max_discount_percent: Number(discount) || 0,
+        pin: pin.trim() ? pin.trim() : undefined,
+      });
       onSaved();
     } catch (err: any) {
       setError(err.message || 'Could not save permissions');
@@ -484,7 +501,7 @@ function PermissionsModal({
       }}
     >
       <form onSubmit={handleSubmit} className="sheet sm:!max-w-sm" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between px-5 py-4 border-b border-black/5">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-black/5 dark:border-ink-800">
           <h2 className="font-display font-bold text-lg truncate pr-2">{staff.name}</h2>
           <button type="button" onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label="Close">
             <X size={20} />
@@ -507,24 +524,35 @@ function PermissionsModal({
             </div>
           </div>
 
-          <div>
-            <label className="label">Discount limit (%)</label>
-            <input
-              type="number"
-              inputMode="decimal"
-              min="0"
-              max="100"
-              className="input"
-              value={discount}
-              onChange={(e) => setDiscount(e.target.value)}
-            />
-            <p className="text-xs text-ink/40 mt-1">
-              Takes effect on their device within 30 seconds, or at their next sign-in.
-            </p>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="label">Update PIN</label>
+              <input
+                type="text"
+                maxLength={6}
+                inputMode="numeric"
+                className="input font-mono text-center tracking-widest"
+                value={pin}
+                onChange={(e) => setPin(e.target.value)}
+                placeholder="New PIN"
+              />
+            </div>
+            <div>
+              <label className="label">Discount limit (%)</label>
+              <input
+                type="number"
+                inputMode="decimal"
+                min="0"
+                max="100"
+                className="input"
+                value={discount}
+                onChange={(e) => setDiscount(e.target.value)}
+              />
+            </div>
           </div>
         </div>
 
-        <div className="border-t border-black/5 p-4 pb-safe">
+        <div className="border-t border-black/5 dark:border-ink-800 p-4 pb-safe">
           <button type="submit" disabled={saving} className="btn-primary w-full !py-3.5">
             {saving && <Loader2 size={16} className="animate-spin" />}
             {saving ? 'Saving…' : 'Save permissions'}

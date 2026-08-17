@@ -5,13 +5,27 @@
 // In the Android app there is no same domain to proxy from, so the base URL is
 // resolved per request from the address saved on the device. See lib/serverUrl.ts.
 import { getApiBase } from './serverUrl';
+import { getDeviceToken } from './devicePairing';
 
 /** Requests must fail fast — a till waiting on a hung socket looks broken. */
 const DEFAULT_TIMEOUT = 15_000;
 const HEALTH_TIMEOUT = 4_000;
 
 function getToken(): string | null {
-  return localStorage.getItem('auth_token');
+  return localStorage.getItem('auth_token') || getDeviceToken();
+}
+
+let cachedDeviceId: string | null = null;
+function getHeaderDeviceId(): string {
+  if (cachedDeviceId) return cachedDeviceId;
+  try {
+    cachedDeviceId = localStorage.getItem('dexie_device_id') || '';
+  } catch {}
+  return cachedDeviceId || '';
+}
+
+export function setCachedDeviceId(id: string) {
+  cachedDeviceId = id;
 }
 
 export function setToken(token: string | null) {
@@ -45,6 +59,7 @@ export function onAuthError(handler: (() => void) | null) {
 async function request<T>(path: string, options: RequestInit & { timeout?: number } = {}): Promise<T> {
   const { timeout = DEFAULT_TIMEOUT, ...init } = options;
   const token = getToken();
+  const deviceId = getHeaderDeviceId();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
 
@@ -56,12 +71,15 @@ async function request<T>(path: string, options: RequestInit & { timeout?: numbe
       headers: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(deviceId ? { 'x-device-id': deviceId } : {}),
         ...(init.headers || {}),
       },
     });
   } catch (err: any) {
     throw new ApiError(
-      err?.name === 'AbortError' ? 'The server took too long to respond' : 'No connection to the server',
+      err?.name === 'AbortError'
+        ? 'The server took too long to respond. Working offline.'
+        : 'Store Hub is currently offline or unreachable.',
       0,
       true
     );
@@ -78,7 +96,7 @@ async function request<T>(path: string, options: RequestInit & { timeout?: numbe
 
   if (!res.ok) {
     if (res.status === 401 && token) authErrorHandler?.();
-    throw new ApiError(body?.error || `Request failed (${res.status})`, res.status);
+    throw new ApiError(body?.error || `Store request could not be completed (${res.status})`, res.status);
   }
   return body as T;
 }
@@ -96,10 +114,6 @@ export const api = {
 
 /**
  * Is the server actually reachable right now?
- *
- * `navigator.onLine` only reports that a network interface exists — it says yes
- * on a captive-portal wifi with no route out. A short, cheap health call is the
- * only honest answer, and it must time out quickly.
  */
 export async function isServerReachable(): Promise<boolean> {
   if (!navigator.onLine) return false;

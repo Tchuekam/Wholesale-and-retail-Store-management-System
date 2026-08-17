@@ -62,6 +62,8 @@ export const nuf: Record<keyof typeof en, string> = {
   'nav.sales': 'Ventes',
   'nav.reports': 'Rapports',
   'nav.staff': 'Personnel',
+  'nav.devices': 'Appareils & Réseau',
+  'nav.backup': 'Données & Sauvegardes',
   'nav.settings': 'Paramètres',
   'nav.sell': 'Vendre',
   'nav.mySales': 'Mes ventes',
