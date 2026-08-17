@@ -514,7 +514,130 @@ Magida includes a **consumer-grade, zero-friction local retail system**:
 
 ---
 
-## 9. Deployment Guide (GitHub & Netlify)
+## 9. Intelligence: Brain, Purchasing and Customers
+
+Three systems turn the data the shop already generates into decisions. They share
+one engine — `backend/lib/forecast.js` holds every piece of demand and
+segmentation maths, so the dashboard, the copilot and the purchasing screen can
+never quote a merchant different numbers for the same question.
+
+**No AI service is involved.** A hub runs on a counter PC that is frequently
+offline and pays for every megabyte, so there is nothing to call out to and no
+per-question cost. Everything is SQL over the shop's own sales plus deterministic
+rules.
+
+### A. Magida Brain — the proactive briefing
+
+`GET /api/reports/insights`, rendered at the top of the dashboard. Answers "what
+should I know this morning?" without being asked: stockout forecasts with a
+reorder quantity, dead stock, day-over-average swings, below-floor selling,
+customers going quiet, and margin slippage. Each insight carries a one-tap action.
+
+The server returns a translation **key plus variables**, never a finished
+sentence — one response serves all five languages and nothing needs re-fetching
+when the device switches language. Ranking is by severity, and each problem type
+gets a slot before any type repeats, so six identical stockout lines can never
+crowd out the one customer problem.
+
+### B. Ask Magida — the copilot (`/admin/copilot`)
+
+`POST /api/copilot/ask { question }`. Questions in plain English or French:
+
+```
+"What should I reorder?"          "Que dois-je commander ?"
+"What sold the most today?"       "Qu'est-ce qui rapporte le plus ?"
+"Why did sales fall this week?"   "Quels clients ne viennent plus ?"
+"How much did Marie sell?"        "Combien j'ai gagné ce mois ?"
+```
+
+`lib/copilot.js` classifies the question into one of eleven business intents and
+extracts the period ("this week", "ce mois"); the route answers it with real SQL.
+Only the *class* of question is guessed — the numbers are always queried. Below
+~0.25 confidence it returns the daily briefing rather than a confident wrong
+answer.
+
+Matching is whole-word with prefix matching from four characters, which matters
+in French: a substring test would match "an" (year) inside "dem**ain**".
+
+### C. Purchasing (`/admin/purchasing`)
+
+Suppliers, forecast-driven reorder suggestions, purchase orders and receiving.
+
+```
+Coca-Cola 50cl — 4 pcs left · runs out in 0.6 days · 7.0/day   [CRITICAL]
+Recommended order: 115 pcs · 34,500 XAF · ABC Distribution
+```
+
+Reorder point is `velocity × lead time × 1.5`; order quantity covers
+`coverDays + leadDays` less stock on hand. A supplier's `lead_time_days` decides
+how early the warning fires. Per-product `reorder_point` / `reorder_quantity`
+overrides always beat the forecast — a shopkeeper who typed a number knows
+something the data does not. Suggestions group by supplier, so the output is a
+set of orders that can actually be placed.
+
+Two integrity rules, both tested:
+
+- **Creating an order moves no stock.** Ordered goods are not arrived goods, and
+  a count that says otherwise sends somebody to an empty shelf. Stock moves only
+  at receiving.
+- **Receiving is clamped to what was ordered** and is additive, because partial
+  deliveries are normal. It goes through `applyStockMovement` as a `restock`, so
+  the stock ledger explains a delivery exactly the way it explains a sale. The
+  order row is locked `FOR UPDATE` so two phones receiving one delivery cannot
+  both add the stock.
+
+### D. Customers and retention (`/admin/customers`)
+
+The till stays deliberately dumb about customers: it captures a name and a phone
+number, so it needs no customer database to sell offline. **Identity is resolved
+server-side on sync** (`linkCustomer` in `routes/sync.js`), where the whole
+history is — matching on the phone number, which is the identity a Cameroonian
+shop actually has. Without a phone there is nothing to match on, so the sale keeps
+its text and links to nobody.
+
+That resolution runs inside the sale's own transaction and never throws: a profile
+is a nicety, and money that changed hands must be recorded even if it fails. Sync
+stays idempotent — a replayed sale returns `already_synced` and does not
+double-count spend, visits or points.
+
+Segments come from rollups maintained on sync: `new`, `active`, `loyal`,
+`at_risk` (quiet 30+ days), `lost` (quiet 90+), plus a VIP flag for the top fifth
+by spend — which stays off until there are at least five customers to compare,
+because otherwise everybody is a VIP.
+
+**Loyalty is off until a shop turns it on** (`stores.loyalty_enabled`) — points
+appearing on receipts nobody asked for would be a surprise, not a feature. Every
+points change writes a `loyalty_events` row, for the same reason every stock
+change does: a balance nobody can explain is a balance nobody trusts.
+
+**Campaigns prepare, they do not send.** Magida builds the recipient list and a
+personalised message per customer with a `wa.me` deep link; the owner sends from
+their own WhatsApp. Sending on their behalf would need a Business API account, a
+vetted template and a monthly bill — none of which a corner shop has.
+
+### Migrations
+
+All of the above is in `backend/schema.sql`, which runs automatically on boot via
+`lib/migrate.js` and stays idempotent. It **backfills from existing data**:
+suppliers are seeded from the legacy `products.supplier` text, customers from
+sales that already carry a phone number, and the rollups are recomputed, so a
+migrated shop opens these screens with its real history already in them. The old
+`products.supplier` text column is left untouched.
+
+### Tests
+
+```bash
+node backend/test-intelligence.mjs    # 62 checks: forecast, segmentation,
+                                      # copilot parsing, procurement lifecycle,
+                                      # loyalty guards, cross-store isolation
+```
+
+Unit sections are pure and always run; integration sections skip cleanly if the
+Hub is not up, and clean up after themselves.
+
+---
+
+## 10. Deployment Guide (GitHub & Netlify)
 
 ### Continuous Integration & Source Control
 - Repository: `https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System.git`

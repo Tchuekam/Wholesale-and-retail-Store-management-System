@@ -2,6 +2,7 @@ const express = require('express');
 const pool = require('../db');
 const { requireAuth } = require('../middleware/auth');
 const { applyStockMovement } = require('../lib/stock');
+const { pointsForSale } = require('../lib/forecast');
 
 const router = express.Router();
 
@@ -35,6 +36,67 @@ const CUSTOMER_NAME_MAX = 120;
 const CUSTOMER_PHONE_MAX = 40;
 
 /**
+ * Resolve the free-text customer on a synced sale into a real profile, and keep
+ * that profile's rollups current.
+ *
+ * The till stays deliberately dumb about customers: it captures a name and a
+ * phone number and nothing else, so it needs no customer database to sell
+ * offline. Identity is resolved here, on the server, where the whole history is.
+ *
+ * A phone number is the identity a shop actually has. Without one there is
+ * nothing to match on — a walk-in called "Jean" is not necessarily last week's
+ * "Jean" — so the sale keeps its text and links to nobody.
+ *
+ * Runs inside the caller's transaction. Never throws: a customer profile is a
+ * nicety, and money that changed hands must be recorded even if this fails.
+ */
+async function linkCustomer(client, { storeId, saleId, name, phone, total, store }) {
+  if (!phone) return null;
+  try {
+    // ON CONFLICT makes this safe against two tills syncing the same new
+    // customer at the same moment.
+    const upsert = await client.query(
+      `INSERT INTO customers (store_id, name, phone, first_purchase_at, last_purchase_at)
+       VALUES ($1,$2,$3,now(),now())
+       ON CONFLICT (store_id, phone) WHERE phone IS NOT NULL AND phone <> ''
+       DO UPDATE SET name = COALESCE(EXCLUDED.name, customers.name)
+       RETURNING id`,
+      [storeId, name, phone]
+    );
+    const customerId = upsert.rows[0].id;
+
+    await client.query(
+      `UPDATE customers
+       SET total_spent = total_spent + $1,
+           visit_count = visit_count + 1,
+           last_purchase_at = GREATEST(COALESCE(last_purchase_at, now()), now()),
+           first_purchase_at = COALESCE(first_purchase_at, now())
+       WHERE id = $2`,
+      [total, customerId]
+    );
+    await client.query('UPDATE sales SET customer_id = $1 WHERE id = $2', [customerId, saleId]);
+
+    // Loyalty, when the shop has switched it on.
+    const points = pointsForSale(total, store);
+    if (points > 0) {
+      const bal = await client.query(
+        `UPDATE customers SET loyalty_points = loyalty_points + $1 WHERE id = $2 RETURNING loyalty_points`,
+        [points, customerId]
+      );
+      await client.query(
+        `INSERT INTO loyalty_events (store_id, customer_id, sale_id, points, type, balance_after)
+         VALUES ($1,$2,$3,$4,'earn',$5)`,
+        [storeId, customerId, saleId, points, bal.rows[0].loyalty_points]
+      );
+    }
+    return customerId;
+  } catch (err) {
+    console.warn(`[sync] could not link customer for sale ${saleId}:`, err.message);
+    return null;
+  }
+}
+
+/**
  * POST /api/sync/sales
  *
  * Body: { sales: [ { local_id, receipt_number, device_id, seller_id, subtotal,
@@ -62,7 +124,14 @@ router.post('/sales', requireAuth, async (req, res) => {
     req.user.store_id,
   ]);
   const staffMap = new Map(storeStaff.rows.map((r) => [r.id, r]));
-  const validSellerIds = new Set(storeStaff.rows.map((r) => r.id));
+
+  // Loyalty settings are read once per batch rather than per sale — a till
+  // pushing a day's backlog should not re-read them 200 times.
+  const storeRow = await pool.query(
+    'SELECT loyalty_enabled, loyalty_points_per_currency FROM stores WHERE id = $1',
+    [req.user.store_id]
+  );
+  const storeSettings = storeRow.rows[0] || null;
 
   const results = [];
   const client = await pool.connect();
@@ -214,6 +283,18 @@ router.post('/sales', requireAuth, async (req, res) => {
             ]
           );
         }
+
+        // Turn the typed customer details into a profile with history, and award
+        // loyalty points if the shop uses them. Inside the same transaction, so
+        // a sale and its customer record can never disagree.
+        await linkCustomer(client, {
+          storeId: req.user.store_id,
+          saleId,
+          name: text(sale.customer_name, CUSTOMER_NAME_MAX),
+          phone: text(sale.customer_phone, CUSTOMER_PHONE_MAX),
+          total,
+          store: storeSettings,
+        });
 
         await client.query('COMMIT');
         results.push({

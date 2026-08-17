@@ -15,6 +15,9 @@ const reportRoutes = require('./routes/reports');
 const setupRoutes = require('./routes/setup');
 const deviceRoutes = require('./routes/devices');
 const backupRoutes = require('./routes/backup');
+const copilotRoutes = require('./routes/copilot');
+const purchasingRoutes = require('./routes/purchasing');
+const customerRoutes = require('./routes/customers');
 
 const app = express();
 
@@ -48,6 +51,9 @@ app.use('/api/products', productRoutes);
 app.use('/api/inventory', inventoryRoutes);
 app.use('/api/sync', syncRoutes);
 app.use('/api/reports', reportRoutes);
+app.use('/api/copilot', copilotRoutes);
+app.use('/api/purchasing', purchasingRoutes);
+app.use('/api/customers', customerRoutes);
 
 // Serve the built frontend ourselves when it is sitting next to us.
 //

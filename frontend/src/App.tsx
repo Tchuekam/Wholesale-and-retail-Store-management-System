@@ -23,6 +23,9 @@ import Sellers from './pages/admin/Sellers';
 import ConnectionCenter from './pages/admin/ConnectionCenter';
 import BackupRestore from './pages/admin/BackupRestore';
 import Reports from './pages/admin/Reports';
+import Copilot from './pages/admin/Copilot';
+import Purchasing from './pages/admin/Purchasing';
+import CustomersPage from './pages/admin/Customers';
 import Settings from './pages/admin/Settings';
 import POSLayout from './pages/pos/POSLayout';
 import POS from './pages/pos/POS';
@@ -96,6 +99,11 @@ export default function App() {
                     <Route path="inventory" element={<Inventory />} />
                     <Route path="sales" element={<SalesHistory />} />
                     <Route path="reports" element={<Reports />} />
+                    {/* Intelligence: available to managers too — these are the
+                        screens that change what a manager does each morning. */}
+                    <Route path="copilot" element={<Copilot />} />
+                    <Route path="purchasing" element={<Purchasing />} />
+                    <Route path="customers" element={<CustomersPage />} />
                     <Route
                       path="sellers"
                       element={

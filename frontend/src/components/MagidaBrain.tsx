@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Sparkles, AlertTriangle, PackageX, TrendingUp, TrendingDown, ShieldAlert,
-  CheckCircle2, ChevronRight,
+  CheckCircle2, ChevronRight, Users,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatMoney, formatNumber, getLocale } from '../lib/format';
@@ -32,6 +32,8 @@ const ICONS: Record<string, typeof AlertTriangle> = {
   sales_up: TrendingUp,
   sales_down: TrendingDown,
   below_floor: ShieldAlert,
+  inactive_customers: Users,
+  margin_drop: TrendingDown,
   all_clear: CheckCircle2,
 };
 
@@ -48,6 +50,7 @@ const ACTION_LABEL: Record<string, TranslationKey> = {
   review_stock: 'insights.actionReviewStock',
   view_reports: 'insights.actionViewReports',
   review_sales: 'insights.actionReviewSales',
+  review_customers: 'insights.actionReviewCustomers',
 };
 
 /** Localised weekday name from a 0=Sunday..6=Saturday index. */

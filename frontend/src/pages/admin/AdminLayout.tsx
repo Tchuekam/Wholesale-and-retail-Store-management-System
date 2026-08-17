@@ -2,7 +2,7 @@ import React from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import {
   Store, LogOut, LayoutDashboard, Package, Users, BarChart3, Boxes, ReceiptText, Settings as SettingsIcon,
-  Smartphone, HardDrive,
+  Smartphone, HardDrive, Sparkles, ShoppingCart, UsersRound,
 } from 'lucide-react';
 import { useAuth } from '../../lib/auth';
 import { SyncIndicator } from '../../components/SyncIndicator';
@@ -19,12 +19,20 @@ interface NavItem {
   adminOnly?: boolean;
 }
 
+// `primary` items also appear in the phone bottom bar, which realistically
+// holds about six. Copilot earns a slot because asking a question is the
+// fastest route to an answer on a phone. Purchasing and Customers stay off it:
+// on a phone they are reached from the briefing's own action links
+// ("Reorder →", "Review →"), which is where a merchant actually meets them.
 const NAV: NavItem[] = [
   { to: '/admin', end: true, icon: LayoutDashboard, labelKey: 'nav.dashboard', primary: true },
+  { to: '/admin/copilot', end: false, icon: Sparkles, labelKey: 'nav.copilot', primary: true },
   { to: '/admin/products', end: false, icon: Package, labelKey: 'nav.products', primary: true },
   { to: '/admin/inventory', end: false, icon: Boxes, labelKey: 'nav.inventory', primary: true },
   { to: '/admin/sales', end: false, icon: ReceiptText, labelKey: 'nav.sales', primary: true },
   { to: '/admin/reports', end: false, icon: BarChart3, labelKey: 'nav.reports', primary: true },
+  { to: '/admin/purchasing', end: false, icon: ShoppingCart, labelKey: 'nav.purchasing', primary: false },
+  { to: '/admin/customers', end: false, icon: UsersRound, labelKey: 'nav.customers', primary: false },
   { to: '/admin/sellers', end: false, icon: Users, labelKey: 'nav.staff', primary: false, adminOnly: true },
   { to: '/admin/connection', end: false, icon: Smartphone, labelKey: 'nav.devices', primary: false, adminOnly: true },
   { to: '/admin/backup', end: false, icon: HardDrive, labelKey: 'nav.backup', primary: false, adminOnly: true },
