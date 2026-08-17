@@ -63,6 +63,30 @@ router.post('/init', async (req, res) => {
   try {
     await client.query('BEGIN');
 
+    // Security check: If setup has already been completed, only an existing admin may reconfigure
+    const statusCheck = await client.query('SELECT setup_completed FROM stores WHERE setup_completed = true');
+    const adminCheck = await client.query("SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = true");
+    if (statusCheck.rows[0] && Number(adminCheck.rows[0].count) > 0) {
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+      if (!token) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          error: 'Setup has already been completed. Administrator credentials are required to reconfigure the store.',
+        });
+      }
+      try {
+        const payload = jwt.verify(token, JWT_SECRET);
+        if (payload.role !== 'admin') {
+          await client.query('ROLLBACK');
+          return res.status(403).json({ error: 'Only administrators can reconfigure store settings.' });
+        }
+      } catch {
+        await client.query('ROLLBACK');
+        return res.status(401).json({ error: 'Invalid or expired administrator token' });
+      }
+    }
+
     // 1. Create or update store
     let storeId = 1;
     const existingStore = await client.query('SELECT id FROM stores ORDER BY id ASC LIMIT 1');

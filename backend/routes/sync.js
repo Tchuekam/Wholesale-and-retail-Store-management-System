@@ -58,7 +58,10 @@ router.post('/sales', requireAuth, async (req, res) => {
   // A device can be shared between shifts: a sale queued by one seller may only
   // reach the server after a different seller has signed in. Attribute the sale
   // to whoever actually made it, as long as they belong to this store.
-  const storeStaff = await pool.query('SELECT id FROM users WHERE store_id = $1', [req.user.store_id]);
+  const storeStaff = await pool.query('SELECT id, role, max_discount_percent FROM users WHERE store_id = $1', [
+    req.user.store_id,
+  ]);
+  const staffMap = new Map(storeStaff.rows.map((r) => [r.id, r]));
   const validSellerIds = new Set(storeStaff.rows.map((r) => r.id));
 
   const results = [];
@@ -117,7 +120,12 @@ router.post('/sales', requireAuth, async (req, res) => {
           continue;
         }
 
-        const sellerId = validSellerIds.has(Number(sale.seller_id)) ? Number(sale.seller_id) : req.user.id;
+        const sellerUser = staffMap.get(Number(sale.seller_id)) || (req.user?.id ? staffMap.get(req.user.id) : null);
+        const sellerId = sellerUser ? sellerUser.id : req.user.id;
+        const maxAllowedDiscountPct =
+          sellerUser?.role === 'admin' || sellerUser?.role === 'manager'
+            ? 100
+            : Number(sellerUser?.max_discount_percent ?? 0);
 
         // Current price floors, to audit any line that came in under one.
         const productIds = items.map((i) => i.product_id).filter(Boolean);
@@ -132,9 +140,13 @@ router.post('/sales', requireAuth, async (req, res) => {
 
         const lineTotal = items.reduce((sum, i) => sum + i.subtotal, 0);
         const subtotal = clampMoney(sale.subtotal, lineTotal);
-        // Discount cannot exceed subtotal
-        const discount = Math.min(clampMoney(sale.discount, 0), subtotal);
-        const total = clampMoney(sale.total, Math.max(0, subtotal - discount));
+        
+        // Calculate max authorized discount based on seller permissions
+        const maxAuthorizedDiscount = (subtotal * maxAllowedDiscountPct) / 100;
+        const requestedDiscount = clampMoney(sale.discount, 0);
+        // Cap discount so unauthorized client manipulation cannot bypass permissions
+        const discount = Math.min(requestedDiscount, maxAuthorizedDiscount, subtotal);
+        const total = Math.max(0, subtotal - discount);
         const amountPaid = clampMoney(sale.amount_paid, total);
         const paymentMethod = VALID_PAYMENT_METHODS.includes(sale.payment_method) ? sale.payment_method : 'cash';
 
@@ -166,6 +178,23 @@ router.post('/sales', requireAuth, async (req, res) => {
           const floor = item.product_id ? (floors.get(Number(item.product_id)) ?? null) : null;
           const belowFloor = floor != null && item.unit_price < floor - 0.001;
 
+          if (item.product_id) {
+            try {
+              await applyStockMovement(client, {
+                productId: item.product_id,
+                storeId: req.user.store_id,
+                type: 'sale',
+                quantity: -item.quantity,
+                note: `Sale ${sale.receipt_number || `#${saleId}`}`,
+                userId: sellerId,
+                saleId,
+              });
+            } catch (stockErr) {
+              if (stockErr.status !== 404) throw stockErr;
+              console.warn(`Sale ${sale.local_id}: product ${item.product_id} no longer in store, stock not adjusted`);
+            }
+          }
+
           await client.query(
             `INSERT INTO sale_items
                (sale_id, product_id, product_name, category_name, quantity, unit_price,
@@ -184,23 +213,6 @@ router.post('/sales', requireAuth, async (req, res) => {
               belowFloor,
             ]
           );
-
-          if (item.product_id) {
-            try {
-              await applyStockMovement(client, {
-                productId: item.product_id,
-                storeId: req.user.store_id,
-                type: 'sale',
-                quantity: -item.quantity,
-                note: `Sale ${sale.receipt_number || `#${saleId}`}`,
-                userId: sellerId,
-                saleId,
-              });
-            } catch (stockErr) {
-              if (stockErr.status !== 404) throw stockErr;
-              console.warn(`Sale ${sale.local_id}: product ${item.product_id} no longer in store, stock not adjusted`);
-            }
-          }
         }
 
         await client.query('COMMIT');

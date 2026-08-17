@@ -120,7 +120,10 @@ async function runTests() {
   const syncResults = await Promise.all(syncPromises);
   syncResults.forEach((r, idx) => {
     assert(r.status === 200, `Concurrent sync ${idx + 1} failed with status ${r.status}`);
-    assert(r.body.results[0].status === 'synced', `Concurrent sale ${idx + 1} was not synced`);
+    assert(
+      r.body.results[0].status === 'synced',
+      `Concurrent sale ${idx + 1} was not synced: ${JSON.stringify(r.body.results[0])}`
+    );
   });
 
   // Verify stock quantity is exactly 0 and all 5 movements are logged accurately
@@ -294,6 +297,129 @@ async function runTests() {
   assert(importRes.status === 200, `Backup import failed (status: ${importRes.status})`);
   assert(importRes.body.ok === true, 'Backup import succeeded with store scoping');
   console.log('✅ Passed: Backup restore executes with full store isolation.');
+
+  // --------------------------------------------------------------------------
+  // TEST 7: Unauthenticated Setup Hijacking Prevention
+  // --------------------------------------------------------------------------
+  console.log('\nTest 7: Unauthenticated setup hijacking prevention...');
+  const hijackRes = await request('POST', '/api/setup/init', {
+    store: { name: 'Hijacked Store' },
+    owner: { name: 'Attacker', password: 'HackedPassword123!' },
+  });
+  assert(
+    hijackRes.status === 403,
+    `Expected HTTP 403 on unauthenticated setup init for initialized store, got ${hijackRes.status}`
+  );
+  console.log('✅ Passed: Setup endpoint strictly rejects unauthenticated takeover attempts.');
+
+  // --------------------------------------------------------------------------
+  // TEST 8: Database-Level PIN Brute-Force Lockout
+  // --------------------------------------------------------------------------
+  console.log('\nTest 8: Database-level cashier PIN lockout after 5 failures...');
+  // Create staff member with PIN
+  const staffPinUserRes = await request(
+    'POST',
+    '/api/auth/sellers',
+    {
+      name: 'PIN Test Cashier',
+      email: `pintest_${Date.now()}@store.local`,
+      password: 'CashierPassword123!',
+      role: 'seller',
+      max_discount_percent: 5,
+      pin: '1234',
+    },
+    authHeaders
+  );
+  assert(staffPinUserRes.status === 201, 'Created PIN test cashier');
+  const pinCashier = staffPinUserRes.body;
+
+  // Try 5 incorrect PINs
+  for (let i = 0; i < 5; i++) {
+    const wrongPinRes = await request('POST', '/api/auth/pin-login', {
+      user_id: pinCashier.id,
+      pin: '9999',
+    });
+    if (i === 4) {
+      assert(
+        wrongPinRes.status === 429,
+        `Expected HTTP 429 on 5th failed PIN attempt, got ${wrongPinRes.status}`
+      );
+    } else {
+      assert(wrongPinRes.status === 401, `Expected 401 on wrong PIN attempt ${i + 1}`);
+    }
+  }
+
+  // 6th attempt should immediately return 429 lockout
+  const lockedRes = await request('POST', '/api/auth/pin-login', {
+    user_id: pinCashier.id,
+    pin: '1234', // even with correct PIN, account is locked!
+  });
+  assert(lockedRes.status === 429, `Expected 429 while locked, got ${lockedRes.status}`);
+  console.log('✅ Passed: 5 incorrect PIN attempts strictly locks user account.');
+
+  // --------------------------------------------------------------------------
+  // TEST 9: Seller Discount Limit Server-Side Enforcement
+  // --------------------------------------------------------------------------
+  console.log('\nTest 9: Server-side seller max_discount_percent enforcement...');
+  const sellerToken = jwt.sign(
+    {
+      id: pinCashier.id,
+      store_id: 1,
+      role: 'seller',
+      name: pinCashier.name,
+      email: pinCashier.email,
+      max_discount_percent: 5,
+    },
+    JWT_SECRET,
+    { expiresIn: '1h' }
+  );
+
+  const discountExploitRes = await request(
+    'POST',
+    '/api/sync/sales',
+    {
+      sales: [
+        {
+          local_id: crypto.randomUUID(),
+          receipt_number: `DISC-${Date.now()}`,
+          seller_id: pinCashier.id,
+          subtotal: 10000,
+          discount: 5000, // Cashier attempts 50% discount when max is 5%!
+          total: 5000,
+          payment_method: 'cash',
+          amount_paid: 5000,
+          items: [
+            {
+              product_id: testProduct.id,
+              product_name: testProduct.name,
+              quantity: 1,
+              unit_price: 10000,
+              cost_price: 5000,
+              subtotal: 10000,
+            },
+          ],
+        },
+      ],
+    },
+    { Authorization: `Bearer ${sellerToken}` }
+  );
+
+  assert(discountExploitRes.status === 200, 'Sync sales succeeded');
+  const discountSaleLocalId = discountExploitRes.body.results[0].local_id;
+  const dbDiscountSale = await pool.query('SELECT subtotal, discount, total FROM sales WHERE local_id = $1', [
+    discountSaleLocalId,
+  ]);
+  const recordedSale = dbDiscountSale.rows[0];
+  // 5% of 10000 is 500. The recorded discount MUST be 500, NOT 5000!
+  assert(
+    Number(recordedSale.discount) === 500,
+    `Expected discount capped to 500 (5%), but got ${recordedSale.discount}`
+  );
+  assert(
+    Number(recordedSale.total) === 9500,
+    `Expected total 9500, got ${recordedSale.total}`
+  );
+  console.log('✅ Passed: Seller discount limit is strictly enforced on the server.');
 
   console.log('\n===============================================================');
   console.log('🎉 ALL FORENSIC HARDENING & ADVERSARIAL TESTS PASSED (100% OK)');

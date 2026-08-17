@@ -89,13 +89,38 @@ router.post('/pin-login', loginRateLimiter, async (req, res) => {
       return res.status(401).json({ error: 'PIN not configured for this user. Please sign in with password.' });
     }
 
+    if (user.pin_locked_until && new Date(user.pin_locked_until).getTime() > Date.now()) {
+      const waitSeconds = Math.ceil((new Date(user.pin_locked_until).getTime() - Date.now()) / 1000);
+      return res.status(429).json({
+        error: `Account temporarily locked due to failed PIN attempts. Try again in ${waitSeconds}s or sign in with password.`,
+        retryAfterSeconds: waitSeconds,
+      });
+    }
+
     const valid = await bcrypt.compare(String(pin), user.pin_hash);
     if (!valid) {
-      return res.status(401).json({ error: 'Incorrect PIN' });
+      const attempts = (Number(user.failed_pin_attempts) || 0) + 1;
+      if (attempts >= 5) {
+        await pool.query(
+          "UPDATE users SET failed_pin_attempts = 0, pin_locked_until = now() + interval '5 minutes' WHERE id = $1",
+          [user.id]
+        );
+        return res.status(429).json({
+          error: 'Account locked for 5 minutes after 5 incorrect PIN attempts. Use password to sign in.',
+        });
+      } else {
+        await pool.query('UPDATE users SET failed_pin_attempts = $1 WHERE id = $2', [attempts, user.id]);
+        const remaining = 5 - attempts;
+        return res.status(401).json({
+          error: `Incorrect PIN. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining before temporary lockout.`,
+        });
+      }
     }
 
     pool
-      .query('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id])
+      .query('UPDATE users SET failed_pin_attempts = 0, pin_locked_until = NULL, last_login_at = now() WHERE id = $1', [
+        user.id,
+      ])
       .catch((err) => console.error('last_login_at update failed:', err));
 
     if (device_id) {
