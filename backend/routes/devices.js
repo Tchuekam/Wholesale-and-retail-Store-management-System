@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
 const { JWT_SECRET, requireAuth, requireAdmin } = require('../middleware/auth');
+const { pairingRateLimiter } = require('../middleware/rateLimit');
 const { getLocalIPv4Addresses } = require('../lib/discovery');
 
 const router = express.Router();
@@ -74,7 +75,7 @@ router.get('/pairing/status/:session_id', requireAuth, requireAdmin, async (req,
 });
 
 // POST /api/devices/pairing/complete — Satellite device completes handshake
-router.post('/pairing/complete', async (req, res) => {
+router.post('/pairing/complete', pairingRateLimiter, async (req, res) => {
   try {
     const { pairing_code, token, device_id, device_name, device_type } = req.body;
     if (!device_id) {

@@ -6,13 +6,23 @@ const { applyStockMovement } = require('../lib/stock');
 
 const router = express.Router();
 
+const MAX_MONEY = 999999999.99;
+
 const PRODUCT_COLUMNS = `p.id, p.local_id, p.store_id, p.name, p.sku, p.barcode, p.category_id,
   p.price, p.min_price, p.cost, p.stock_quantity, p.unit, p.low_stock_threshold, p.supplier, p.image_url,
   p.active, p.updated_at, p.created_at, c.name AS category_name`;
 
 function cleanText(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
   const text = typeof value === 'string' ? value.trim() : '';
   return text === '' ? null : text;
+}
+
+function clampMoney(value, fallback = 0) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(n, MAX_MONEY));
 }
 
 // GET /api/products — catalog for this store.
@@ -35,15 +45,14 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
   try {
     const { name, sku, barcode, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier, image_url } =
       req.body;
-    if (!cleanText(name) || price == null || price === '') {
+    const cleanedName = cleanText(name);
+    if (!cleanedName || price == null || price === '') {
       return res.status(400).json({ error: 'Name and price are required' });
     }
 
-    const openingStock = Number(stock_quantity) || 0;
-    const sellPrice = Number(price) || 0;
-    // No floor given means the shelf price is the floor: the seller may go up
-    // but not down. A floor above the shelf price is nonsense, so clamp it.
-    const floor = min_price == null || min_price === '' ? sellPrice : Math.min(Number(min_price) || 0, sellPrice);
+    const openingStock = Math.max(0, Number(stock_quantity) || 0);
+    const sellPrice = clampMoney(price, 0);
+    const floor = min_price == null || min_price === '' ? sellPrice : Math.min(clampMoney(min_price, sellPrice), sellPrice);
 
     await client.query('BEGIN');
 
@@ -56,24 +65,22 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
       [
         crypto.randomUUID(),
         req.user.store_id,
-        cleanText(name),
-        cleanText(sku),
-        cleanText(barcode),
-        category_id || null,
+        cleanedName,
+        cleanText(sku) || null,
+        cleanText(barcode) || null,
+        category_id ? Number(category_id) : null,
         sellPrice,
         floor,
-        Number(cost) || 0,
+        clampMoney(cost, 0),
         openingStock,
         cleanText(unit) || 'pcs',
         low_stock_threshold ?? 5,
-        cleanText(supplier),
-        cleanText(image_url),
+        cleanText(supplier) || null,
+        cleanText(image_url) || null,
       ]
     );
     const product = rows[0];
 
-    // Opening stock is a movement too — otherwise the history starts with an
-    // unexplained quantity.
     if (openingStock > 0) {
       await client.query(
         `INSERT INTO stock_movements (store_id, product_id, type, quantity, note, created_by, balance_after)
@@ -122,8 +129,6 @@ router.patch('/:id/image', requireAuth, async (req, res) => {
 });
 
 // PUT /api/products/:id — Manager and Admin full catalog editing
-// Editing the stock field directly is allowed but is recorded as an adjustment
-// movement, so the stock ledger never disagrees with the product row.
 router.put('/:id', requireAuth, requireManager, async (req, res) => {
   const client = await pool.connect();
   try {
@@ -140,37 +145,62 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Product not found' });
     }
+    const currentProd = current.rows[0];
+
+    const newName = name !== undefined ? cleanText(name) : currentProd.name;
+    if (!newName) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Product name cannot be empty' });
+    }
+
+    const newSku = sku !== undefined ? cleanText(sku) : currentProd.sku;
+    const newBarcode = barcode !== undefined ? cleanText(barcode) : currentProd.barcode;
+    const newCatId = category_id !== undefined ? (category_id ? Number(category_id) : null) : currentProd.category_id;
+    const newPrice = price !== undefined && price !== '' ? clampMoney(price, currentProd.price) : Number(currentProd.price);
+    const newCost = cost !== undefined && cost !== '' ? clampMoney(cost, currentProd.cost) : Number(currentProd.cost);
+    
+    let newMinPrice = currentProd.min_price != null ? Number(currentProd.min_price) : newPrice;
+    if (min_price !== undefined && min_price !== '') {
+      newMinPrice = clampMoney(min_price, newPrice);
+    }
+    newMinPrice = Math.min(newMinPrice, newPrice);
+
+    const newUnit = unit !== undefined ? (cleanText(unit) || 'pcs') : currentProd.unit;
+    const newThreshold = low_stock_threshold !== undefined ? Number(low_stock_threshold) || 0 : currentProd.low_stock_threshold;
+    const newSupplier = supplier !== undefined ? cleanText(supplier) : currentProd.supplier;
+    const newImage = image_url !== undefined ? cleanText(image_url) : currentProd.image_url;
+    const newActive = active !== undefined ? Boolean(active) : currentProd.active;
 
     const { rows } = await client.query(
       `UPDATE products SET
-        name = COALESCE($1, name),
-        sku = COALESCE($2, sku),
-        barcode = COALESCE($3, barcode),
-        category_id = COALESCE($4, category_id),
-        price = COALESCE($5, price),
-        min_price = LEAST(COALESCE($6, min_price, COALESCE($5, price)), COALESCE($5, price)),
-        cost = COALESCE($7, cost),
-        unit = COALESCE($8, unit),
-        low_stock_threshold = COALESCE($9, low_stock_threshold),
-        supplier = COALESCE($10, supplier),
-        image_url = COALESCE($11, image_url),
-        active = COALESCE($12, active),
+        name = $1,
+        sku = $2,
+        barcode = $3,
+        category_id = $4,
+        price = $5,
+        min_price = $6,
+        cost = $7,
+        unit = $8,
+        low_stock_threshold = $9,
+        supplier = $10,
+        image_url = $11,
+        active = $12,
         updated_at = now()
        WHERE id = $13 AND store_id = $14
        RETURNING *`,
       [
-        cleanText(name),
-        sku === undefined ? null : cleanText(sku),
-        barcode === undefined ? null : cleanText(barcode),
-        category_id || null,
-        price === undefined || price === '' ? null : Number(price),
-        min_price === undefined || min_price === '' ? null : Number(min_price),
-        cost === undefined || cost === '' ? null : Number(cost),
-        cleanText(unit),
-        low_stock_threshold ?? null,
-        supplier === undefined ? null : cleanText(supplier),
-        image_url === undefined ? null : cleanText(image_url),
-        active ?? null,
+        newName,
+        newSku,
+        newBarcode,
+        newCatId,
+        newPrice,
+        newMinPrice,
+        newCost,
+        newUnit,
+        newThreshold,
+        newSupplier,
+        newImage,
+        newActive,
         req.params.id,
         req.user.store_id,
       ]
@@ -178,7 +208,8 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
 
     let product = rows[0];
     if (stock_quantity !== undefined && stock_quantity !== '' && stock_quantity !== null) {
-      const delta = Number(stock_quantity) - Number(current.rows[0].stock_quantity);
+      const targetStock = Math.max(0, Number(stock_quantity) || 0);
+      const delta = targetStock - Number(currentProd.stock_quantity);
       if (delta !== 0) {
         product = await applyStockMovement(client, {
           productId: product.id,
@@ -227,7 +258,7 @@ router.post('/:id/restock', requireAuth, requireManager, async (req, res) => {
       storeId: req.user.store_id,
       type: 'restock',
       quantity: qty,
-      note: cleanText(note),
+      note: cleanText(note) || null,
       userId: req.user.id,
     });
     await client.query('COMMIT');
@@ -294,8 +325,6 @@ router.put('/categories/:id', requireAuth, requireManager, async (req, res) => {
 });
 
 // DELETE /api/products/categories/:id
-// Products are never deleted with the category — they simply become
-// uncategorised, because a category is a label, not an owner.
 router.delete('/categories/:id', requireAuth, requireManager, async (req, res) => {
   const client = await pool.connect();
   try {

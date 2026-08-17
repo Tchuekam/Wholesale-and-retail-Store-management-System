@@ -106,6 +106,8 @@ export default function POS() {
   const [maxDiscountPercent, setMaxDiscountPercent] = useState(user?.max_discount_percent ?? 0);
   const [qrModal, setQrModal] = useState<'momo' | 'om' | null>(null);
 
+  const checkoutLockRef = useRef(false);
+  const quoteLockRef = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const list = allProducts ?? [];
 
@@ -390,7 +392,8 @@ export default function POS() {
    * seller can take payment on the same basket.
    */
   async function handleProforma() {
-    if (cart.length === 0 || quoting || checkingOut) return;
+    if (cart.length === 0 || quoting || checkingOut || quoteLockRef.current || checkoutLockRef.current) return;
+    quoteLockRef.current = true;
     setQuoting(true);
     try {
       const createdAt = new Date().toISOString();
@@ -419,12 +422,13 @@ export default function POS() {
       console.error('Pro forma failed', err);
       flash(t('pos.proformaFailed'));
     } finally {
+      quoteLockRef.current = false;
       setQuoting(false);
     }
   }
 
   async function checkout(skipQr = false) {
-    if (cart.length === 0 || checkingOut) return;
+    if (cart.length === 0 || checkingOut || checkoutLockRef.current || quoteLockRef.current) return;
     if (shortPaid) {
       flash(t('pos.shortPaidToast'));
       return;
@@ -433,6 +437,7 @@ export default function POS() {
       setQrModal(payment);
       return;
     }
+    checkoutLockRef.current = true;
     setCheckingOut(true);
     try {
       const [deviceId, receiptNumber] = await Promise.all([getDeviceId(), nextReceiptNumber()]);
@@ -517,6 +522,7 @@ export default function POS() {
       console.error('Checkout failed', err);
       flash(t('pos.saveFailed'));
     } finally {
+      checkoutLockRef.current = false;
       setCheckingOut(false);
     }
   }

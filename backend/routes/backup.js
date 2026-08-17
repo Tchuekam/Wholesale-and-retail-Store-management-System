@@ -156,6 +156,7 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
            unit = EXCLUDED.unit,
            low_stock_threshold = EXCLUDED.low_stock_threshold,
            active = EXCLUDED.active
+         WHERE products.store_id = EXCLUDED.store_id
          RETURNING id`,
         [
           prod.local_id || crypto.randomUUID(),
@@ -174,14 +175,19 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
           prod.active !== false,
         ]
       );
-      productMap.set(prod.id, inserted.rows[0].id);
+      if (inserted.rows[0]) {
+        productMap.set(prod.id, inserted.rows[0].id);
+      }
     }
 
     // Sales and Sale Items
     let restoredSalesCount = 0;
     for (const sale of sales) {
       if (!sale.local_id) continue;
-      const existingSale = await client.query('SELECT id FROM sales WHERE local_id = $1', [sale.local_id]);
+      const existingSale = await client.query('SELECT id FROM sales WHERE local_id = $1 AND store_id = $2', [
+        sale.local_id,
+        storeId,
+      ]);
       if (existingSale.rows[0]) continue;
 
       const insertedSale = await client.query(

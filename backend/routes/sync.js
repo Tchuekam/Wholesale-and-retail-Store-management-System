@@ -5,9 +5,18 @@ const { applyStockMovement } = require('../lib/stock');
 
 const router = express.Router();
 
+const MAX_MONEY = 999999999.99;
+const MAX_QUANTITY = 1000000;
+const VALID_PAYMENT_METHODS = ['cash', 'momo', 'om', 'card', 'credit', 'other'];
+
 const num = (value, fallback = 0) => {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
+};
+
+const clampMoney = (value, fallback = 0) => {
+  const n = num(value, fallback);
+  return Math.max(0, Math.min(n, MAX_MONEY));
 };
 
 /**
@@ -78,18 +87,39 @@ router.post('/sales', requireAuth, async (req, res) => {
           continue;
         }
 
-        const items = (sale.items || []).filter((i) => i && i.product_name);
-        if (items.length === 0) {
+        const rawItems = (sale.items || []).filter((i) => i && i.product_name);
+        if (rawItems.length === 0) {
           await client.query('ROLLBACK');
           results.push({ local_id: sale.local_id, status: 'error', error: 'Sale has no items' });
           continue;
         }
 
+        // Sanitized and mathematically validated line items
+        const items = [];
+        for (const raw of rawItems) {
+          const qty = Math.min(Math.abs(num(raw.quantity, 0)), MAX_QUANTITY);
+          if (qty <= 0) continue;
+          const uPrice = clampMoney(raw.unit_price, 0);
+          const cPrice = clampMoney(raw.cost_price, 0);
+          const sub = clampMoney(raw.subtotal, uPrice * qty);
+          items.push({
+            ...raw,
+            quantity: qty,
+            unit_price: uPrice,
+            cost_price: cPrice,
+            subtotal: sub,
+          });
+        }
+
+        if (items.length === 0) {
+          await client.query('ROLLBACK');
+          results.push({ local_id: sale.local_id, status: 'error', error: 'All items had 0 quantity' });
+          continue;
+        }
+
         const sellerId = validSellerIds.has(Number(sale.seller_id)) ? Number(sale.seller_id) : req.user.id;
 
-        // Current price floors, to audit any line that came in under one. A
-        // device that has been offline may hold a floor the admin has since
-        // raised; that sale is still accepted, just flagged.
+        // Current price floors, to audit any line that came in under one.
         const productIds = items.map((i) => i.product_id).filter(Boolean);
         const floors = new Map();
         if (productIds.length) {
@@ -99,10 +129,14 @@ router.post('/sales', requireAuth, async (req, res) => {
           );
           floorRows.rows.forEach((r) => floors.set(r.id, r.min_price == null ? null : Number(r.min_price)));
         }
-        const lineTotal = items.reduce((sum, i) => sum + num(i.subtotal, num(i.unit_price) * num(i.quantity)), 0);
-        const subtotal = num(sale.subtotal, lineTotal);
-        const discount = num(sale.discount, 0);
-        const total = num(sale.total, subtotal - discount);
+
+        const lineTotal = items.reduce((sum, i) => sum + i.subtotal, 0);
+        const subtotal = clampMoney(sale.subtotal, lineTotal);
+        // Discount cannot exceed subtotal
+        const discount = Math.min(clampMoney(sale.discount, 0), subtotal);
+        const total = clampMoney(sale.total, Math.max(0, subtotal - discount));
+        const amountPaid = clampMoney(sale.amount_paid, total);
+        const paymentMethod = VALID_PAYMENT_METHODS.includes(sale.payment_method) ? sale.payment_method : 'cash';
 
         const saleInsert = await client.query(
           `INSERT INTO sales
@@ -117,8 +151,8 @@ router.post('/sales', requireAuth, async (req, res) => {
             subtotal,
             discount,
             total,
-            sale.payment_method || 'cash',
-            sale.amount_paid ?? total,
+            paymentMethod,
+            amountPaid,
             sale.created_at || new Date().toISOString(),
             sale.receipt_number || null,
             sale.device_id || null,
@@ -129,13 +163,8 @@ router.post('/sales', requireAuth, async (req, res) => {
         const saleId = saleInsert.rows[0].id;
 
         for (const item of items) {
-          const quantity = Math.abs(num(item.quantity, 0));
-          if (!quantity) continue;
-          const unitPrice = num(item.unit_price, 0);
-
           const floor = item.product_id ? (floors.get(Number(item.product_id)) ?? null) : null;
-          // A hair of tolerance so floating-point noise is not reported as fraud.
-          const belowFloor = floor != null && unitPrice < floor - 0.001;
+          const belowFloor = floor != null && item.unit_price < floor - 0.001;
 
           await client.query(
             `INSERT INTO sale_items
@@ -145,32 +174,24 @@ router.post('/sales', requireAuth, async (req, res) => {
             [
               saleId,
               item.product_id || null,
-              item.product_name,
-              item.category_name || null,
-              quantity,
-              unitPrice,
-              num(item.cost_price, 0),
-              num(item.subtotal, unitPrice * quantity),
+              text(item.product_name, 200) || 'Unknown item',
+              text(item.category_name, 100),
+              item.quantity,
+              item.unit_price,
+              item.cost_price,
+              item.subtotal,
               floor,
               belowFloor,
             ]
           );
 
-          if (belowFloor) {
-            console.warn(
-              `Sale ${sale.local_id}: "${item.product_name}" sold at ${unitPrice}, below the ${floor} floor`
-            );
-          }
-
           if (item.product_id) {
-            // The product may have been deactivated or deleted since the device
-            // last pulled the catalog — that must not fail an already-made sale.
             try {
               await applyStockMovement(client, {
                 productId: item.product_id,
                 storeId: req.user.store_id,
                 type: 'sale',
-                quantity: -quantity,
+                quantity: -item.quantity,
                 note: `Sale ${sale.receipt_number || `#${saleId}`}`,
                 userId: sellerId,
                 saleId,
@@ -192,14 +213,13 @@ router.post('/sales', requireAuth, async (req, res) => {
       } catch (err) {
         await client.query('ROLLBACK');
 
-        // Two devices (or two overlapping pushes) raced on the same sale. The
-        // unique index did its job — this is a success, not a failure.
         if (err.code === '23505') {
-          const existing = await client.query('SELECT id FROM sales WHERE local_id = $1', [sale.local_id]);
+          const existing = await client.query('SELECT id, receipt_number FROM sales WHERE local_id = $1', [sale.local_id]);
           results.push({
             local_id: sale.local_id,
             status: 'already_synced',
             server_id: existing.rows[0]?.id ?? null,
+            receipt_number: existing.rows[0]?.receipt_number ?? null,
           });
           continue;
         }
@@ -226,10 +246,6 @@ router.get('/catalog', requireAuth, async (req, res) => {
       [req.user.store_id]
     ),
     pool.query(`SELECT id, name FROM categories WHERE store_id = $1 ORDER BY name ASC`, [req.user.store_id]),
-    // Every column the login response returns, because the client caches this
-    // over the profile saved at sign-in. Drop one here and the device loses it
-    // 30 seconds after signing in — momo_number/om_number going missing takes
-    // the Mobile Money sheet down with them.
     pool.query(
       `SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url
        FROM stores WHERE id = $1`,

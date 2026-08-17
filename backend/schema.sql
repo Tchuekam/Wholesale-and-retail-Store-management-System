@@ -178,6 +178,8 @@ UPDATE sales SET subtotal = total WHERE subtotal IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_sales_store_date ON sales(store_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sales_seller ON sales(seller_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sales_store_seller ON sales(store_id, seller_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sales_store_payment ON sales(store_id, payment_method, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sales_receipt ON sales(store_id, receipt_number);
 
 CREATE TABLE IF NOT EXISTS sale_items (
@@ -227,6 +229,7 @@ ALTER TABLE stock_movements ADD CONSTRAINT stock_movements_type_check
 
 CREATE INDEX IF NOT EXISTS idx_stock_movements_store ON stock_movements(store_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_stock_movements_product ON stock_movements(product_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_stock_movements_store_prod ON stock_movements(store_id, product_id, created_at DESC);
 
 -- =============================================================================
 -- 2. SEED
