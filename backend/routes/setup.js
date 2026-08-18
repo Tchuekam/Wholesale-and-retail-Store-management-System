@@ -154,35 +154,45 @@ router.post('/init', async (req, res) => {
     );
     const owner = ownerRes.rows[0];
 
-    // 3. Create staff members if provided
-    if (Array.isArray(staff) && staff.length > 0) {
-      for (let i = 0; i < staff.length; i++) {
-        const member = staff[i];
-        if (!member?.name) continue;
+    // 3. Create staff members if provided or default presets
+    const defaultPresets = [
+      { name: 'Manager 1', email: 'manager1@store.com', role: 'manager', password: 'manager123', pin: '2221', max_discount_percent: 20 },
+      { name: 'Manager 2', email: 'manager2@store.com', role: 'manager', password: 'manager123', pin: '2222', max_discount_percent: 20 },
+      { name: 'Vendeur 1', email: 'vender1@store.com', role: 'seller', password: 'vender321', pin: '3211', max_discount_percent: 10 },
+      { name: 'Vendeur 2', email: 'vender2@store.com', role: 'seller', password: 'vender321', pin: '3212', max_discount_percent: 10 },
+      { name: 'Vendeur 3', email: 'vender3@store.com', role: 'seller', password: 'vender321', pin: '3213', max_discount_percent: 10 },
+      { name: 'Vendeur 4', email: 'vender4@store.com', role: 'seller', password: 'vender321', pin: '3214', max_discount_percent: 10 },
+      { name: 'Vendeur 5', email: 'vender5@store.com', role: 'seller', password: 'vender321', pin: '3215', max_discount_percent: 10 },
+    ];
 
-        const staffRole = member.role === 'manager' ? 'manager' : 'seller';
-        const staffEmail = member.email
-          ? String(member.email).trim().toLowerCase()
-          : `staff${i + 1}_${Date.now()}@store.local`;
+    const staffToCreate = (Array.isArray(staff) && staff.length > 0) ? staff : defaultPresets;
 
-        // If password is not provided for staff, generate a random hash, but set pin_hash
-        const staffPassword = member.password || Math.random().toString(36).slice(2) + 'Secret!';
-        const staffPasswordHash = await bcrypt.hash(String(staffPassword), 10);
-        const staffPinHash = member.pin ? await bcrypt.hash(String(member.pin), 10) : null;
-        const discount = Number(member.max_discount_percent) || (staffRole === 'manager' ? 20 : 5);
+    for (let i = 0; i < staffToCreate.length; i++) {
+      const member = staffToCreate[i];
+      if (!member?.name) continue;
 
-        await client.query(
-          `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, active)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, true)
-           ON CONFLICT (email) DO UPDATE SET
-             name = EXCLUDED.name,
-             pin_hash = EXCLUDED.pin_hash,
-             role = EXCLUDED.role,
-             max_discount_percent = EXCLUDED.max_discount_percent,
-             active = true`,
-          [storeId, String(member.name).trim(), staffEmail, staffPasswordHash, staffPinHash, staffRole, discount]
-        );
-      }
+      const staffRole = member.role === 'manager' ? 'manager' : 'seller';
+      const staffEmail = member.email
+        ? String(member.email).trim().toLowerCase()
+        : `staff${i + 1}_${Date.now()}@store.local`;
+
+      const staffPassword = member.password || (staffRole === 'manager' ? 'manager123' : 'vender321');
+      const staffPasswordHash = await bcrypt.hash(String(staffPassword), 10);
+      const staffPinHash = member.pin ? await bcrypt.hash(String(member.pin), 10) : null;
+      const discount = Number(member.max_discount_percent) || (staffRole === 'manager' ? 20 : 10);
+
+      await client.query(
+        `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, active)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, true)
+         ON CONFLICT (email) DO UPDATE SET
+           name = EXCLUDED.name,
+           password_hash = EXCLUDED.password_hash,
+           pin_hash = EXCLUDED.pin_hash,
+           role = EXCLUDED.role,
+           max_discount_percent = EXCLUDED.max_discount_percent,
+           active = true`,
+        [storeId, String(member.name).trim(), staffEmail, staffPasswordHash, staffPinHash, staffRole, discount]
+      );
     }
 
     await client.query('COMMIT');

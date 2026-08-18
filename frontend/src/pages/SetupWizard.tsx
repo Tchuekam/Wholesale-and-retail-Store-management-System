@@ -355,20 +355,39 @@ export default function SetupWizard() {
         {/* STEP 3: STAFF CASHIERS */}
         {step === 3 && (
           <div className="space-y-4 animate-scale-in">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div>
                 <h2 className="section-title text-lg">Add Cashiers & Staff</h2>
                 <p className="meta-label mt-0.5">
                   Set quick 4-digit PINs so sellers can sign in with 1 tap.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={addStaffRow}
-                className="btn-secondary text-xs"
-              >
-                <Plus size={13} /> Add Cashier
-              </button>
+              <div className="flex gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStaffList([
+                      { name: 'Manager 1', role: 'manager', pin: '2221' },
+                      { name: 'Manager 2', role: 'manager', pin: '2222' },
+                      { name: 'Vendeur 1', role: 'seller', pin: '3211' },
+                      { name: 'Vendeur 2', role: 'seller', pin: '3212' },
+                      { name: 'Vendeur 3', role: 'seller', pin: '3213' },
+                      { name: 'Vendeur 4', role: 'seller', pin: '3214' },
+                      { name: 'Vendeur 5', role: 'seller', pin: '3215' },
+                    ]);
+                  }}
+                  className="btn-secondary text-[11px] !py-1 !px-2.5 bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"
+                >
+                  <Sparkles size={12} className="inline mr-1" /> Preset (2 Mgr, 5 Sellers)
+                </button>
+                <button
+                  type="button"
+                  onClick={addStaffRow}
+                  className="btn-secondary text-xs"
+                >
+                  <Plus size={13} /> Add Cashier
+                </button>
+              </div>
             </div>
 
             <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">

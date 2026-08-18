@@ -14,6 +14,7 @@ import {
   RefreshCw,
   User,
   Smartphone,
+  KeyRound,
 } from 'lucide-react';
 import { useAuth, ApiError } from '../lib/auth';
 import { useT } from '../lib/i18n';
@@ -23,6 +24,7 @@ import { discoverLocalHubs, DiscoveredHub } from '../lib/discovery';
 import { setServerUrl, getSavedServerUrl, normalizeServerUrl, testServerUrl } from '../lib/serverUrl';
 import { PinPad } from '../components/PinPad';
 import { QRScannerModal } from '../components/QRScannerModal';
+import { EmergencyCredentialsModal } from '../components/EmergencyCredentialsModal';
 import { LanguageToggle } from '../components/LanguageCard';
 import { CanvasField } from '../components/ui/Surface';
 
@@ -44,6 +46,7 @@ export default function Login() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [emergencyModalOpen, setEmergencyModalOpen] = useState(false);
   const [discoveredHub, setDiscoveredHub] = useState<DiscoveredHub | null>(null);
   const [isDiscovering, setIsDiscovering] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -284,6 +287,15 @@ export default function Login() {
                 >
                   <QrCode size={14} /> {t('auth.scanQr')}
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setEmergencyModalOpen(true)}
+                  className="text-xs text-amber-700 dark:text-amber-400 bg-amber-500/10 hover:bg-amber-500/20 font-semibold py-1.5 px-3 rounded-full flex items-center justify-center gap-1.5 transition border border-amber-500/20 mt-1"
+                >
+                  <KeyRound size={13} />
+                  <span>Identifiants de secours (Emergency Access)</span>
+                </button>
               </div>
             )}
           </div>
@@ -436,6 +448,12 @@ export default function Login() {
         onSuccess={() => {
           fetchStaff();
         }}
+      />
+
+      {/* Emergency Credentials Modal */}
+      <EmergencyCredentialsModal
+        isOpen={emergencyModalOpen}
+        onClose={() => setEmergencyModalOpen(false)}
       />
     </CanvasField>
   );

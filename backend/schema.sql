@@ -452,9 +452,17 @@ INSERT INTO stores (id, name, currency) VALUES (1, 'My Supermarket', 'XAF')
 -- Keep the SERIAL in step with the explicit id above.
 SELECT setval('stores_id_seq', GREATEST((SELECT MAX(id) FROM stores), 1));
 
--- Default admin — password 'admin123'. CHANGE THIS IMMEDIATELY.
-INSERT INTO users (store_id, name, email, password_hash, role, max_discount_percent)
-VALUES (1, 'Admin', 'admin@store.com', '$2a$10$VXdqxqYHSJlERCi2D6w7uOBMNpyntocmdNUia/L87KJxAcVkk.Xfa', 'admin', 100)
+-- Default preset accounts: 1 Admin, 2 Managers, 5 Sellers
+INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent)
+VALUES 
+  (1, 'Admin Store', 'admin@store.com', '$2a$10$K/gAFa46jrhI0bQV5iwwU.HYeUBhct/5FRl5AfLThDJ0Q5/K.497y', '$2a$10$W9VhgbWsYMfboqbxvZz.9.0wLfyA4jJ4TFNAv0M.IukWA9dhEqaS6', 'admin', 100),
+  (1, 'Manager 1', 'manager1@store.com', '$2a$10$VmycC9mrsVyRbDxE6JEAx.Qud.WCOSLPNP0Ndoxyyv48zoXH4PYvy', '$2a$10$r2c7kiRZTT1oW0A9eS08T.qvrLtwiMVQgUh6w6DaPdaQ2jMyj6QNm', 'manager', 20),
+  (1, 'Manager 2', 'manager2@store.com', '$2a$10$VmycC9mrsVyRbDxE6JEAx.Qud.WCOSLPNP0Ndoxyyv48zoXH4PYvy', '$2a$10$LHzRw9PqFoYbKm3LAw6cf.ZB83oyMSYRPAIJgB64yMxifh6wGwzs6', 'manager', 20),
+  (1, 'Vendeur 1', 'vender1@store.com', '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG', '$2a$10$8Ld0WpedJW4SuMYv6d2tRuFp9NzbjQIy5r2o56MC1bVerKLA8lcNC', 'seller', 10),
+  (1, 'Vendeur 2', 'vender2@store.com', '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG', '$2a$10$P/enpvlqhsWF1Q2HKX2TeusJMSEqscmjMucKZMutmWrbUEGEzU8Ii', 'seller', 10),
+  (1, 'Vendeur 3', 'vender3@store.com', '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG', '$2a$10$.74vOUfwNnfNtSkuG8czu.KwhFEveAfgIh8WHmL7j4twM5M8oNj.K', 'seller', 10),
+  (1, 'Vendeur 4', 'vender4@store.com', '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG', '$2a$10$NglrMMG2EJ9q/FpvpVwC5ejnd3gklVixdY5xjpjt7JblFnYD20eEq', 'seller', 10),
+  (1, 'Vendeur 5', 'vender5@store.com', '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG', '$2a$10$HM.Qv1kTLUiEP51fEvzwTeLj0VYeDHMfNqaY.sHeZwM4Dmdbgqv76', 'seller', 10)
 ON CONFLICT (email) DO NOTHING;
 
 -- Admins are always allowed to discount, whatever the column defaulted to.

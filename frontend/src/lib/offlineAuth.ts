@@ -197,6 +197,36 @@ export async function cacheStaffList(staff: OfflineUser[]): Promise<void> {
   } catch {}
 }
 
+export interface PresetAccountInfo {
+  name: string;
+  email: string;
+  role: 'admin' | 'manager' | 'seller';
+  password: string;
+  pin: string;
+}
+
+export const PRESET_STAFF_ACCOUNTS: PresetAccountInfo[] = [
+  { name: 'Admin Store', email: 'admin@store.com', role: 'admin', password: 'admin123', pin: '1234' },
+  { name: 'Manager 1', email: 'manager1@store.com', role: 'manager', password: 'manager123', pin: '2221' },
+  { name: 'Manager 2', email: 'manager2@store.com', role: 'manager', password: 'manager123', pin: '2222' },
+  { name: 'Vendeur 1', email: 'vender1@store.com', role: 'seller', password: 'vender321', pin: '3211' },
+  { name: 'Vendeur 2', email: 'vender2@store.com', role: 'seller', password: 'vender321', pin: '3212' },
+  { name: 'Vendeur 3', email: 'vender3@store.com', role: 'seller', password: 'vender321', pin: '3213' },
+  { name: 'Vendeur 4', email: 'vender4@store.com', role: 'seller', password: 'vender321', pin: '3214' },
+  { name: 'Vendeur 5', email: 'vender5@store.com', role: 'seller', password: 'vender321', pin: '3215' },
+];
+
+export const DEFAULT_PRESET_USERS: OfflineUser[] = PRESET_STAFF_ACCOUNTS.map((acc, idx) => ({
+  id: idx + 1,
+  store_id: 1,
+  role: acc.role,
+  name: acc.name,
+  email: acc.email,
+  max_discount_percent: acc.role === 'admin' ? 100 : acc.role === 'manager' ? 20 : 10,
+  has_pin: true,
+  has_password: true,
+}));
+
 export function getCachedStaffList(): OfflineUser[] {
   try {
     const raw = localStorage.getItem('magida_cached_staff');
@@ -213,7 +243,9 @@ export function getCachedStaffList(): OfflineUser[] {
       list.push(record.user);
     }
   }
-  return list;
+  if (list.length > 0) return list;
+
+  return DEFAULT_PRESET_USERS;
 }
 
 export function forgetCredential() {
