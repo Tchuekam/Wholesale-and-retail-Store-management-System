@@ -99,23 +99,24 @@ async function request<T>(path: string, options: RequestInit & { timeout?: numbe
     parseFailed = true;
   }
 
+  // Our API only ever speaks JSON. A typed non-JSON body therefore means the
+  // request never reached the backend — the usual cause in production is a
+  // static host / SPA catch-all answering `/api/*` with its own HTML: a 200 +
+  // index.html for GET navigations, or a 404/405 HTML error page for POSTs.
+  // This must be treated as unreachable *before* the status check, so it covers
+  // error codes too. Otherwise a POST /auth/login that Netlify answers with a
+  // 404 HTML page is thrown as a normal 404 (offline=false) and the offline
+  // sign-in fallback never runs — the app looks broken even though it should
+  // just work locally. A genuinely empty body (204/empty 200, no content-type)
+  // is not caught here and still resolves to `null`, exactly as before.
+  if (parseFailed && contentType && !looksJson) {
+    if (res.status === 401 && token) authErrorHandler?.();
+    throw new ApiError('The store server is not reachable from this address.', 0, true);
+  }
+
   if (!res.ok) {
     if (res.status === 401 && token) authErrorHandler?.();
     throw new ApiError(body?.error || `Store request could not be completed (${res.status})`, res.status);
-  }
-
-  // A 200 that carries a non-JSON body did not come from our API. The usual cause
-  // in production is a static host or SPA catch-all answering `/api/*` with
-  // index.html (HTTP 200 + text/html) because no reverse proxy to the backend is
-  // configured. Returning that as a successful `null` is what made every screen
-  // that expects an array crash on `.filter` / `.map`. Treat it as unreachable so
-  // the caller's offline-first fallback takes over instead of the app crashing.
-  //
-  // A genuinely empty successful body has no content-type (or an empty one) and
-  // still resolves to `null`, exactly as before — only *typed* non-JSON payloads
-  // are rejected here.
-  if (parseFailed && contentType && !looksJson) {
-    throw new ApiError('The store server is not reachable from this address.', 0, true);
   }
 
   return body as T;

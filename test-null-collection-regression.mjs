@@ -39,10 +39,12 @@ function readSrc(rel) {
 console.log('[TEST 1/4] API classifies non-JSON 200 (SPA index.html) as unreachable...');
 
 function classify({ ok, status, contentType, parseFailed, body }) {
-  if (!ok) return { kind: 'http-error', status };
+  // A typed non-JSON body means we never reached the API — checked BEFORE the
+  // status check so it also covers error codes (e.g. a 404 HTML page for POSTs).
   if (parseFailed && contentType && !/\bapplication\/json\b/i.test(contentType)) {
     return { kind: 'unreachable' };
   }
+  if (!ok) return { kind: 'http-error', status };
   return { kind: 'ok', body };
 }
 
@@ -51,6 +53,14 @@ assert.strictEqual(
   classify({ ok: true, status: 200, contentType: 'text/html; charset=utf-8', parseFailed: true }).kind,
   'unreachable',
   'A 200 text/html body must be treated as unreachable, never returned as null'
+);
+// The POST variant: a static host answers POST /api/* with a 404 HTML page.
+// This must ALSO be unreachable, so offline sign-in falls back instead of
+// throwing a bare 404 the user can't act on.
+assert.strictEqual(
+  classify({ ok: false, status: 404, contentType: 'text/html; charset=utf-8', parseFailed: true }).kind,
+  'unreachable',
+  'A 404 HTML error page (static host, no /api backend) must be treated as unreachable'
 );
 // A real JSON array still passes through untouched.
 assert.deepStrictEqual(
@@ -64,11 +74,17 @@ assert.strictEqual(
   'ok',
   'A genuinely empty successful body must remain a (null) success, not an error'
 );
-// A non-200 keeps behaving as an HTTP error.
+// A real API error (JSON body) keeps behaving as an HTTP error.
 assert.strictEqual(
-  classify({ ok: false, status: 500, contentType: 'text/html', parseFailed: true }).kind,
+  classify({ ok: false, status: 500, contentType: 'application/json', parseFailed: false, body: { error: 'boom' } }).kind,
   'http-error',
-  'A non-2xx response must remain an HTTP error'
+  'A non-2xx JSON response from the real API must remain an HTTP error'
+);
+// An empty-body error (no content-type) also remains a plain HTTP error.
+assert.strictEqual(
+  classify({ ok: false, status: 404, contentType: '', parseFailed: true }).kind,
+  'http-error',
+  'A 404 with no body from the real API must remain an HTTP error, not unreachable'
 );
 console.log('✓ Non-JSON 200 responses are rejected instead of poisoning callers with null.\n');
 
