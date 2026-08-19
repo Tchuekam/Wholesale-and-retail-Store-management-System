@@ -204,8 +204,9 @@ router.get('/staff-list', async (req, res) => {
     if (!storeId) return res.json({ staff: [] });
 
     const { rows } = await pool.query(
-      `SELECT id, name, role, avatar_url, max_discount_percent,
-              (pin_hash IS NOT NULL) AS has_pin
+      `SELECT id, name, email, role, avatar_url, max_discount_percent,
+              (pin_hash IS NOT NULL) AS has_pin,
+              (password_hash IS NOT NULL AND NOT is_passwordless) AS has_password
        FROM users
        WHERE store_id = $1 AND active = true
        ORDER BY role = 'admin' DESC, role = 'manager' DESC, name ASC`,

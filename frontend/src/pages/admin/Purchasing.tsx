@@ -122,13 +122,13 @@ export default function Purchasing() {
     setLoading(true);
     try {
       const [s, o, sup] = await Promise.all([
-        api.get<Suggestions>('/purchasing/suggestions'),
-        api.get<Order[]>('/purchasing/orders'),
-        api.get<Supplier[]>('/purchasing/suppliers'),
+        api.get<Suggestions>('/purchasing/suggestions').catch(() => null),
+        api.get<Order[]>('/purchasing/orders').catch(() => []),
+        api.get<Supplier[]>('/purchasing/suppliers').catch(() => []),
       ]);
-      setSuggestions(s);
-      setOrders(o);
-      setSuppliers(sup);
+      setSuggestions(s || null);
+      setOrders(Array.isArray(o) ? o : []);
+      setSuppliers(Array.isArray(sup) ? sup : []);
     } catch (err: any) {
       toast.error(err?.message || t('purchasing.loadFailed'));
     } finally {
@@ -145,9 +145,9 @@ export default function Purchasing() {
   const createOrder = async (group: Group) => {
     setBusy(true);
     try {
-      const items = group.lines
+      const items = (group?.lines || [])
         .map((l) => ({ product_id: l.product_id, quantity: qtyFor(l), unit_cost: l.unit_cost }))
-        .filter((i) => i.quantity > 0);
+        .filter((i) => i && i.quantity > 0);
       if (items.length === 0) {
         toast.error(t('purchasing.nothingToOrder'));
         return;
@@ -219,12 +219,12 @@ export default function Purchasing() {
             </div>
           )}
 
-          {suggestions.groups.length === 0 ? (
+          {(suggestions?.groups || []).length === 0 ? (
             <div className="card">
               <EmptyState icon={PackageCheck} title={t('purchasing.allStocked')} body={t('purchasing.allStockedBody')} />
             </div>
           ) : (
-            suggestions.groups.map((group) => (
+            (suggestions?.groups || []).map((group) => (
               <div key={group.supplier_id ?? 'none'} className="card overflow-hidden">
                 <div className="flex items-center gap-2 px-4 py-3 border-b border-black/5">
                   <Building2 size={16} className="text-ink/40 shrink-0" />
@@ -234,7 +234,7 @@ export default function Purchasing() {
                     </div>
                     <div className="text-[11px] text-ink/40">
                       {t('purchasing.groupSummary', {
-                        count: group.lines.length,
+                        count: (group?.lines || []).length,
                         total: formatMoney(group.estimated_total),
                       })}
                     </div>
@@ -246,7 +246,7 @@ export default function Purchasing() {
                 </div>
 
                 <div className="divide-y divide-black/5">
-                  {group.lines.map((line) => (
+                  {(group?.lines || []).map((line) => (
                     <div key={line.product_id} className="flex items-center gap-3 px-4 py-2.5">
                       <div className="min-w-0 flex-1">
                         <div className="text-sm font-medium truncate">{line.name}</div>
@@ -283,15 +283,15 @@ export default function Purchasing() {
           )}
 
           {/* Dead stock — capital that should be freed, not ordered */}
-          {suggestions.dead_stock.length > 0 && (
+          {(suggestions?.dead_stock || []).length > 0 && (
             <div className="card overflow-hidden">
               <div className="flex items-center gap-2 px-4 py-3 border-b border-black/5">
                 <PackageX size={16} className="text-ink/40" />
                 <h2 className="font-display font-bold text-sm">{t('purchasing.deadStock')}</h2>
-                <span className="ml-auto text-xs text-ink/40">{formatMoney(suggestions.dead_stock_value)}</span>
+                <span className="ml-auto text-xs text-ink/40">{formatMoney(suggestions?.dead_stock_value || 0)}</span>
               </div>
               <div className="divide-y divide-black/5">
-                {suggestions.dead_stock.slice(0, 10).map((line) => (
+                {(suggestions?.dead_stock || []).slice(0, 10).map((line) => (
                   <div key={line.product_id} className="flex items-center gap-3 px-4 py-2.5">
                     <div className="min-w-0 flex-1">
                       <div className="text-sm font-medium truncate">{line.name}</div>
@@ -315,11 +315,11 @@ export default function Purchasing() {
       {/* ---------------- ORDERS ---------------- */}
       {!loading && tab === 'orders' && (
         <div className="card overflow-hidden">
-          {!orders || orders.length === 0 ? (
+          {(orders || []).length === 0 ? (
             <EmptyState icon={Truck} title={t('purchasing.noOrders')} body={t('purchasing.noOrdersBody')} />
           ) : (
             <div className="divide-y divide-black/5">
-              {orders.map((o) => (
+              {(orders || []).map((o) => (
                 <button
                   key={o.id}
                   onClick={() => openDetail(o.id)}

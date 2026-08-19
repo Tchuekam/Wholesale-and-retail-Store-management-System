@@ -181,20 +181,20 @@ export default function POS() {
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return list.filter((p) => {
-      if (!p.active) return false;
+    return (list || []).filter((p) => {
+      if (!p || !p.active) return false;
       if (activeCategory !== 'all' && p.category_id !== activeCategory) return false;
       if (!q) return true;
       return (
-        p.name.toLowerCase().includes(q) ||
+        (p.name || '').toLowerCase().includes(q) ||
         (p.sku ?? '').toLowerCase().includes(q) ||
         (p.barcode ?? '').toLowerCase().includes(q)
       );
     });
   }, [list, search, activeCategory]);
 
-  const subtotal = cart.reduce((s, l) => s + l.unit_price * l.quantity, 0);
-  const itemCount = cart.reduce((s, l) => s + l.quantity, 0);
+  const subtotal = (cart || []).reduce((s, l) => s + (l ? l.unit_price * l.quantity : 0), 0);
+  const itemCount = (cart || []).reduce((s, l) => s + (l ? l.quantity : 0), 0);
 
   const maxDiscountValue = (subtotal * maxDiscountPercent) / 100;
   const requestedDiscount = Math.max(0, Number(discountInput) || 0);
@@ -212,12 +212,13 @@ export default function POS() {
   const shortPaid = payment === 'cash' && amountPaid !== '' && Number(amountPaid) < total;
 
   function addToCart(p: Product) {
+    if (!p) return;
     if (p.stock_quantity <= 0) {
       flash(t('pos.outOfStockToast', { name: p.name }));
       return;
     }
     setCart((prev) => {
-      const existing = prev.find((l) => l.product_id === p.id);
+      const existing = (prev || []).find((l) => l && l.product_id === p.id);
       if (existing) {
         if (existing.quantity >= p.stock_quantity) {
           flash(t('pos.onlyLeft', { count: p.stock_quantity, unit: p.unit, name: p.name }));
@@ -225,11 +226,11 @@ export default function POS() {
         }
         // Only the quantity moves — re-scanning an item must not silently undo a
         // price the seller has already agreed with the customer.
-        return prev.map((l) => (l.product_id === p.id ? { ...l, quantity: l.quantity + 1 } : l));
+        return (prev || []).map((l) => (l && l.product_id === p.id ? { ...l, quantity: l.quantity + 1 } : l));
       }
       const shelf = Number(p.price) || 0;
       return [
-        ...prev,
+        ...(prev || []),
         {
           product_id: p.id,
           product_name: p.name,
@@ -248,13 +249,13 @@ export default function POS() {
 
   function changeQty(productId: number, delta: number) {
     setCart((prev) =>
-      prev
+      (prev || [])
         .map((l) =>
-          l.product_id === productId
+          l && l.product_id === productId
             ? { ...l, quantity: Math.min(l.max_stock, Math.max(0, l.quantity + delta)) }
             : l
         )
-        .filter((l) => l.quantity > 0)
+        .filter((l) => l && l.quantity > 0)
     );
   }
 
@@ -262,14 +263,14 @@ export default function POS() {
     const parsed = Math.floor(Number(value));
     if (!Number.isFinite(parsed)) return;
     setCart((prev) =>
-      prev
-        .map((l) => (l.product_id === productId ? { ...l, quantity: Math.min(l.max_stock, Math.max(0, parsed)) } : l))
-        .filter((l) => l.quantity > 0)
+      (prev || [])
+        .map((l) => (l && l.product_id === productId ? { ...l, quantity: Math.min(l.max_stock, Math.max(0, parsed)) } : l))
+        .filter((l) => l && l.quantity > 0)
     );
   }
 
   function removeLine(productId: number) {
-    setCart((prev) => prev.filter((l) => l.product_id !== productId));
+    setCart((prev) => (prev || []).filter((l) => l && l.product_id !== productId));
   }
 
   /* ---- Per-line price override ----
@@ -579,11 +580,12 @@ export default function POS() {
           the bottom while the basket scrolls underneath it. */}
       <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
         <div className="min-h-full flex flex-col">
-          {cart.length === 0 ? (
+          {(cart || []).length === 0 ? (
             <EmptyState icon={ShoppingCart} title={t('pos.cart')} body={t('pos.cartEmpty')} />
           ) : (
             <ul className="divide-y divide-royal-100/70">
-              {cart.map((l) => {
+              {(cart || []).map((l) => {
+                if (!l) return null;
                 const editing = priceEdit && priceEdit.product_id === l.product_id ? priceEdit : null;
                 const overridden = Math.abs(l.unit_price - l.list_price) > 0.001;
                 const raised = l.unit_price > l.list_price;
@@ -949,7 +951,7 @@ export default function POS() {
             )}
           </div>
 
-          {categories.length > 0 && (
+          {(categories || []).length > 0 && (
             <div className="flex gap-1.5 overflow-x-auto scrollbar-none -mx-3 px-3 sm:-mx-4 sm:px-4 pb-0.5">
               <button
                 onClick={() => setActiveCategory('all')}
@@ -957,7 +959,7 @@ export default function POS() {
               >
                 {t('common.all')}
               </button>
-              {categories.map((c) => (
+              {(categories || []).map((c) => (
                 <button
                   key={c.id}
                   onClick={() => setActiveCategory(c.id)}
@@ -973,9 +975,9 @@ export default function POS() {
         <div className="p-3 sm:p-4 pb-28 md:pb-6">
           {allProducts === undefined ? (
             <SkeletonTiles count={10} />
-          ) : list.length === 0 ? (
+          ) : (list || []).length === 0 ? (
             <EmptyState icon={PackageX} title={t('pos.noCatalogTitle')} body={t('pos.noCatalogBody')} />
-          ) : filtered.length === 0 ? (
+          ) : (filtered || []).length === 0 ? (
             <EmptyState
               icon={Search}
               title={t('pos.noMatch')}
@@ -998,8 +1000,8 @@ export default function POS() {
                docks and takes 380px out of the row. Counting viewport pixels
                instead gave a tablet 106px tiles while a phone got 170px. */
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2.5 sm:gap-3">
-              {filtered.map((p) => {
-                const inCart = cart.find((l) => l.product_id === p.id);
+              {(filtered || []).map((p) => {
+                const inCart = (cart || []).find((l) => l && l.product_id === p.id);
                 const outOfStock = p.stock_quantity <= 0;
                 const lowStock = !outOfStock && p.stock_quantity <= p.low_stock_threshold;
                 return (

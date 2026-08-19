@@ -195,6 +195,22 @@ function AdminAccountSection({
       setShowPasswordModal(false);
       toast.success(t('settings.passwordSaved'));
     } catch (err: any) {
+      const unreachable = err?.name === 'ApiError' && (err?.offline || !err?.status);
+      if (unreachable) {
+        try {
+          const { rememberCredential } = await import('../../lib/offlineAuth');
+          const token = localStorage.getItem('auth_token') || `offline_jwt_${btoa(JSON.stringify({ id: user?.id || 1, role: user?.role || 'admin', email: user?.email || 'admin@store.local', offline: true }))}`;
+          const updatedUser = { ...(user || {}), has_password: true };
+          await rememberCredential(user?.email || 'admin@store.local', newPassword, token, updatedUser, false);
+          localStorage.setItem('auth_user', JSON.stringify(updatedUser));
+          setCurrentPassword('');
+          setNewPassword('');
+          setRepeatPassword('');
+          setShowPasswordModal(false);
+          toast.success(t('settings.passwordSaved'));
+          return;
+        } catch {}
+      }
       toast.error(err.message || 'Erreur lors de la mise à jour du mot de passe.');
     } finally {
       setChangingPassword(false);
@@ -215,6 +231,22 @@ function AdminAccountSection({
       setCustomPin('');
       toast.success(t('settings.pinSaved'));
     } catch (err: any) {
+      const unreachable = err?.name === 'ApiError' && (err?.offline || !err?.status);
+      if (unreachable) {
+        try {
+          const { rememberCredential } = await import('../../lib/offlineAuth');
+          const token = localStorage.getItem('auth_token') || `offline_jwt_${btoa(JSON.stringify({ id: user?.id || 1, role: user?.role || 'admin', email: user?.email || 'admin@store.local', offline: true }))}`;
+          const updatedUser = { ...(user || {}), has_pin: Boolean(customPin.trim()) };
+          if (customPin.trim()) {
+            await rememberCredential(user?.email || 'admin@store.local', customPin.trim(), token, updatedUser, true);
+          }
+          localStorage.setItem('auth_user', JSON.stringify(updatedUser));
+          setShowPinModal(false);
+          setCustomPin('');
+          toast.success(t('settings.pinSaved'));
+          return;
+        } catch {}
+      }
       toast.error(err.message || 'Erreur lors de la mise à jour du PIN.');
     } finally {
       setSavingPin(false);

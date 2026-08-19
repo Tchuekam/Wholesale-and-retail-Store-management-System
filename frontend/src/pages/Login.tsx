@@ -332,23 +332,19 @@ export default function Login() {
               error={error}
             />
 
-            {/* An owner/manager may have set a password as well as (or instead of)
-                a PIN. Give them a way off the PIN pad to sign in with it, rather
-                than getting stuck typing a password the PIN check will reject. */}
-            {selectedStaff.role !== 'seller' && (
-              <button
-                type="button"
-                onClick={() => {
-                  setEmail(selectedStaff.email);
-                  setPassword('');
-                  setError(null);
-                  setMode('password');
-                }}
-                className="w-full mt-3 text-xs text-stone-500 font-semibold py-1.5 flex items-center justify-center gap-1.5 hover:text-stone-800 dark:hover:text-stone-200"
-              >
-                <Lock size={13} /> {t('auth.signInWithPassword')}
-              </button>
-            )}
+            {/* Give all users an easy way to switch from PIN pad to password sign-in */}
+            <button
+              type="button"
+              onClick={() => {
+                setEmail(selectedStaff.email || '');
+                setPassword('');
+                setError(null);
+                setMode('password');
+              }}
+              className="w-full mt-3 text-xs text-stone-500 font-semibold py-1.5 flex items-center justify-center gap-1.5 hover:text-stone-800 dark:hover:text-stone-200"
+            >
+              <Lock size={13} /> {t('auth.signInWithPassword')}
+            </button>
           </div>
         )}
 

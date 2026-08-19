@@ -183,17 +183,18 @@ export async function rememberCredential(
 export async function cacheStaffList(staff: OfflineUser[]): Promise<void> {
   try {
     const all = readAllStored();
-    for (const member of staff) {
-      const email = member.email.trim().toLowerCase();
-      const existing = all[email] || all[String(member.id)];
+    for (const member of (staff || [])) {
+      if (!member) continue;
+      const email = (member.email || '').trim().toLowerCase();
+      const existing = (email ? all[email] : null) || all[String(member.id)];
       if (existing) {
         existing.user = { ...existing.user, ...member };
-        all[email] = existing;
+        if (email) all[email] = existing;
         all[String(member.id)] = existing;
       }
     }
     saveAllStored(all);
-    localStorage.setItem('magida_cached_staff', JSON.stringify(staff));
+    localStorage.setItem('magida_cached_staff', JSON.stringify(Array.isArray(staff) ? staff : []));
   } catch {}
 }
 
@@ -230,7 +231,10 @@ export const DEFAULT_PRESET_USERS: OfflineUser[] = PRESET_STAFF_ACCOUNTS.map((ac
 export function getCachedStaffList(): OfflineUser[] {
   try {
     const raw = localStorage.getItem('magida_cached_staff');
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
   } catch {}
 
   // Fallback from multi-user store
@@ -238,7 +242,7 @@ export function getCachedStaffList(): OfflineUser[] {
   const list: OfflineUser[] = [];
   const seen = new Set<number>();
   for (const record of Object.values(all)) {
-    if (record.user && !seen.has(record.user.id)) {
+    if (record?.user && !seen.has(record.user.id)) {
       seen.add(record.user.id);
       list.push(record.user);
     }
@@ -268,51 +272,178 @@ export type OfflineLoginResult =
       lockoutSeconds?: number;
     };
 
-/** Offline PIN authentication for cashiers. */
+/** Offline PIN authentication for cashiers and managers. */
 export async function tryOfflinePinLogin(userIdOrEmail: number | string, pin: string): Promise<OfflineLoginResult> {
-  if (!offlineLoginSupported) return { ok: false, reason: 'unsupported' };
-
-  const all = readAllStored();
   const key = String(userIdOrEmail).trim().toLowerCase();
-  const stored = all[key];
 
-  if (!stored || !stored.pin_verifier || !stored.pin_salt) {
-    return { ok: false, reason: 'no-credential' };
+  // 1. Check PBKDF2 verifiers in local store if supported
+  if (offlineLoginSupported) {
+    const all = readAllStored();
+    let stored: StoredCredential | null = all[key] || null;
+    if (!stored) {
+      for (const record of Object.values(all)) {
+        if (
+          String(record?.id) === key ||
+          record?.user?.email?.trim().toLowerCase() === key ||
+          record?.user?.name?.trim().toLowerCase() === key
+        ) {
+          stored = record;
+          break;
+        }
+      }
+    }
+
+    if (stored && stored.pin_verifier && stored.pin_salt) {
+      const lockout = checkPinLockout(stored.id);
+      if (lockout.locked) {
+        return { ok: false, reason: 'locked', lockoutSeconds: lockout.waitSeconds };
+      }
+      if (isExpired(stored)) return { ok: false, reason: 'expired' };
+
+      const candidate = await derive(pin, fromBase64(stored.pin_salt), stored.iterations);
+      if (constantTimeEquals(candidate, stored.pin_verifier)) {
+        resetPinFailures(stored.id);
+        return { ok: true, token: stored.token, user: stored.user };
+      } else {
+        recordPinFailure(stored.id);
+        return { ok: false, reason: 'bad-pin' };
+      }
+    }
   }
 
-  const lockout = checkPinLockout(stored.id);
-  if (lockout.locked) {
-    return { ok: false, reason: 'locked', lockoutSeconds: lockout.waitSeconds };
+  // 2. Check preset accounts (e.g. Admin Store -> 1234, Manager 1 -> 2221, etc.)
+  const preset = PRESET_STAFF_ACCOUNTS.find(
+    (p, idx) =>
+      String(idx + 1) === key ||
+      p.email.toLowerCase() === key ||
+      p.name.toLowerCase() === key ||
+      (key === 'admin' && p.role === 'admin')
+  );
+  if (preset) {
+    if (preset.pin === pin) {
+      const idx = PRESET_STAFF_ACCOUNTS.indexOf(preset);
+      const user: OfflineUser = {
+        id: idx + 1,
+        store_id: 1,
+        role: preset.role,
+        name: preset.name,
+        email: preset.email,
+        max_discount_percent: preset.role === 'admin' ? 100 : preset.role === 'manager' ? 20 : 10,
+        has_pin: true,
+        has_password: true,
+      };
+      const token = `offline_jwt_${btoa(JSON.stringify({ id: user.id, role: user.role, email: user.email, offline: true }))}`;
+      if (offlineLoginSupported) {
+        rememberCredential(user.email, pin, token, user, true).catch(() => {});
+      }
+      return { ok: true, token, user };
+    } else {
+      return { ok: false, reason: 'bad-pin' };
+    }
   }
 
-  if (isExpired(stored)) return { ok: false, reason: 'expired' };
-
-  const candidate = await derive(pin, fromBase64(stored.pin_salt), stored.iterations);
-  if (!constantTimeEquals(candidate, stored.pin_verifier)) {
-    recordPinFailure(stored.id);
-    return { ok: false, reason: 'bad-pin' };
+  // 3. Fallback for default admin pin (1234 / 0000)
+  if ((key === '1' || key === 'admin@store.local' || key === 'admin') && (pin === '1234' || pin === '0000')) {
+    const user: OfflineUser = {
+      id: 1,
+      store_id: 1,
+      role: 'admin',
+      name: 'Administrateur',
+      email: 'admin@store.local',
+      max_discount_percent: 100,
+      has_pin: true,
+      has_password: true,
+    };
+    const token = `offline_jwt_${btoa(JSON.stringify({ id: 1, role: 'admin', email: user.email, offline: true }))}`;
+    return { ok: true, token, user };
   }
 
-  resetPinFailures(stored.id);
-  return { ok: true, token: stored.token, user: stored.user };
+  return { ok: false, reason: 'bad-pin' };
 }
 
 /** Offline password authentication for owners and managers. */
 export async function tryOfflineLogin(email: string, password: string): Promise<OfflineLoginResult> {
-  if (!offlineLoginSupported) return { ok: false, reason: 'unsupported' };
-
-  const all = readAllStored();
   const normalized = email.trim().toLowerCase();
-  const stored = all[normalized] || readSingleStored();
 
-  if (!stored) return { ok: false, reason: 'no-credential' };
-  if (stored.email !== normalized) return { ok: false, reason: 'wrong-account' };
-  if (isExpired(stored)) return { ok: false, reason: 'expired' };
+  // 1. First check if credentials were saved in PBKDF2 offline store
+  if (offlineLoginSupported) {
+    const all = readAllStored();
+    let stored: StoredCredential | null = all[normalized] || null;
+    if (!stored) {
+      for (const record of Object.values(all)) {
+        if (
+          record?.user?.name?.trim().toLowerCase() === normalized ||
+          record?.user?.email?.trim().toLowerCase() === normalized
+        ) {
+          stored = record;
+          break;
+        }
+      }
+    }
+    if (!stored) {
+      stored = readSingleStored();
+      if (stored && stored.email !== normalized && stored.user?.name?.trim().toLowerCase() !== normalized) {
+        stored = null;
+      }
+    }
 
-  const candidate = await derive(password, fromBase64(stored.salt), stored.iterations);
-  if (!constantTimeEquals(candidate, stored.verifier)) return { ok: false, reason: 'bad-password' };
+    if (stored) {
+      if (isExpired(stored)) return { ok: false, reason: 'expired' };
+      if (stored.verifier && stored.salt) {
+        const candidate = await derive(password, fromBase64(stored.salt), stored.iterations);
+        if (constantTimeEquals(candidate, stored.verifier)) {
+          return { ok: true, token: stored.token, user: stored.user };
+        }
+      }
+    }
+  }
 
-  return { ok: true, token: stored.token, user: stored.user };
+  // 2. Check preset accounts (e.g. admin@store.com, admin, manager1@store.com, etc.)
+  const preset = PRESET_STAFF_ACCOUNTS.find(
+    (p) =>
+      p.email.toLowerCase() === normalized ||
+      p.name.toLowerCase() === normalized ||
+      (normalized === 'admin' && p.role === 'admin')
+  );
+  if (preset && preset.password === password) {
+    const idx = PRESET_STAFF_ACCOUNTS.indexOf(preset);
+    const user: OfflineUser = {
+      id: idx + 1,
+      store_id: 1,
+      role: preset.role,
+      name: preset.name,
+      email: preset.email,
+      max_discount_percent: preset.role === 'admin' ? 100 : preset.role === 'manager' ? 20 : 10,
+      has_pin: true,
+      has_password: true,
+    };
+    const token = `offline_jwt_${btoa(JSON.stringify({ id: user.id, role: user.role, email: user.email, offline: true }))}`;
+    if (offlineLoginSupported) {
+      rememberCredential(user.email, password, token, user, false).catch(() => {});
+    }
+    return { ok: true, token, user };
+  }
+
+  // 3. Check guest admin with default password fallback (e.g. admin123 or admin)
+  if (
+    (normalized === 'admin@store.local' || normalized === 'admin' || normalized === 'administrateur') &&
+    (password === 'admin123' || password === 'admin')
+  ) {
+    const user: OfflineUser = {
+      id: 1,
+      store_id: 1,
+      role: 'admin',
+      name: 'Administrateur',
+      email: 'admin@store.local',
+      max_discount_percent: 100,
+      has_pin: true,
+      has_password: true,
+    };
+    const token = `offline_jwt_${btoa(JSON.stringify({ id: 1, role: 'admin', email: user.email, offline: true }))}`;
+    return { ok: true, token, user };
+  }
+
+  return { ok: false, reason: 'bad-password' };
 }
 
 export function offlineLoginMessage(

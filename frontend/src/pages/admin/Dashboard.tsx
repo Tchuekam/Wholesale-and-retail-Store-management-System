@@ -47,7 +47,15 @@ export default function Dashboard() {
     if (isRefresh) setRefreshing(true);
     setError(null);
     try {
-      setData(await api.get<DashboardData>('/reports/dashboard', { timeout: 4000 }));
+      const res = await api.get<DashboardData>('/reports/dashboard', { timeout: 4000 });
+      setData({
+        ...res,
+        low_stock: Array.isArray(res?.low_stock) ? res.low_stock : [],
+        top_products_today: Array.isArray(res?.top_products_today) ? res.top_products_today : [],
+        recent_sales: Array.isArray(res?.recent_sales) ? res.recent_sales : [],
+        by_seller_today: Array.isArray(res?.by_seller_today) ? res.by_seller_today : [],
+        payment_methods_today: Array.isArray(res?.payment_methods_today) ? res.payment_methods_today : [],
+      });
     } catch {
       // Offline fallback: calculate live metrics directly from local Dexie database
       try {
@@ -57,23 +65,23 @@ export default function Dashboard() {
           today_sales_count: off.todaySalesCount,
           today_discount: 0,
           today_profit: off.todayProfit,
-          today_units_sold: off.topSellingProducts.reduce((acc, p) => acc + p.quantity, 0),
+          today_units_sold: (off.topSellingProducts || []).reduce((acc, p) => acc + (p?.quantity || 0), 0),
           inventory_cost_value: 0,
           inventory_retail_value: 0,
           product_count: off.totalProductsCount,
           low_stock: [],
-          top_products_today: off.topSellingProducts.map((p) => ({
+          top_products_today: (off.topSellingProducts || []).map((p) => ({
             product_name: p.name,
             units_sold: String(p.quantity),
             revenue: String(p.revenue),
           })),
           by_seller_today: [],
-          payment_methods_today: Object.entries(off.salesByPayment).map(([method, rev]) => ({
+          payment_methods_today: Object.entries(off.salesByPayment || {}).map(([method, rev]) => ({
             payment_method: method,
             sales_count: '1',
             revenue: String(rev),
           })),
-          recent_sales: off.recentSales.map((s) => ({
+          recent_sales: (off.recentSales || []).map((s) => ({
             id: s.local_id,
             receipt_number: s.receipt_number || 'Receipt',
             total: String(s.total),
@@ -307,15 +315,15 @@ export default function Dashboard() {
           title={t('dash.lowStock')}
           icon={<AlertTriangle size={17} className="text-amber-500" />}
           action={
-            data.low_stock.length > 0 ? (
+            (data.low_stock || []).length > 0 ? (
               <Link to="/admin/inventory" className="text-xs font-semibold text-stone-500 hover:text-stone-900 dark:hover:text-stone-100">
                 {t('common.viewAll')}
               </Link>
             ) : null
           }
-          empty={data.low_stock.length === 0 ? t('dash.nothingLow') : null}
+          empty={(data.low_stock || []).length === 0 ? t('dash.nothingLow') : null}
         >
-          {data.low_stock.slice(0, 6).map((p) => {
+          {(data.low_stock || []).slice(0, 6).map((p) => {
             const qty = Number(p.stock_quantity);
             const isZero = qty <= 0;
             return (
@@ -336,9 +344,9 @@ export default function Dashboard() {
         <Panel
           title={t('dash.topProducts')}
           icon={<TrendingUp size={17} className="text-stone-400" />}
-          empty={data.top_products_today.length === 0 ? t('dash.noSalesToday') : null}
+          empty={(data.top_products_today || []).length === 0 ? t('dash.noSalesToday') : null}
         >
-          {data.top_products_today.slice(0, 6).map((p, i) => (
+          {(data.top_products_today || []).slice(0, 6).map((p, i) => (
             <div key={i} className="inset-well p-3 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="w-5 h-5 rounded-full bg-stone-200 dark:bg-stone-800 text-[10px] font-bold text-stone-600 dark:text-stone-300 flex items-center justify-center shrink-0">
@@ -369,11 +377,11 @@ export default function Dashboard() {
           </Link>
         </div>
 
-        {data.recent_sales.length === 0 ? (
+        {(data.recent_sales || []).length === 0 ? (
           <p className="text-xs text-stone-400 py-6 text-center">{t('dash.noSales')}</p>
         ) : (
           <div className="space-y-2">
-            {data.recent_sales.slice(0, 8).map((s) => (
+            {(data.recent_sales || []).slice(0, 8).map((s) => (
               <Link
                 key={s.id}
                 to={`/admin/sales?open=${s.id}`}

@@ -103,6 +103,14 @@ if (!fs.existsSync(giantEmpireDir)) {
   const parts = version.split('.').map((n) => parseInt(n, 10) || 0);
   const versionCode = parts[0] * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0);
 
+  const versionNotes = {
+    '1.3.0': 'MAGIDA v1.3.0 — Added pre-configured emergency login accounts (1 Admin, 2 Managers, 5 Sellers), emergency credentials cheat-sheet modal on lock screen, and enhanced zero-friction offline PIN auth.',
+    '1.2.0': 'MAGIDA v1.2.0 — Zero-friction setup wizard, local network discovery & DHCP auto-healing, and QR device pairing.',
+    '1.1.0': 'MAGIDA v1.1.0 — Tactile UI, intelligence copilot, offline-first sync, and forensic hardening.',
+  };
+
+  const notes = versionNotes[version] || `MAGIDA v${version} — Offline-first retail ERP & POS with AI copilot.`;
+
   const manifest = {
     versionName: version,
     versionCode,
@@ -111,7 +119,7 @@ if (!fs.existsSync(giantEmpireDir)) {
     bytes,
     sha256,
     minAndroid: '5.1',
-    notes: `MAGIDA v${version} — tactile UI, full intelligence copilot, offline-first sync, and forensic hardening.`,
+    notes,
     releasedAt: new Date().toISOString(),
   };
 

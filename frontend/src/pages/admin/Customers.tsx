@@ -98,15 +98,16 @@ export default function Customers() {
         api.get<{ customers: Customer[]; counts: Record<string, number> }>(`/customers?${qs}`, { timeout: 4000 }),
         api.get<Summary>('/customers/summary', { timeout: 4000 }),
       ]);
-      setCustomers(list.customers);
-      setCounts(list.counts);
-      setSummary(sum);
+      setCustomers(Array.isArray(list?.customers) ? list.customers : []);
+      setCounts(list?.counts || {});
+      setSummary(sum || null);
     } catch {
       // Offline fallback
       try {
         const local = await getOfflineCustomers();
         const q = query.trim().toLowerCase();
-        const filtered = local.filter((c) => {
+        const filtered = (local || []).filter((c) => {
+          if (!c) return false;
           if (!q) return true;
           return (c.name || '').toLowerCase().includes(q) || (c.phone || '').includes(q);
         });
@@ -127,20 +128,22 @@ export default function Customers() {
         }));
 
         setCustomers(formatted);
-        setCounts({ all: formatted.length, active: formatted.length, vip: formatted.filter((c) => c.is_vip).length });
+        setCounts({ all: formatted.length, active: formatted.length, vip: formatted.filter((c) => c && c.is_vip).length });
         setSummary({
           total: formatted.length,
           active: formatted.length,
           at_risk: 0,
           lost: 0,
-          vip: formatted.filter((c) => c.is_vip).length,
+          vip: formatted.filter((c) => c && c.is_vip).length,
           at_risk_vip: 0,
           at_risk_value: 0,
-          lifetime_value: formatted.reduce((acc, c) => acc + c.total_spent, 0),
-          average_basket: formatted.length ? Math.round(formatted.reduce((acc, c) => acc + c.total_spent, 0) / formatted.length) : 0,
+          lifetime_value: formatted.reduce((acc, c) => acc + (c.total_spent || 0), 0),
+          average_basket: formatted.length ? Math.round(formatted.reduce((acc, c) => acc + (c.total_spent || 0), 0) / formatted.length) : 0,
         });
-      } catch (err: any) {
-        toast.error(err?.message || t('customers.loadFailed'));
+      } catch {
+        setCustomers([]);
+        setCounts({});
+        setSummary(null);
       }
     } finally {
       setLoading(false);

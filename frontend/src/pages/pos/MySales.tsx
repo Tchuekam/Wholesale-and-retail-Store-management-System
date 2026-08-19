@@ -76,19 +76,19 @@ export default function MySales() {
   const sales = useLiveQuery(
     async () => {
       const all = await db.salesQueue.orderBy('created_at').reverse().toArray();
-      return user ? all.filter((s) => s.seller_id === user.id) : all;
+      return user ? (all || []).filter((s) => s && s.seller_id === user.id) : (all || []);
     },
     [user?.id]
   );
 
   const loading = sales === undefined;
   const today = new Date().toDateString();
-  const todaySales = (sales ?? []).filter((s) => new Date(s.created_at).toDateString() === today);
-  const totalToday = todaySales.reduce((sum, s) => sum + s.total, 0);
-  const pendingToday = todaySales.filter((s) => s.status === 'pending').length;
+  const todaySales = (sales ?? []).filter((s) => s && s.created_at && new Date(s.created_at).toDateString() === today);
+  const totalToday = todaySales.reduce((sum, s) => sum + (Number(s?.total) || 0), 0);
+  const pendingToday = todaySales.filter((s) => s && s.status === 'pending').length;
   // Units, not lines — a seller counts what left the shelf, and weighed goods
   // can be fractional.
-  const itemsToday = todaySales.reduce((n, s) => n + s.items.reduce((q, i) => q + i.quantity, 0), 0);
+  const itemsToday = todaySales.reduce((n, s) => n + (s?.items || []).reduce((q, i) => q + (Number(i?.quantity) || 0), 0), 0);
 
   return (
     <div className="h-full overflow-y-auto overscroll-contain bg-canvas">

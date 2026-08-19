@@ -57,7 +57,7 @@ export function MagidaBrain() {
     const load = () =>
       api
         .get<{ insights: Insight[] }>('/reports/insights')
-        .then((d) => alive && (setInsights(d.insights), setFailed(false)))
+        .then((d) => alive && (setInsights(Array.isArray(d?.insights) ? d.insights : []), setFailed(false)))
         .catch(() => alive && setFailed(true));
     load();
     const timer = setInterval(load, 60_000);

@@ -87,9 +87,9 @@ export default function SalesHistory() {
       const res = await api.get<{ sales: SaleRow[]; total: number; revenue: number }>(
         `/reports/sales/list?${search}`
       );
-      setSales(res.sales);
-      setTotal(res.total);
-      setRevenue(res.revenue);
+      setSales(Array.isArray(res?.sales) ? res.sales : []);
+      setTotal(res?.total || 0);
+      setRevenue(res?.revenue || 0);
     } catch (err: any) {
       setError(err.message || 'Could not load sales');
     } finally {
@@ -104,7 +104,7 @@ export default function SalesHistory() {
   useEffect(() => {
     api
       .get<Staff[]>('/auth/sellers')
-      .then(setStaff)
+      .then((s) => setStaff(Array.isArray(s) ? s : []))
       .catch(() => setStaff([]));
   }, []);
 
@@ -202,7 +202,7 @@ export default function SalesHistory() {
               }}
             >
               <option value="">All sellers</option>
-              {staff.map((s) => (
+              {(staff || []).map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
                 </option>
@@ -236,7 +236,7 @@ export default function SalesHistory() {
             Retry
           </button>
         </div>
-      ) : sales.length === 0 ? (
+      ) : (sales || []).length === 0 ? (
         <div className="card p-10 text-center flex flex-col items-center gap-2">
           <ReceiptText size={28} className="text-ink/20" />
           <div className="font-semibold text-sm">No sales found</div>
@@ -252,7 +252,7 @@ export default function SalesHistory() {
       ) : (
         <>
           <div className="card divide-y divide-black/5">
-            {sales.map((s) => (
+            {(sales || []).map((s) => (
               <button
                 key={s.id}
                 onClick={() => openSale(s.id)}
@@ -316,7 +316,7 @@ function SaleDetailModal({ sale, onClose }: { sale: SaleDetail; onClose: () => v
     seller_name: sale.seller_name,
     customer_name: sale.customer_name || undefined,
     customer_phone: sale.customer_phone || undefined,
-    items: sale.items.map((i) => ({
+    items: (sale?.items || []).map((i) => ({
       product_name: i.product_name,
       quantity: Number(i.quantity),
       unit_price: Number(i.unit_price),
@@ -363,7 +363,7 @@ function SaleDetailModal({ sale, onClose }: { sale: SaleDetail; onClose: () => v
           <div>
             <div className="label">Items</div>
             <div className="divide-y divide-black/5 border-y border-black/5">
-              {sale.items.map((item, i) => (
+              {(sale?.items || []).map((item, i) => (
                 <div key={i} className="flex justify-between gap-3 py-2.5 text-sm">
                   <div className="min-w-0">
                     <div className="truncate">{item.product_name}</div>

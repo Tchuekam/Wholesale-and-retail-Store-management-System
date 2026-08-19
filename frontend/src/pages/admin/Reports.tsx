@@ -228,7 +228,7 @@ export default function Reports() {
                 ]}
               />
             </div>
-            {summary.series.length === 0 ? (
+            {(summary?.series || []).length === 0 ? (
               <EmptyBlock icon={BarChart3} message="No sales in this period." />
             ) : (
               <>
@@ -257,7 +257,7 @@ export default function Reports() {
             <div className="card mt-3 overflow-hidden">
               {tab === 'product' && (
                 <RankedList
-                  rows={breakdown.by_product.map((p) => ({
+                  rows={(breakdown?.by_product || []).map((p) => ({
                     key: p.product_name,
                     title: p.product_name,
                     subtitle: `${formatNumber(p.units_sold)} sold · profit ${formatMoney(p.profit)}`,
@@ -268,7 +268,7 @@ export default function Reports() {
               )}
               {tab === 'category' && (
                 <RankedList
-                  rows={breakdown.by_category.map((c) => ({
+                  rows={(breakdown?.by_category || []).map((c) => ({
                     key: c.category_name,
                     title: c.category_name,
                     subtitle: `${formatNumber(c.units_sold)} items sold`,
@@ -279,7 +279,7 @@ export default function Reports() {
               )}
               {tab === 'seller' && (
                 <RankedList
-                  rows={breakdown.by_seller.map((s) => ({
+                  rows={(breakdown?.by_seller || []).map((s) => ({
                     key: String(s.seller_id),
                     title: s.seller_name,
                     subtitle: `${s.sales_count} sales${
@@ -292,7 +292,7 @@ export default function Reports() {
               )}
               {tab === 'payment' && (
                 <RankedList
-                  rows={breakdown.by_payment_method.map((p) => ({
+                  rows={(breakdown?.by_payment_method || []).map((p) => ({
                     key: p.payment_method,
                     title: paymentLabel(p.payment_method, t),
                     subtitle: `${p.sales_count} transactions`,
