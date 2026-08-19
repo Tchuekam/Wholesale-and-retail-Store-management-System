@@ -72,7 +72,7 @@ export default function Inventory() {
         api.get<ProductRow[]>('/products', { timeout: 4000 }),
       ]);
       setSummary(s);
-      setProducts(p);
+      setProducts(Array.isArray(p) ? p : []);
     } catch {
       // Fallback to offline products
       try {

@@ -56,7 +56,7 @@ export default function ConnectionCenter() {
         api.get<DeviceItem[]>('/devices'),
         api.get<any>('/discovery/info').catch(() => null),
       ]);
-      setDevices(devList);
+      setDevices(Array.isArray(devList) ? devList : []);
       setDiscoveryInfo(disc);
     } catch (err: any) {
       toast.error(err?.message || 'Could not load devices');

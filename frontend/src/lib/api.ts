@@ -87,17 +87,37 @@ async function request<T>(path: string, options: RequestInit & { timeout?: numbe
     clearTimeout(timer);
   }
 
+  const contentType = res.headers.get('content-type') || '';
+  const looksJson = /\bapplication\/json\b/i.test(contentType);
+
   let body: any = null;
+  let parseFailed = false;
   try {
     body = await res.json();
   } catch {
-    // Some responses legitimately have no body.
+    // Either a legitimately empty body (204, empty 200) or a non-JSON payload.
+    parseFailed = true;
   }
 
   if (!res.ok) {
     if (res.status === 401 && token) authErrorHandler?.();
     throw new ApiError(body?.error || `Store request could not be completed (${res.status})`, res.status);
   }
+
+  // A 200 that carries a non-JSON body did not come from our API. The usual cause
+  // in production is a static host or SPA catch-all answering `/api/*` with
+  // index.html (HTTP 200 + text/html) because no reverse proxy to the backend is
+  // configured. Returning that as a successful `null` is what made every screen
+  // that expects an array crash on `.filter` / `.map`. Treat it as unreachable so
+  // the caller's offline-first fallback takes over instead of the app crashing.
+  //
+  // A genuinely empty successful body has no content-type (or an empty one) and
+  // still resolves to `null`, exactly as before — only *typed* non-JSON payloads
+  // are rejected here.
+  if (parseFailed && contentType && !looksJson) {
+    throw new ApiError('The store server is not reachable from this address.', 0, true);
+  }
+
   return body as T;
 }
 

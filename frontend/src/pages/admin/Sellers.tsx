@@ -61,7 +61,7 @@ export default function Sellers() {
     setError(null);
     try {
       const data = await api.get<Staff[]>('/auth/sellers');
-      setStaff(data);
+      setStaff(Array.isArray(data) ? data : []);
     } catch (err: any) {
       if (!quiet) setError(err.message || 'Could not load staff');
     } finally {

@@ -107,6 +107,13 @@ export async function pullCatalog(): Promise<{ ok: boolean; error?: string }> {
       api.get<{ staff: any[] }>('/devices/staff-list').catch(() => ({ staff: [] })),
     ]);
 
+    // A malformed catalog (missing/!array `products`) must never reach the
+    // clear-and-replace below, or a single bad response would wipe the shelf.
+    // Treat it as a failed pull and keep whatever is already on the device.
+    if (!data || !Array.isArray(data.products) || !Array.isArray(data.categories)) {
+      return { ok: false, error: 'The catalog response was not in the expected format.' };
+    }
+
     // Keep any locally created products that haven't been pushed to the server yet
     const localPendingProducts = await db.products.filter((p) => p.id < 0).toArray();
 

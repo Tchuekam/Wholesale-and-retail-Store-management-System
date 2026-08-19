@@ -65,8 +65,8 @@ export default function Products() {
         api.get<ProductRow[]>('/products?include_inactive=1', { timeout: 4000 }),
         api.get<Category[]>('/products/categories/all', { timeout: 4000 }),
       ]);
-      setProducts(p);
-      setCategories(c);
+      setProducts(Array.isArray(p) ? p : []);
+      setCategories(Array.isArray(c) ? c : []);
     } catch {
       // Fallback to local Dexie data
       try {
