@@ -203,8 +203,24 @@ export default function Login() {
                     type="button"
                     onClick={() => {
                       setSelectedStaff(member);
-                      setMode('pin_entry');
                       setError(null);
+                      // Route by the credential the account actually has. An owner
+                      // who set a password but no PIN (has_pin === false) must not
+                      // be sent to the PIN pad — entering their password there is
+                      // checked against a PIN that doesn't exist and fails with
+                      // "Incorrect PIN". Send them straight to password sign-in.
+                      //
+                      // Only redirect when we're certain there is no PIN
+                      // (has_pin === false) and the account is not a cashier —
+                      // sellers always sign in by PIN. When the flag is unknown
+                      // (server-sourced staff), keep the existing PIN-first path.
+                      if (member.has_pin === false && member.role !== 'seller') {
+                        setEmail(member.email);
+                        setPassword('');
+                        setMode('password');
+                      } else {
+                        setMode('pin_entry');
+                      }
                     }}
                     className="inset-well p-3.5 flex flex-col items-center text-center group hover:border-stone-400 dark:hover:border-stone-600 transition active:scale-95"
                   >
@@ -315,6 +331,24 @@ export default function Login() {
               loading={loading}
               error={error}
             />
+
+            {/* An owner/manager may have set a password as well as (or instead of)
+                a PIN. Give them a way off the PIN pad to sign in with it, rather
+                than getting stuck typing a password the PIN check will reject. */}
+            {selectedStaff.role !== 'seller' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEmail(selectedStaff.email);
+                  setPassword('');
+                  setError(null);
+                  setMode('password');
+                }}
+                className="w-full mt-3 text-xs text-stone-500 font-semibold py-1.5 flex items-center justify-center gap-1.5 hover:text-stone-800 dark:hover:text-stone-200"
+              >
+                <Lock size={13} /> {t('auth.signInWithPassword')}
+              </button>
+            )}
           </div>
         )}
 
