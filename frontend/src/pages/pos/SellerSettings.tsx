@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { User, KeyRound, Loader2, Save, Image as ImageIcon, Check, CheckCircle2, Lock, Shield, ShoppingBag } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { User, KeyRound, Loader2, Save, Image as ImageIcon, Check, CheckCircle2, Lock, LogOut, Shield, ShoppingBag } from 'lucide-react';
 import { api } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/ui/Toast';
+import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { LanguageCard } from '../../components/LanguageCard';
 import { ImageUploader } from '../../components/ImageUploader';
 import { useLiveQuery } from 'dexie-react-hooks';
@@ -14,6 +16,8 @@ import { useT } from '../../lib/i18n';
 export default function SellerSettings() {
   const { user, store, logout } = useAuth();
   const toast = useToast();
+  const confirm = useConfirm();
+  const navigate = useNavigate();
   const t = useT();
 
   const [avatarUrl, setAvatarUrl] = useState<string | null>(user?.avatar_url || null);
@@ -101,8 +105,23 @@ export default function SellerSettings() {
     }
   }
 
+  async function handleLogout() {
+    const ok = await confirm({
+      title: t('pos.signOutTitle'),
+      message: t('pos.sessionDesc'),
+      confirmLabel: t('common.signOut'),
+      destructive: true,
+    });
+    if (!ok) return;
+    logout();
+    // `replace` so the till this cashier just left is not one Back press away.
+    navigate('/login', { replace: true });
+  }
+
   return (
-    <div className="p-4 sm:p-6 max-w-4xl mx-auto space-y-5 pb-20">
+    // Normal document flow — POSLayout's <main> owns the scrolling. The bottom
+    // padding clears the tab dock so the last card is never half-hidden behind it.
+    <div className="p-4 sm:p-6 max-w-4xl mx-auto space-y-5 pb-10">
       {/* Header */}
       <div className="flex items-center justify-between gap-3">
         <div>
@@ -266,6 +285,31 @@ export default function SellerSettings() {
           </button>
         </div>
       </form>
+
+      {/* Session — the last card on the page, and the reason the page has to scroll. */}
+      <div className="card p-4 sm:p-5 space-y-4" data-testid="seller-session-card">
+        <div className="flex items-center gap-3 border-b pb-3 border-slate-100">
+          <div className="w-10 h-10 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center font-bold">
+            <LogOut size={20} />
+          </div>
+          <div>
+            <h2 className="font-bold text-sm text-slate-900">{t('pos.sessionTitle')}</h2>
+            <p className="text-xs text-slate-500">{t('pos.signedInAs', { name: user?.name || '—' })}</p>
+          </div>
+        </div>
+
+        <p className="text-xs text-slate-600 leading-relaxed">{t('pos.sessionDesc')}</p>
+
+        <button
+          type="button"
+          onClick={handleLogout}
+          className="btn-danger w-full sm:w-auto"
+          data-testid="seller-logout"
+        >
+          <LogOut size={16} />
+          <span>{t('common.signOut')}</span>
+        </button>
+      </div>
     </div>
   );
 }

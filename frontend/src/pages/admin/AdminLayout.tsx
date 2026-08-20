@@ -123,6 +123,18 @@ export default function AdminLayout() {
     };
   }, [mobileMenuOpen]);
 
+  /**
+   * Sign out of the hub.
+   *
+   * `replace` matters: without it the dashboard stays one Back press away in
+   * history, and although ProtectedRoute would now bounce the request, the
+   * flash of a protected URL is exactly the thing sign-out is supposed to end.
+   */
+  function handleSignOut() {
+    logout();
+    navigate('/login', { replace: true });
+  }
+
   const initial = user?.name?.trim().charAt(0).toUpperCase() || 'M';
   const roleLabel = user?.role ? user.role.charAt(0).toUpperCase() + user.role.slice(1) : '';
 
@@ -197,7 +209,7 @@ export default function AdminLayout() {
               </div>
             </div>
             <button
-              onClick={logout}
+              onClick={handleSignOut}
               title={t('common.signOut')}
               className="p-1.5 rounded-full hover:bg-rose-50 dark:hover:bg-rose-950/50 text-stone-400 hover:text-rose-600 transition"
             >
@@ -334,7 +346,7 @@ export default function AdminLayout() {
                 <button
                   onClick={() => {
                     setMobileMenuOpen(false);
-                    logout();
+                    handleSignOut();
                   }}
                   title={t('common.signOut')}
                   className="p-1.5 rounded-full hover:bg-rose-50 dark:hover:bg-rose-950/50 text-stone-400 hover:text-rose-600 transition active:scale-95"

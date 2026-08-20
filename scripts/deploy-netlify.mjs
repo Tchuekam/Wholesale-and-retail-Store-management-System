@@ -15,7 +15,30 @@ const GIANT_CANDIDATES = [
 ];
 const giantEmpireDir = GIANT_CANDIDATES.find((p) => p && fs.existsSync(p));
 
-const NETLIFY_TOKEN = process.env.NETLIFY_AUTH_TOKEN || 'nfp_xvs77XsthTbf7GjcpKQAzJttjNQdNjj436b6';
+/**
+ * Netlify credentials come from the environment only.
+ *
+ * A personal access token used to be hardcoded here as a fallback. It is a live
+ * credential in a tracked file, so it lives in the git history of every clone
+ * and every branch, and rotating it silently turns this script into a confusing
+ * 401 rather than an honest "no token". Read it from the environment and say so
+ * plainly when it is missing:
+ *
+ *   PowerShell:  $env:NETLIFY_AUTH_TOKEN = '<token>'; node scripts/deploy-netlify.mjs
+ *   bash:        NETLIFY_AUTH_TOKEN=<token> node scripts/deploy-netlify.mjs
+ */
+const NETLIFY_TOKEN = process.env.NETLIFY_AUTH_TOKEN;
+if (!NETLIFY_TOKEN) {
+  console.error('NETLIFY_AUTH_TOKEN is not set.');
+  console.error('Create one at https://app.netlify.com/user/applications#personal-access-tokens');
+  console.error('then set it in your shell before running this script.');
+  process.exit(1);
+}
+
+/** Keep the token out of anything that can reach a log or a CI transcript. */
+function redact(text) {
+  return String(text).split(NETLIFY_TOKEN).join('***');
+}
 
 const SITES = {
   pos: {
@@ -60,7 +83,8 @@ async function deployDirectory(dirPath, siteId, siteName) {
   try {
     responseText = execSync(curlCmd, { maxBuffer: 10 * 1024 * 1024 }).toString();
   } catch (err) {
-    throw new Error(`Deploy curl command failed: ${err.message}`);
+    // err.message echoes the whole command, Authorization header included.
+    throw new Error(`Deploy curl command failed: ${redact(err.message)}`);
   } finally {
     // Clean up temporary zip
     try {
@@ -72,7 +96,7 @@ async function deployDirectory(dirPath, siteId, siteName) {
   try {
     deploy = JSON.parse(responseText);
   } catch {
-    throw new Error(`Invalid JSON response from Netlify: ${responseText}`);
+    throw new Error(`Invalid JSON response from Netlify: ${redact(responseText)}`);
   }
 
   if (deploy.error || deploy.message) {

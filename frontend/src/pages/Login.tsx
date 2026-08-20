@@ -29,7 +29,7 @@ import { LanguageToggle } from '../components/LanguageCard';
 import { CanvasField } from '../components/ui/Surface';
 
 export default function Login() {
-  const { user, login, loginWithPin, setupRequired, store } = useAuth();
+  const { user, login, loginWithPin, signInAsSeller, setGuestMode, setupRequired, store } = useAuth();
   const t = useT();
   const navigate = useNavigate();
 
@@ -87,7 +87,48 @@ export default function Login() {
     fetchStaff();
   }, []);
 
-  if (user && !user.is_guest) return <Navigate to={user.role === 'seller' ? '/pos' : '/admin'} replace />;
+  if (user) return <Navigate to={user.role === 'seller' ? '/pos' : '/admin'} replace />;
+
+  /**
+   * A staff member tapped their card.
+   *
+   * Cashiers go straight to the till. That is the authentication model, not a
+   * shortcut: a seller's identity is "the person standing at this till", their
+   * session can only reach the POS, and everything that changes the shop is
+   * behind the Admin PIN no matter who is signed in. Asking a cashier for a
+   * credential in front of a queue buys nothing and costs a sale.
+   *
+   * Managers and owners still authenticate, by PIN or password depending on what
+   * their account actually has.
+   */
+  const handleStaffPick = async (member: OfflineUser) => {
+    setSelectedStaff(member);
+    setError(null);
+
+    if (member.role === 'seller') {
+      setLoading(true);
+      try {
+        await signInAsSeller(member);
+        navigate('/pos', { replace: true });
+      } catch (err: any) {
+        setError(err instanceof ApiError ? err.message : t('auth.sellerEntryFailed'));
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    // An account with a password but no PIN must not be sent to the PIN pad —
+    // the password would be checked against a PIN that does not exist and fail
+    // as "Incorrect PIN".
+    if (member.has_pin === false) {
+      setEmail(member.email);
+      setPassword('');
+      setMode('password');
+    } else {
+      setMode('pin_entry');
+    }
+  };
 
   const handlePinSubmit = async (pin: string) => {
     if (!selectedStaff) return;
@@ -116,6 +157,11 @@ export default function Login() {
       setLoading(false);
     }
   };
+
+  function handleGuest() {
+    setGuestMode();
+    navigate('/admin', { replace: true });
+  }
 
   const handleManualSave = async () => {
     const base = normalizeServerUrl(manualServerUrl);
@@ -187,8 +233,17 @@ export default function Login() {
               <h2 className="section-title text-sm">
                 {t('auth.selectAccount')}
               </h2>
-              <p className="meta-label mt-0.5">{t('auth.selectAccountSubtitle')}</p>
+              <p className="meta-label mt-0.5">{t('auth.sellerTapHint')}</p>
             </div>
+
+            {/* Seller entry can fail (revoked account, deactivated seller), and
+                this mode has no other place to say so. */}
+            {error && (
+              <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 text-xs font-semibold flex items-center gap-2 animate-shake border border-rose-200/60 dark:border-rose-800">
+                <AlertCircle size={15} className="shrink-0" />
+                <span>{error}</span>
+              </div>
+            )}
 
             {loadingStaff && staff.length === 0 ? (
               <div className="py-8 flex flex-col items-center justify-center">
@@ -201,27 +256,8 @@ export default function Login() {
                   <button
                     key={member.id}
                     type="button"
-                    onClick={() => {
-                      setSelectedStaff(member);
-                      setError(null);
-                      // Route by the credential the account actually has. An owner
-                      // who set a password but no PIN (has_pin === false) must not
-                      // be sent to the PIN pad — entering their password there is
-                      // checked against a PIN that doesn't exist and fails with
-                      // "Incorrect PIN". Send them straight to password sign-in.
-                      //
-                      // Only redirect when we're certain there is no PIN
-                      // (has_pin === false) and the account is not a cashier —
-                      // sellers always sign in by PIN. When the flag is unknown
-                      // (server-sourced staff), keep the existing PIN-first path.
-                      if (member.has_pin === false && member.role !== 'seller') {
-                        setEmail(member.email);
-                        setPassword('');
-                        setMode('password');
-                      } else {
-                        setMode('pin_entry');
-                      }
-                    }}
+                    onClick={() => handleStaffPick(member)}
+                    disabled={loading && selectedStaff?.id === member.id}
                     className="inset-well p-3.5 flex flex-col items-center text-center group hover:border-stone-400 dark:hover:border-stone-600 transition active:scale-95"
                   >
                     <div className="w-11 h-11 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 font-display font-bold text-sm flex items-center justify-center mb-2 group-hover:scale-105 transition-transform shadow-xs">
@@ -231,7 +267,11 @@ export default function Login() {
                       {member.name}
                     </span>
                     <span className="text-[10px] font-medium text-stone-400 capitalize mt-0.5">
-                      {member.role}
+                      {loading && selectedStaff?.id === member.id ? (
+                        <Loader2 size={11} className="animate-spin inline" />
+                      ) : (
+                        member.role
+                      )}
                     </span>
                   </button>
                 ))}
@@ -250,10 +290,10 @@ export default function Login() {
                 <div className="pt-1 flex flex-col gap-2">
                   <button
                     type="button"
-                    onClick={() => navigate('/admin')}
+                    onClick={handleGuest}
                     className="pill-action w-full text-xs !py-2.5"
                   >
-                    <span>Continuer en Mode Invité (Accès Libre)</span>
+                    <span>{t('welcome.continueAsGuest')}</span>
                     <ArrowRight size={14} />
                   </button>
                   <button
@@ -281,10 +321,10 @@ export default function Login() {
               <div className="pt-3 border-t border-stone-200/60 dark:border-stone-800 flex flex-col gap-2">
                 <button
                   type="button"
-                  onClick={() => navigate('/admin')}
+                  onClick={handleGuest}
                   className="pill-action w-full text-xs !py-2.5"
                 >
-                  <span>Continuer en Mode Invité</span>
+                  <span>{t('welcome.continueAsGuest')}</span>
                   <ArrowRight size={13} />
                 </button>
 

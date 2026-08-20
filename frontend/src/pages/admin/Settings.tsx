@@ -39,6 +39,8 @@ import {
   testServerUrl,
 } from '../../lib/serverUrl';
 import { discoverLocalHubs } from '../../lib/discovery';
+import { AdminPinNotSetBanner } from '../../components/AdminPinGate';
+import { adminPinUpdatedAt, clearAdminPin, isAdminPinSet, setAdminPin, validatePin } from '../../lib/adminPin';
 import type { ReceiptData } from '../../lib/receipt';
 import { useT } from '../../lib/i18n';
 
@@ -219,13 +221,34 @@ function AdminAccountSection({
 
   async function handlePinUpdate(e: React.FormEvent) {
     e.preventDefault();
-    if (customPin && customPin.length !== 4 && customPin.length !== 6) {
-      toast.error('Le code PIN doit comporter 4 ou 6 chiffres.');
-      return;
+
+    const trimmed = customPin.trim();
+
+    // The admin's PIN is one credential with two jobs: it signs them in, and it
+    // unlocks protected actions. Store it in both places or the two drift apart
+    // and the gate starts rejecting the PIN the admin just set.
+    if (trimmed) {
+      const check = validatePin(trimmed);
+      if (!check.ok) {
+        toast.error(t(`adminPin.${check.reason === 'not-numeric' ? 'notNumeric' : check.reason === 'too-short' ? 'tooShort' : check.reason === 'too-long' ? 'tooLong' : 'tooSimple'}`));
+        return;
+      }
     }
+
     setSavingPin(true);
     try {
-      await api.post('/auth/pin', { pin: customPin.trim() || null });
+      if (trimmed) {
+        const local = await setAdminPin(trimmed);
+        if (!local.ok && local.reason !== 'unsupported') {
+          toast.error(t('adminPin.tooSimple'));
+          setSavingPin(false);
+          return;
+        }
+      } else {
+        clearAdminPin();
+      }
+
+      await api.post('/auth/pin', { pin: trimmed || null });
       await refreshStore();
       setShowPinModal(false);
       setCustomPin('');
@@ -256,14 +279,18 @@ function AdminAccountSection({
   async function handleLogout() {
     const ok = await confirm({
       title: t('common.signOut'),
-      message: isGuest
-        ? 'Vous êtes actuellement en mode invité. Voulez-vous changer de compte ?'
-        : 'Voulez-vous vous déconnecter de ce compte ? Vous pourrez continuer à utiliser l’application en mode invité sans perte de données.',
+      // The old copy promised "you stay in guest mode, nothing is lost", which
+      // described the bug: sign-out returned an admin session instead of ending
+      // one. It now says what actually happens — the session ends, the data does
+      // not.
+      message:
+        'Voulez-vous fermer cette session ? Votre boutique, vos produits et vos ventes restent sur cet appareil.',
       confirmLabel: t('common.signOut'),
+      destructive: true,
     });
     if (ok) {
       logout();
-      toast.info('Session fermée. Mode invité actif.');
+      navigate('/login', { replace: true });
     }
   }
 
@@ -417,6 +444,9 @@ function AdminAccountSection({
           </form>
         )}
 
+        {/* Admin PIN — the credential that guards this screen and everything like it. */}
+        <AdminPinStatus onSetPin={() => setShowPinModal(true)} />
+
         {/* Action Buttons: Sign out / Switch Account */}
         <div className="pt-3 border-t border-black/5 flex flex-wrap items-center justify-between gap-2">
           <button
@@ -428,16 +458,17 @@ function AdminAccountSection({
             <span>{t('settings.switchAccount')}</span>
           </button>
 
-          {!isGuest && (
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="text-xs text-rose-600 dark:text-rose-400 hover:underline font-semibold flex items-center gap-1"
-            >
-              <LogOut size={13} />
-              <span>{t('settings.signOutGuest')}</span>
-            </button>
-          )}
+          {/* Guests can sign out too: guest mode is a session they chose, not a
+              floor the app falls back to. */}
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="text-xs text-rose-600 dark:text-rose-400 hover:underline font-semibold flex items-center gap-1"
+            data-testid="admin-logout"
+          >
+            <LogOut size={13} />
+            <span>{t('common.signOut')}</span>
+          </button>
         </div>
       </div>
 
@@ -569,6 +600,37 @@ function AdminAccountSection({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * Admin PIN status.
+ *
+ * Shows whether the shop's protected actions are actually protected. A device
+ * with no PIN is not broken — it just has nothing standing between a passer-by
+ * and the backup/restore screen, which is worth saying out loud.
+ */
+function AdminPinStatus({ onSetPin }: { onSetPin: () => void }) {
+  const t = useT();
+  const configured = isAdminPinSet();
+  const updatedAt = adminPinUpdatedAt();
+
+  if (!configured) return <AdminPinNotSetBanner onSetPin={onSetPin} />;
+
+  return (
+    <div className="p-3.5 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/60 dark:border-emerald-800/40 flex items-center gap-2.5">
+      <ShieldCheck size={16} className="text-emerald-600 shrink-0" />
+      <div className="min-w-0 flex-1">
+        <p className="text-xs font-bold text-emerald-900 dark:text-emerald-200">Admin PIN active</p>
+        <p className="text-[11px] text-stone-600 dark:text-stone-300 mt-0.5">
+          Settings, staff, backups and security ask for it.
+          {updatedAt ? ` Last changed ${new Date(updatedAt).toLocaleDateString()}.` : ''}
+        </p>
+      </div>
+      <button type="button" onClick={onSetPin} className="btn-secondary text-[11px] !py-1.5 !px-3 shrink-0">
+        {t('adminPin.setPin')}
+      </button>
     </div>
   );
 }

@@ -213,6 +213,33 @@
      Layout & Typography
      --------------------------------------------------------------------------- */
 
+  /**
+   * The app shell's height.
+   *
+   * Two declarations on purpose: `vh` is the fallback for WebViews that do not
+   * parse `dvh` (minSdk here is 22), which would otherwise compute to `auto` and
+   * collapse the flex column that every scrolling pane depends on. Browsers that
+   * understand `dvh` take the second and get a height that tracks the mobile
+   * URL bar instead of hiding content behind it.
+   */
+  .app-viewport {
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  /**
+   * A scroll region inside the app shell.
+   *
+   * `min-height: 0` is the part that is easy to omit and expensive to debug: a
+   * flex child defaults to `min-height: auto`, refuses to shrink below its
+   * content, and silently overflows a clipped parent instead of scrolling — the
+   * exact failure that made the bottom of Seller Settings unreachable.
+   */
+  .scroll-pane {
+    @apply flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
   .sheet-backdrop {
     @apply fixed inset-0 z-40 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4 animate-fade-in;
     background-color: rgba(18, 20, 24, 0.4);

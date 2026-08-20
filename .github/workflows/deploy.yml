@@ -32,6 +32,12 @@ jobs:
           cd frontend
           npm run build:prod
 
+      - name: Regression Suites
+        run: |
+          node test-auth-onboarding-regression.mjs
+          node test-null-collection-regression.mjs
+          node test-offline-architecture.mjs
+
       - name: Verify Backend Version Helpers
         run: |
           node -e "const { getAppVersion, getVersionCode } = require('./backend/lib/version'); console.log('Backend Version:', getAppVersion(), 'Code:', getVersionCode(getAppVersion()));"

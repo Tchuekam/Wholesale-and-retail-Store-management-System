@@ -134,6 +134,30 @@ export const api = {
 };
 
 /**
+ * Should this failure fall back to the device's own offline path?
+ *
+ * Two situations are indistinguishable to the user and must behave the same:
+ *
+ *   - `offline`: nothing answered. No network, no hub, a phone-only shop.
+ *   - a 404/405/501: something answered, but it does not implement this route.
+ *     That is a static host or dev server handling `/api/*` itself, or a hub
+ *     older than the app — which is routine, because the Android build and the
+ *     hub update on separate schedules.
+ *
+ * Anything else is a hub making a decision — 401, 403, 409, 5xx — and must be
+ * shown rather than papered over with a local fallback, or a shop ends up with a
+ * second, divergent copy of itself built on top of the one it already had.
+ *
+ * Routes relying on this must not use 404 to mean "row not found"; see
+ * `/auth/seller-session`, which answers 403 for an unknown cashier precisely so
+ * this distinction stays sound.
+ */
+export function shouldFallBackOffline(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  return err.offline || err.status === 404 || err.status === 405 || err.status === 501;
+}
+
+/**
  * Is the server actually reachable right now?
  */
 export async function isServerReachable(): Promise<boolean> {

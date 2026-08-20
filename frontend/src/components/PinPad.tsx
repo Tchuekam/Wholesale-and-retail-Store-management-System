@@ -22,6 +22,20 @@ export function PinPad({
 }: PinPadProps) {
   const [pin, setPin] = useState('');
 
+  /**
+   * Start clean after a rejected attempt.
+   *
+   * Without this the digits of the failed attempt stay in the buffer and the
+   * next ones are appended to them, so the second try submits both attempts
+   * concatenated, the third is refused outright for exceeding maxLength, and the
+   * error message freezes on the count from the first failure. On a PIN pad that
+   * locks out after a few tries, that is the difference between "I mistyped" and
+   * "this thing is broken".
+   */
+  useEffect(() => {
+    if (error) setPin('');
+  }, [error]);
+
   const handleDigit = (digit: string) => {
     if (loading) return;
     if (pin.length < maxLength) {
@@ -74,9 +88,10 @@ export function PinPad({
       <h2 className="section-title text-lg text-center">{title}</h2>
       {subtitle && <p className="meta-label text-center mt-0.5 mb-3">{subtitle}</p>}
 
-      {/* PIN Dots display */}
-      <div className="flex items-center gap-3 my-3">
-        {Array.from({ length: 4 }).map((_, idx) => {
+      {/* PIN Dots display — one per allowed digit, so the pad shows how long a
+          PIN it will accept instead of always claiming four. */}
+      <div className="flex items-center gap-2 my-3">
+        {Array.from({ length: maxLength }).map((_, idx) => {
           const filled = idx < pin.length;
           return (
             <div

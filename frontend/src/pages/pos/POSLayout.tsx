@@ -28,18 +28,20 @@ export default function POSLayout() {
     const pending = sync?.pendingCount ?? 0;
     const ok = await confirm({
       title: t('pos.signOutTitle'),
-      message: pending
-        ? t('pos.signOutPending', { count: pending })
-        : t('pos.signOutClean'),
+      // Unsynced sales are the one thing a cashier will worry about here, so say
+      // plainly that they stay on the device rather than leaving them to guess.
+      message: pending ? t('pos.signOutPending', { count: pending }) : t('pos.signOutClean'),
       confirmLabel: t('common.signOut'),
     });
-    if (ok) logout();
+    if (!ok) return;
+    logout();
+    navigate('/login', { replace: true });
   }
 
   const isManagerOrAdmin = user?.role === 'admin' || user?.role === 'manager';
 
   return (
-    <CanvasField className="h-dvh flex flex-col overflow-hidden">
+    <CanvasField className="app-viewport flex flex-col overflow-hidden">
       {/* Top Header Bar */}
       <header className="shrink-0 pt-safe px-3 sm:px-5 py-2.5 bg-white/80 dark:bg-stone-900/80 backdrop-blur-md border-b border-stone-200/70 dark:border-stone-800 z-20">
         <div className="flex items-center justify-between gap-2">
@@ -80,8 +82,21 @@ export default function POSLayout() {
         </div>
       </header>
 
-      {/* Main Workspace Area */}
-      <main className="flex-1 min-h-0 min-w-0">
+      {/*
+        Main Workspace Area.
+
+        The layout owns the scroll, not the page. Previously this was a clipped
+        fixed-height box and every route had to remember to bring its own
+        scroller; POS and MySales did, Seller Settings did not, so its lower half
+        — Logout included — was rendered and then clipped away with no way to
+        reach it. Owning the scroll here makes short pages scroll by default and
+        makes the omission impossible to repeat.
+
+        No double scrollbar: POS and MySales size themselves to `h-full`, so this
+        pane's content never exceeds its own height and its scrollbar stays idle
+        while they scroll internally.
+      */}
+      <main className="scroll-pane">
         <Outlet />
       </main>
 

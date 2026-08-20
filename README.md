@@ -627,10 +627,48 @@ migrated shop opens these screens with its real history already in them. The old
 ### Tests
 
 ```bash
-node backend/test-intelligence.mjs    # 62 checks: forecast, segmentation,
-                                      # copilot parsing, procurement lifecycle,
-                                      # loyalty guards, cross-store isolation
+node backend/test-intelligence.mjs        # 62 checks: forecast, segmentation,
+                                          # copilot parsing, procurement lifecycle,
+                                          # loyalty guards, cross-store isolation
+node test-auth-onboarding-regression.mjs  # 85 checks: session lifecycle, sign-out,
+                                          # guest mode, first launch, seller entry,
+                                          # Admin PIN hashing & lockout, protected
+                                          # routes, refresh/back, data preservation,
+                                          # POS scroll layout at three breakpoints
+node test-null-collection-regression.mjs  # non-JSON API responses never crash a view
+node test-offline-architecture.mjs        # offline queueing & sync lifecycle
 ```
+
+The auth suite transpiles and executes the real `lib/session.ts`, `lib/adminPin.ts`,
+`lib/api.ts` and `lib/offlineAuth.ts` against a small storage/crypto shim, so the
+security-critical logic is tested as it ships rather than re-implemented in the
+test. Layout assertions read the JSX and CSS directly, because there is no
+runtime to interrogate for "does this pane scroll".
+
+## 9b. Authentication model
+
+Access is decided by what someone is trying to do, not only by who they are:
+
+| | Credential | Reaches |
+|---|---|---|
+| **Cashier** | none — taps their profile | the till only |
+| **Manager** | PIN or password | the hub, minus the sensitive screens |
+| **Admin** | PIN or password | everything, with the Admin PIN for sensitive screens |
+
+**Selling never asks for a credential.** A queue of customers is not the moment
+for a PIN prompt, and a seller session can only reach `/pos` anyway.
+
+**The Admin PIN guards what changes the shop**, not what records a sale: store
+configuration, staff management, security settings, backup/restore, deleting
+business data, changing admin credentials. It is stored as a PBKDF2-SHA256
+verifier (210,000 iterations, random 16-byte salt), compared in constant time,
+and throttled with an escalating lockout that is persisted so quitting the app
+does not hand an attacker a fresh budget. One correct entry opens a ten-minute
+window held in `sessionStorage`, which dies with the tab and with sign-out.
+
+**A device with no PIN configured is never locked out.** The gate passes through
+and invites the admin to set one — an upgrade must not bar an existing shop from
+its own settings with a credential nobody has.
 
 Unit sections are pure and always run; integration sections skip cleanly if the
 Hub is not up, and clean up after themselves.

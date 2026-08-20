@@ -14,8 +14,10 @@ import { syncBroadcastCampaigns } from './lib/broadcasts';
 
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { UpdateBanner } from './components/UpdateBanner';
+import { AdminPinRoute } from './components/AdminPinGate';
 
 import Login from './pages/Login';
+import Welcome from './pages/Welcome';
 import SetupWizard from './pages/SetupWizard';
 import AdminLayout from './pages/admin/AdminLayout';
 import Dashboard from './pages/admin/Dashboard';
@@ -36,9 +38,11 @@ import MySales from './pages/pos/MySales';
 import SellerSettings from './pages/pos/SellerSettings';
 
 function HomeRedirect() {
-  const { user, loading } = useAuth();
+  const { user, loading, entryScreen } = useAuth();
   if (loading) return null;
-  if (!user) return <Navigate to="/admin" replace />;
+  // Signed out used to land on /admin, which is how a logged-out device ended up
+  // looking at the hub. It now lands on the entry screen for its state.
+  if (!user) return <Navigate to={entryScreen} replace />;
   return <Navigate to={homeFor(user.role)} replace />;
 }
 
@@ -103,6 +107,7 @@ export default function App() {
               <BrowserRouter>
                 <SessionEffects />
                 <Routes>
+                  <Route path="/welcome" element={<Welcome />} />
                   <Route path="/login" element={<Login />} />
                   <Route path="/setup" element={<SetupWizard />} />
 
@@ -125,11 +130,16 @@ export default function App() {
                     <Route path="copilot" element={<Copilot />} />
                     <Route path="purchasing" element={<Purchasing />} />
                     <Route path="customers" element={<CustomersPage />} />
+                    {/* Sensitive: staff, security, backup/restore and store
+                        configuration sit behind the Admin PIN as well as the
+                        admin role. Selling never asks for it. */}
                     <Route
                       path="sellers"
                       element={
                         <ProtectedRoute roles={['admin']}>
-                          <Sellers />
+                          <AdminPinRoute>
+                            <Sellers />
+                          </AdminPinRoute>
                         </ProtectedRoute>
                       }
                     />
@@ -137,7 +147,9 @@ export default function App() {
                       path="connection"
                       element={
                         <ProtectedRoute roles={['admin']}>
-                          <ConnectionCenter />
+                          <AdminPinRoute>
+                            <ConnectionCenter />
+                          </AdminPinRoute>
                         </ProtectedRoute>
                       }
                     />
@@ -145,7 +157,9 @@ export default function App() {
                       path="backup"
                       element={
                         <ProtectedRoute roles={['admin']}>
-                          <BackupRestore />
+                          <AdminPinRoute>
+                            <BackupRestore />
+                          </AdminPinRoute>
                         </ProtectedRoute>
                       }
                     />
@@ -153,7 +167,9 @@ export default function App() {
                       path="settings"
                       element={
                         <ProtectedRoute roles={['admin']}>
-                          <Settings />
+                          <AdminPinRoute>
+                            <Settings />
+                          </AdminPinRoute>
                         </ProtectedRoute>
                       }
                     />

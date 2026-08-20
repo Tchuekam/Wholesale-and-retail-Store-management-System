@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
@@ -7,11 +8,15 @@ const { JWT_SECRET } = require('../middleware/auth');
 const router = express.Router();
 
 function tokenPayload(user) {
+  // "Guest" means nobody has claimed this store yet, not "has no password".
+  // Onboarding no longer asks for a password, so `is_passwordless` is now the
+  // normal state for a real owner who set an Admin PIN and typed their own name
+  // — flagging them as a guest put the "claim your account" banner in front of
+  // someone who had just finished doing exactly that.
   const isGuest = Boolean(
     user.is_guest ||
     user.email === 'guest@store.local' ||
-    user.email === 'admin@store.local' ||
-    user.is_passwordless
+    (user.email === 'admin@store.local' && user.name === 'Administrateur')
   );
   return {
     id: user.id,
@@ -53,7 +58,7 @@ router.get('/status', async (req, res) => {
 
 // POST /api/setup/init
 router.post('/init', async (req, res) => {
-  const { store: storeData, owner: ownerData, staff = [] } = req.body;
+  const { store: storeData, owner: ownerData, staff } = req.body;
 
   if (!storeData?.name || !ownerData?.name) {
     return res.status(400).json({ error: 'Store name and owner name are required' });
@@ -126,9 +131,19 @@ router.post('/init', async (req, res) => {
       storeId = insertedStore.rows[0].id;
     }
 
-    // 2. Hash owner credentials (optional password)
+    // 2. Hash owner credentials.
+    //
+    // Onboarding no longer asks for a password — the Admin PIN replaces it. An
+    // owner who set none previously got a hash of the literal 'admin123', which
+    // meant every new store shipped with a working, guessable owner password
+    // that nobody was told about and nobody could see to change. A passwordless
+    // account now gets a hash of 32 random bytes instead: `password_hash` stays
+    // NOT NULL as the schema requires, and no string a person could type will
+    // ever compare equal to it. Such an owner signs in by PIN.
     const hasPassword = Boolean(ownerData.password && String(ownerData.password).trim().length > 0);
-    const ownerPasswordPlain = hasPassword ? String(ownerData.password).trim() : 'admin123';
+    const ownerPasswordPlain = hasPassword
+      ? String(ownerData.password).trim()
+      : crypto.randomBytes(32).toString('hex');
     const ownerPasswordHash = await bcrypt.hash(ownerPasswordPlain, 10);
     const ownerPinHash = ownerData.pin ? await bcrypt.hash(String(ownerData.pin), 10) : null;
     const ownerEmail = ownerData.email ? String(ownerData.email).trim().toLowerCase() : `admin@${storeData.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'store'}.local`;
@@ -139,12 +154,15 @@ router.post('/init', async (req, res) => {
 
     // Upsert owner user
     const ownerRes = await client.query(
-      `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, active, is_passwordless)
-       VALUES ($1, $2, $3, $4, $5, 'admin', 100, true, $6)
+      `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, active, is_passwordless, pin_set_at)
+       VALUES ($1, $2, $3, $4, $5, 'admin', 100, true, $6, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END)
        ON CONFLICT (email) DO UPDATE SET
          name = EXCLUDED.name,
          password_hash = EXCLUDED.password_hash,
-         pin_hash = EXCLUDED.pin_hash,
+         -- Re-running setup without a PIN must not wipe one the owner already
+         -- has; only an explicitly supplied PIN replaces it.
+         pin_hash = COALESCE(EXCLUDED.pin_hash, users.pin_hash),
+         pin_set_at = CASE WHEN EXCLUDED.pin_hash IS NULL THEN users.pin_set_at ELSE now() END,
          role = 'admin',
          max_discount_percent = 100,
          active = true,
@@ -165,7 +183,12 @@ router.post('/init', async (req, res) => {
       { name: 'Vendeur 5', email: 'vender5@store.com', role: 'seller', password: 'vender321', pin: '3215', max_discount_percent: 10 },
     ];
 
-    const staffToCreate = (Array.isArray(staff) && staff.length > 0) ? staff : defaultPresets;
+    // An omitted `staff` key means "give me the usual accounts" — the historic
+    // behaviour, kept for older clients. An explicit array, empty included, is
+    // taken literally: the redesigned wizard creates the store on step 1 with no
+    // staff yet, and seeding seven preset accounts with shared passwords behind
+    // the owner's back is not what "continue" meant.
+    const staffToCreate = Array.isArray(staff) ? staff : defaultPresets;
 
     for (let i = 0; i < staffToCreate.length; i++) {
       const member = staffToCreate[i];
@@ -176,7 +199,9 @@ router.post('/init', async (req, res) => {
         ? String(member.email).trim().toLowerCase()
         : `staff${i + 1}_${Date.now()}@store.local`;
 
-      const staffPassword = member.password || (staffRole === 'manager' ? 'manager123' : 'vender321');
+      // Same reasoning as the owner: a staff member the setup screen never asked
+      // a password for does not get a shared, well-known one.
+      const staffPassword = member.password || crypto.randomBytes(32).toString('hex');
       const staffPasswordHash = await bcrypt.hash(String(staffPassword), 10);
       const staffPinHash = member.pin ? await bcrypt.hash(String(member.pin), 10) : null;
       const discount = Number(member.max_discount_percent) || (staffRole === 'manager' ? 20 : 10);

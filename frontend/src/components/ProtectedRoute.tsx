@@ -1,11 +1,12 @@
 import React from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { useAuth, type Role } from '../lib/auth';
+import { canAccess, homeForRole } from '../lib/session';
 
 /** Where each role lands when it has no business on the route it asked for. */
 export function homeFor(role: Role | undefined): string {
-  return role === 'seller' ? '/pos' : '/admin';
+  return homeForRole(role);
 }
 
 export function ProtectedRoute({
@@ -16,7 +17,8 @@ export function ProtectedRoute({
   /** Roles allowed here. Omit to allow any signed-in user. */
   roles?: Role[];
 }) {
-  const { user, loading } = useAuth();
+  const { user, loading, entryScreen } = useAuth();
+  const location = useLocation();
 
   if (loading) {
     return (
@@ -27,8 +29,13 @@ export function ProtectedRoute({
     );
   }
 
-  const activeRole = user?.role || 'admin';
-  if (roles && !roles.includes(activeRole)) return <Navigate to={homeFor(activeRole)} replace />;
+  // No session is a hard deny. The previous version read `user?.role || 'admin'`,
+  // so a signed-out device satisfied `roles={['admin','manager']}` and rendered
+  // the whole hub — which is also why Back after sign-out appeared to restore
+  // the session. Absence of a user now sends the device to its entry screen.
+  if (!user) return <Navigate to={entryScreen} replace state={{ from: location.pathname }} />;
+
+  if (!canAccess(user, roles)) return <Navigate to={homeFor(user.role)} replace />;
 
   return <>{children}</>;
 }

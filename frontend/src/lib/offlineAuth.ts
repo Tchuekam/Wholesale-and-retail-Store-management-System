@@ -252,6 +252,26 @@ export function getCachedStaffList(): OfflineUser[] {
   return DEFAULT_PRESET_USERS;
 }
 
+/**
+ * Has this device ever learned a real staff list?
+ *
+ * `getCachedStaffList()` deliberately falls back to the built-in emergency
+ * accounts so the sign-in screen is never empty, which makes it useless for
+ * answering "is this a fresh install?" — it is never empty. Anything deciding
+ * between the welcome screen and the sign-in screen has to ask this instead.
+ */
+export function hasCachedStaff(): boolean {
+  try {
+    const raw = localStorage.getItem('magida_cached_staff');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return true;
+    }
+  } catch {}
+
+  return Object.values(readAllStored()).some((record) => record?.user);
+}
+
 export function forgetCredential() {
   localStorage.removeItem(STORAGE_KEY);
   localStorage.removeItem(MULTI_USERS_KEY);
@@ -342,22 +362,18 @@ export async function tryOfflinePinLogin(userIdOrEmail: number | string, pin: st
     }
   }
 
-  // 3. Fallback for default admin pin (1234 / 0000)
-  if ((key === '1' || key === 'admin@store.local' || key === 'admin') && (pin === '1234' || pin === '0000')) {
-    const user: OfflineUser = {
-      id: 1,
-      store_id: 1,
-      role: 'admin',
-      name: 'Administrateur',
-      email: 'admin@store.local',
-      max_discount_percent: 100,
-      has_pin: true,
-      has_password: true,
-    };
-    const token = `offline_jwt_${btoa(JSON.stringify({ id: 1, role: 'admin', email: user.email, offline: true }))}`;
-    return { ok: true, token, user };
-  }
-
+  // There was a third path here: any account keyed 'admin', '1' or
+  // admin@store.local was accepted with the PIN 1234 or 0000, hardcoded, and
+  // handed back a full admin session. It was not the documented emergency
+  // access — that is PRESET_STAFF_ACCOUNTS above, which the Emergency
+  // Credentials screen actually lists — but a separate, invisible one, and
+  // onboarding now defaults an owner's email to admin@store.local, so every new
+  // store would have shipped with a working admin PIN of 1234 that nobody was
+  // told about and no screen could change. It is gone.
+  //
+  // Nobody is locked out by its removal: the documented preset accounts still
+  // work offline, real credentials still verify against the stored PBKDF2
+  // verifiers, and guest mode still opens the app with no credential at all.
   return { ok: false, reason: 'bad-pin' };
 }
 
@@ -424,25 +440,9 @@ export async function tryOfflineLogin(email: string, password: string): Promise<
     return { ok: true, token, user };
   }
 
-  // 3. Check guest admin with default password fallback (e.g. admin123 or admin)
-  if (
-    (normalized === 'admin@store.local' || normalized === 'admin' || normalized === 'administrateur') &&
-    (password === 'admin123' || password === 'admin')
-  ) {
-    const user: OfflineUser = {
-      id: 1,
-      store_id: 1,
-      role: 'admin',
-      name: 'Administrateur',
-      email: 'admin@store.local',
-      max_discount_percent: 100,
-      has_pin: true,
-      has_password: true,
-    };
-    const token = `offline_jwt_${btoa(JSON.stringify({ id: 1, role: 'admin', email: user.email, offline: true }))}`;
-    return { ok: true, token, user };
-  }
-
+  // The password twin of the PIN backdoor removed above — 'admin123' or plain
+  // 'admin' for admin@store.local — is gone for the same reason. See the note in
+  // tryOfflinePinLogin.
   return { ok: false, reason: 'bad-password' };
 }
 
@@ -483,7 +483,8 @@ export async function setupOfflineStoreAndUsers(params: {
   owner: {
     name: string;
     email: string;
-    password: string;
+    /** Optional. Onboarding no longer asks for one; the Admin PIN replaces it. */
+    password?: string;
     pin?: string;
   };
   staff: {
@@ -513,6 +514,8 @@ export async function setupOfflineStoreAndUsers(params: {
   };
   const token = `offline_jwt_${btoa(JSON.stringify(tokenPayload))}`;
 
+  const ownerPassword = (params.owner.password ?? '').trim();
+
   const ownerUser: OfflineUser = {
     id: 1,
     store_id: storeId,
@@ -521,10 +524,16 @@ export async function setupOfflineStoreAndUsers(params: {
     email: params.owner.email.trim().toLowerCase(),
     max_discount_percent: 100,
     has_pin: Boolean(params.owner.pin),
+    has_password: Boolean(ownerPassword),
   };
 
-  // 1. Remember owner password
-  await rememberCredential(ownerUser.email, params.owner.password, token, ownerUser, false);
+  // 1. Remember the owner password only if they actually chose one. Deriving a
+  //    verifier for the empty string would mean anyone could sign in offline by
+  //    submitting a blank password — the exact hole an optional password invites
+  //    if it is treated as "a password that happens to be short".
+  if (ownerPassword) {
+    await rememberCredential(ownerUser.email, ownerPassword, token, ownerUser, false);
+  }
 
   // 2. If owner set a PIN, remember owner PIN as well
   if (params.owner.pin) {
@@ -547,6 +556,7 @@ export async function setupOfflineStoreAndUsers(params: {
       email: staffEmail,
       max_discount_percent: 10,
       has_pin: Boolean(s.pin),
+      has_password: false,
     };
 
     const cashierTokenPayload = {

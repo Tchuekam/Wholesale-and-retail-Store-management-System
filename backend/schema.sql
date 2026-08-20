@@ -50,6 +50,21 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_pin_attempts INT NOT NULL DEFA
 ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_locked_until TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_passwordless BOOLEAN NOT NULL DEFAULT false;
 
+-- Seller entry model. A cashier opens the till by picking their profile; the
+-- shop's protection is that a seller session can only reach the POS, and every
+-- action that changes the shop sits behind the Admin PIN. A shop that wants the
+-- old behaviour back turns this off and cashiers are asked for their PIN again.
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS allow_open_seller_entry BOOLEAN NOT NULL DEFAULT true;
+
+-- When the admin last changed their PIN. Surfaced in Settings; the PIN itself
+-- is only ever stored as the bcrypt hash in users.pin_hash.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_set_at TIMESTAMPTZ;
+
+-- Backfill for shops that already had a PIN before the column existed, so the
+-- Settings screen does not report "never set" for a PIN that plainly works.
+UPDATE users SET pin_set_at = COALESCE(created_at, now())
+WHERE pin_hash IS NOT NULL AND pin_set_at IS NULL;
+
 -- =============================================================================
 -- DEVICE MANAGEMENT & SECURE PAIRING
 -- =============================================================================

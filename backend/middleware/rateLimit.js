@@ -49,6 +49,20 @@ const loginRateLimiter = createRateLimiter({
   message: 'Too many sign-in attempts. Please try again in 15 minutes.',
 });
 
+/**
+ * Rate limiter for cashier profile entry.
+ *
+ * Seller entry carries no credential by design, so the limit is what stands
+ * between it and someone enumerating seller tokens from the shop's wifi. It is
+ * generous enough for a real till — shift changes, a device passed between two
+ * cashiers — and far too tight to sweep a staff list.
+ */
+const sellerEntryRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  max: 20,
+  message: 'Too many till sessions opened from this device. Please try again shortly.',
+});
+
 /** Rate limiter for device pairing handshakes: 10 attempts per 5 minutes per IP */
 const pairingRateLimiter = createRateLimiter({
   windowMs: 5 * 60 * 1000,
@@ -59,5 +73,6 @@ const pairingRateLimiter = createRateLimiter({
 module.exports = {
   createRateLimiter,
   loginRateLimiter,
+  sellerEntryRateLimiter,
   pairingRateLimiter,
 };

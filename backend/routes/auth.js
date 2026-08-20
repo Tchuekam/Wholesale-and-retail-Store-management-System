@@ -1,9 +1,10 @@
 const express = require('express');
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
 const { JWT_SECRET, requireAuth, requireAdmin } = require('../middleware/auth');
-const { loginRateLimiter } = require('../middleware/rateLimit');
+const { loginRateLimiter, sellerEntryRateLimiter } = require('../middleware/rateLimit');
 
 const router = express.Router();
 
@@ -54,7 +55,10 @@ router.post('/guest-session', async (req, res) => {
     );
     let user = adminRes.rows[0];
     if (!user) {
-      const hash = await bcrypt.hash('admin123', 10);
+      // Passwordless by construction: a hash of random bytes keeps the NOT NULL
+      // column satisfied without shipping every fresh install a guessable owner
+      // password. Guest admins are reached through guest mode, not /auth/login.
+      const hash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
       const insert = await pool.query(
         `INSERT INTO users (store_id, name, email, password_hash, role, max_discount_percent, is_passwordless)
          VALUES ($1, 'Administrateur', 'admin@store.local', $2, 'admin', 100, true)
@@ -275,6 +279,76 @@ router.post('/pin-login', loginRateLimiter, async (req, res) => {
   }
 });
 
+// POST /api/auth/seller-session — open the till for a cashier who picked their profile
+//
+// The authentication model deliberately puts no credential in front of this: a
+// cashier's identity is "the person standing at this till", and the protection
+// is what the resulting session can reach, not how hard it was to obtain.
+//
+// So the guards are about blast radius, not proof of identity:
+//   - sellers only. A manager or admin id here is refused outright, which is
+//     what stops this being a free escalation to the hub.
+//   - the shop can switch it off (stores.allow_open_seller_entry) and go back
+//     to PIN entry for cashiers.
+//   - rate limited per IP, so the endpoint cannot be swept for seller tokens.
+//   - written to audit_logs, because an unauthenticated entry point that leaves
+//     no trace is one nobody can reason about after the fact.
+//   - the token is scoped to the seller's own role and 12 hours, not the 30 days
+//     a password login gets. A shift, not a month.
+router.post('/seller-session', sellerEntryRateLimiter, async (req, res) => {
+  try {
+    const { user_id, device_id } = req.body;
+    if (!user_id) return res.status(400).json({ error: 'Cashier is required' });
+
+    const { rows } = await pool.query(
+      "SELECT * FROM users WHERE id = $1 AND active = true AND role = 'seller'",
+      [user_id]
+    );
+    const user = rows[0];
+    if (!user) {
+      // 403, not 404, and deliberately so. An older hub that predates this route
+      // answers 404 from the catch-all, and the app treats that as "this hub
+      // cannot do seller sessions" and opens the till locally instead. If a
+      // deleted cashier also produced a 404, the app could not tell the two
+      // apart and would silently sign in someone the owner had just removed.
+      // Reserving 404 for "no such route" keeps that distinction sound.
+      return res.status(403).json({ error: 'Cashier not found or no longer active' });
+    }
+
+    const storeRes = await pool.query(
+      'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url, allow_open_seller_entry FROM stores WHERE id = $1',
+      [user.store_id]
+    );
+    const store = storeRes.rows[0];
+    if (store && store.allow_open_seller_entry === false) {
+      return res.status(403).json({ error: 'This store requires a PIN for cashier sign-in.' });
+    }
+
+    if (device_id) {
+      pool.query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1', [device_id]).catch(() => {});
+    }
+    pool
+      .query('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id])
+      .catch((err) => console.error('last_login_at update failed:', err));
+
+    pool
+      .query(
+        "INSERT INTO audit_logs (store_id, user_id, device_id, action, details) VALUES ($1, $2, $3, 'seller_session_opened', $4)",
+        [user.store_id, user.id, device_id || null, JSON.stringify({ ip: req.ip || null })]
+      )
+      .catch((err) => console.error('audit log write failed:', err));
+
+    const payload = { ...tokenPayload(user), is_guest: false };
+    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '12h' });
+
+    if (store) delete store.allow_open_seller_entry;
+    res.json({ token, user: payload, store: store || null });
+  } catch (err) {
+    console.error('Seller session error:', err);
+    res.status(500).json({ error: 'Server error opening the till' });
+  }
+});
+
 // GET /api/auth/me
 router.get('/me', requireAuth, async (req, res) => {
   const { rows } = await pool.query(
@@ -400,9 +474,18 @@ router.post('/sellers/:id/pin', requireAuth, requireAdmin, async (req, res) => {
 // POST /api/auth/pin — any signed-in user sets or updates their own PIN
 router.post('/pin', requireAuth, async (req, res) => {
   const { pin } = req.body;
-  const pinHash = pin ? await bcrypt.hash(String(pin), 10) : null;
+  if (pin !== null && pin !== undefined && pin !== '') {
+    const pinStr = String(pin).trim();
+    if (!/^\d{4,8}$/.test(pinStr)) {
+      return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+    }
+  }
+  const pinHash = pin ? await bcrypt.hash(String(pin).trim(), 10) : null;
 
-  await pool.query('UPDATE users SET pin_hash = $1 WHERE id = $2', [pinHash, req.user.id]);
+  await pool.query(
+    'UPDATE users SET pin_hash = $1, pin_set_at = CASE WHEN $1::text IS NULL THEN NULL ELSE now() END, failed_pin_attempts = 0, pin_locked_until = NULL WHERE id = $2',
+    [pinHash, req.user.id]
+  );
   res.json({ ok: true });
 });
 
