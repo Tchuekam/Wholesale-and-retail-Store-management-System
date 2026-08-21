@@ -56,8 +56,43 @@ export function onAuthError(handler: (() => void) | null) {
   authErrorHandler = handler;
 }
 
-async function request<T>(path: string, options: RequestInit & { timeout?: number } = {}): Promise<T> {
-  const { timeout = DEFAULT_TIMEOUT, ...init } = options;
+/**
+ * Asked to produce a token when a request comes back unauthorized. Resolves true
+ * if a usable one is now stored, so the caller can retry.
+ *
+ * This exists because a session and its token have separate lifetimes. Without
+ * it, a screen that happens to fetch before the token lands — or after it
+ * expires — fails permanently and every screen has to grow its own recovery.
+ * One retry here fixes all of them, including the `401 No token provided` that
+ * left the hub screens dead on a restored guest session.
+ */
+let tokenRefresher: (() => Promise<boolean>) | null = null;
+export function onTokenRefresh(handler: (() => Promise<boolean>) | null) {
+  tokenRefresher = handler;
+}
+
+/** Shared so twelve concurrent 401s cause one refresh, not twelve. */
+let inFlightRefresh: Promise<boolean> | null = null;
+function refreshToken(): Promise<boolean> {
+  if (!tokenRefresher) return Promise.resolve(false);
+  if (!inFlightRefresh) {
+    inFlightRefresh = tokenRefresher()
+      .catch(() => false)
+      .finally(() => {
+        inFlightRefresh = null;
+      });
+  }
+  return inFlightRefresh;
+}
+
+interface RequestOptions extends RequestInit {
+  timeout?: number;
+  /** Set on the retry, and on the token endpoints themselves, to stop recursion. */
+  noRetry?: boolean;
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { timeout = DEFAULT_TIMEOUT, noRetry, ...init } = options;
   const token = getToken();
   const deviceId = getHeaderDeviceId();
   const controller = new AbortController();
@@ -115,7 +150,16 @@ async function request<T>(path: string, options: RequestInit & { timeout?: numbe
   }
 
   if (!res.ok) {
-    if (res.status === 401 && token) authErrorHandler?.();
+    if (res.status === 401 && !noRetry) {
+      // Covers both halves of the problem: no token was sent at all (a session
+      // restored before one was minted), and a token that has expired. Either
+      // way, ask for a fresh one and replay the request exactly once.
+      const refreshed = await refreshToken();
+      if (refreshed) return request<T>(path, { ...options, noRetry: true });
+    }
+    // Only report upward once recovery has genuinely failed, so a routine
+    // refresh no longer looks like a revoked session and signs the user out.
+    if (res.status === 401) authErrorHandler?.();
     throw new ApiError(body?.error || `Store request could not be completed (${res.status})`, res.status);
   }
 
@@ -123,14 +167,14 @@ async function request<T>(path: string, options: RequestInit & { timeout?: numbe
 }
 
 export const api = {
-  get: <T>(path: string, opts?: { timeout?: number }) => request<T>(path, { method: 'GET', ...opts }),
-  post: <T>(path: string, data?: unknown, opts?: { timeout?: number }) =>
+  get: <T>(path: string, opts?: { timeout?: number; noRetry?: boolean }) => request<T>(path, { method: 'GET', ...opts }),
+  post: <T>(path: string, data?: unknown, opts?: { timeout?: number; noRetry?: boolean }) =>
     request<T>(path, { method: 'POST', body: data ? JSON.stringify(data) : undefined, ...opts }),
-  put: <T>(path: string, data?: unknown, opts?: { timeout?: number }) =>
+  put: <T>(path: string, data?: unknown, opts?: { timeout?: number; noRetry?: boolean }) =>
     request<T>(path, { method: 'PUT', body: data ? JSON.stringify(data) : undefined, ...opts }),
-  patch: <T>(path: string, data?: unknown, opts?: { timeout?: number }) =>
+  patch: <T>(path: string, data?: unknown, opts?: { timeout?: number; noRetry?: boolean }) =>
     request<T>(path, { method: 'PATCH', body: data ? JSON.stringify(data) : undefined, ...opts }),
-  del: <T>(path: string, opts?: { timeout?: number }) => request<T>(path, { method: 'DELETE', ...opts }),
+  del: <T>(path: string, opts?: { timeout?: number; noRetry?: boolean }) => request<T>(path, { method: 'DELETE', ...opts }),
 };
 
 /**

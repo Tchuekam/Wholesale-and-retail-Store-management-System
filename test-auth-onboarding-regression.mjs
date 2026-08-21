@@ -348,23 +348,26 @@ check('logout and setGuestMode are no longer the same function', () => {
   );
 });
 
-check('A 401 from the server signs the user out (onAuthError was never wired)', () => {
-  const src = readSrc('lib/auth.tsx');
-  assert.match(
-    src,
-    /onAuthError\(\(\)\s*=>\s*logout\(\)\)/,
-    'the auth-error handler must be registered; it was imported and never used'
-  );
+check('A 401 from the server is handled, not ignored (onAuthError was never wired)', () => {
+  const code = readCode('lib/auth.tsx');
+  assert.match(code, /onAuthError\(\(\) => \{/, 'the handler must be registered; it was imported and never used');
+  // A guest re-mints; anyone holding a real credential signs in again.
+  const handler = code.slice(code.indexOf('onAuthError(() => {'), code.indexOf('onTokenRefresh('));
+  assert.match(handler, /ensureGuestToken\(\{ force: true \}\)/);
+  assert.match(handler, /logout\(\);/);
 });
 
 check('Late network responses cannot revive a session that was just ended', () => {
-  const src = readSrc('lib/auth.tsx');
-  assert.match(src, /sessionEpoch/, 'an epoch guard must exist');
+  const code = readCode('lib/auth.tsx');
+  assert.match(code, /sessionEpoch/, 'an epoch guard must exist');
   assert.match(
-    src,
-    /if \(epoch !== sessionEpoch\.current\)/,
+    code,
+    /if \(epoch !== sessionEpoch\.current(\s*\|\|\s*!readSession\(\))?\)/,
     'in-flight responses must compare their epoch before persisting'
   );
+  // The token refresh is the newest such call, and the easiest to forget.
+  const fn = code.slice(code.indexOf('const ensureGuestToken'), code.indexOf('/** Guest mode is now'));
+  assert.match(fn, /epoch !== sessionEpoch\.current \|\| !readSession\(\)/, 'the refresh must be epoch-guarded too');
 });
 
 /* ========================================================================== */
@@ -932,6 +935,171 @@ check('Day-to-day screens are NOT gated', () => {
       `${route} is ordinary daily work and must not prompt for a PIN`
     );
   }
+});
+
+/* ========================================================================== */
+section('[7b] A session without a token must recover by itself');
+/* ========================================================================== */
+
+// Reported from a real shop: the sidebar showed "Administrateur / Admin" and
+// "Synced", while Reports and Ask Magida both answered `401 No token provided`
+// with no way back. A session and its bearer token are separate things with
+// separate lifetimes; sign-in state was durable, token acquisition was a
+// one-shot best-effort call, and nothing ever retried.
+
+await checkAsync('A 401 triggers one refresh and replays the request', async () => {
+  const apiMod = await loadModule('lib/api.ts');
+  localStorage.clear();
+
+  const calls = [];
+  let refreshes = 0;
+
+  globalThis.fetch = async (url, init) => {
+    const auth = init?.headers?.Authorization || null;
+    calls.push(auth);
+    if (!auth) {
+      return new Response(JSON.stringify({ error: 'No token provided' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ revenue: 725400 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  apiMod.onTokenRefresh(async () => {
+    refreshes++;
+    localStorage.setItem('auth_token', 'minted-token');
+    return true;
+  });
+
+  const result = await apiMod.api.get('/reports/summary');
+
+  assert.deepStrictEqual(result, { revenue: 725400 }, 'the replayed request must return real data');
+  assert.strictEqual(refreshes, 1, 'exactly one refresh');
+  assert.strictEqual(calls.length, 2, 'the request is sent twice: once bare, once with the new token');
+  assert.strictEqual(calls[0], null, 'first attempt carried no token');
+  assert.strictEqual(calls[1], 'Bearer minted-token', 'the replay carried the minted one');
+
+  apiMod.onTokenRefresh(null);
+  localStorage.clear();
+});
+
+await checkAsync('The refresh call itself never recurses', async () => {
+  const apiMod = await loadModule('lib/api.ts');
+  localStorage.clear();
+
+  let attempts = 0;
+  globalThis.fetch = async () => {
+    attempts++;
+    return new Response(JSON.stringify({ error: 'No token provided' }), {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  apiMod.onTokenRefresh(async () => true); // claims success but mints nothing
+
+  await assert.rejects(
+    () => apiMod.api.post('/auth/guest-session', {}, { noRetry: true }),
+    'a noRetry request must surface its 401'
+  );
+  assert.strictEqual(attempts, 1, 'noRetry must not replay — that is what stops infinite recursion');
+
+  apiMod.onTokenRefresh(null);
+  localStorage.clear();
+});
+
+await checkAsync('Concurrent 401s share a single refresh', async () => {
+  const apiMod = await loadModule('lib/api.ts');
+  localStorage.clear();
+
+  let refreshes = 0;
+  globalThis.fetch = async (url, init) => {
+    const auth = init?.headers?.Authorization || null;
+    return new Response(JSON.stringify(auth ? { ok: true } : { error: 'No token provided' }), {
+      status: auth ? 200 : 401,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  apiMod.onTokenRefresh(async () => {
+    refreshes++;
+    await new Promise((r) => setTimeout(r, 20));
+    localStorage.setItem('auth_token', 'shared-token');
+    return true;
+  });
+
+  // A dashboard opening fires several of these at once.
+  const results = await Promise.all([
+    apiMod.api.get('/reports/summary'),
+    apiMod.api.get('/reports/top-products'),
+    apiMod.api.get('/customers'),
+    apiMod.api.get('/inventory/low-stock'),
+  ]);
+
+  assert.strictEqual(results.length, 4);
+  results.forEach((r) => assert.deepStrictEqual(r, { ok: true }));
+  assert.strictEqual(refreshes, 1, `four concurrent 401s must cause one refresh, not four (got ${refreshes})`);
+
+  apiMod.onTokenRefresh(null);
+  localStorage.clear();
+});
+
+await checkAsync('A 401 only signs the user out once recovery has actually failed', async () => {
+  const apiMod = await loadModule('lib/api.ts');
+  localStorage.clear();
+
+  let signedOut = 0;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ error: 'No token provided' }), {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+    });
+  apiMod.onAuthError(() => signedOut++);
+
+  // Refresh succeeds in name but produces nothing usable -> still 401 -> sign out.
+  apiMod.onTokenRefresh(async () => false);
+  await assert.rejects(() => apiMod.api.get('/reports/summary'));
+  assert.strictEqual(signedOut, 1, 'an unrecoverable 401 must still sign the user out');
+
+  apiMod.onAuthError(null);
+  apiMod.onTokenRefresh(null);
+  localStorage.clear();
+});
+
+check('A restored guest session asks for a token on boot', () => {
+  const code = readCode('lib/auth.tsx');
+  assert.match(code, /const ensureGuestToken = useCallback/, 'the helper must exist');
+
+  const boot = code.slice(code.indexOf('const session = migrateLegacySession()'), code.indexOf('const storedStore'));
+  assert.match(boot, /ensureGuestToken\(\)/, 'boot must (re)acquire a token for a restored session');
+
+  assert.match(code, /onTokenRefresh\(\(\) => ensureGuestToken\(\{ force: true \}\)\)/, 'and register it as the refresher');
+});
+
+check('Token acquisition retries when the hub comes back', () => {
+  const code = readCode('lib/auth.tsx');
+  assert.match(code, /addEventListener\('online', onOnline\)/, 'a reconnect listener must exist');
+  // The original failure was permanent precisely because nothing retried.
+  const onlineEffect = code.slice(code.indexOf("function onOnline"), code.indexOf("addEventListener('online'"));
+  assert.match(onlineEffect, /ensureGuestToken\(\)/);
+});
+
+check('Only guest sessions re-mint themselves', () => {
+  const code = readCode('lib/auth.tsx');
+  const fn = code.slice(code.indexOf('const ensureGuestToken'), code.indexOf('/** Guest mode is now'));
+  assert.match(fn, /current\.kind !== 'guest'/, 'an account session has a credential behind it, not a refresh');
+  assert.match(fn, /current\.offline/, 'an offline session holds a synthetic local token; the hub is not involved');
+  assert.match(fn, /noRetry: true/, 'the refresh request must not refresh itself');
+});
+
+check("A guest's expired token refreshes instead of ejecting them", () => {
+  const code = readCode('lib/auth.tsx');
+  const start = code.indexOf('onAuthError(() => {');
+  const handler = code.slice(start, code.indexOf('onTokenRefresh(', start));
+  assert.match(handler, /current\?\.kind === 'guest'/, 'guests get a new token');
+  assert.match(handler, /logout\(\);/, 'everyone else signs in again');
 });
 
 /* ========================================================================== */

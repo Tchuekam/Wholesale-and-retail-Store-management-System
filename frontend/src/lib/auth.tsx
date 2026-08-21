@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api, setToken, ApiError, onAuthError, shouldFallBackOffline } from './api';
+import { api, setToken, ApiError, onAuthError, onTokenRefresh, shouldFallBackOffline } from './api';
 import {
   rememberCredential,
   forgetCredential,
@@ -158,25 +158,73 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setEntryScreen(entryScreenFor({ onboarded: isOnboarded(), hasStaff: hasCachedStaff() }));
   }, []);
 
+  /**
+   * Make sure a guest session actually holds an API token.
+   *
+   * A session and its bearer token are two different things with two different
+   * lifetimes, and conflating them is what broke the hub screens: sign-in state
+   * was made durable in localStorage while token acquisition stayed a one-shot,
+   * best-effort call. A device could then sit there looking perfectly signed in
+   * — sidebar, name, role, "Synced" — while every server-backed screen answered
+   * `401 No token provided`, with nothing anywhere that would ever try again.
+   *
+   * Three ordinary things put a device in that state:
+   *
+   *   - upgrading from a build whose session predates this one, so the session
+   *     is restored but no token was ever minted for it;
+   *   - the single guest-session call timing out or failing, since the session
+   *     is persisted before the request and the failure was swallowed;
+   *   - the token simply expiring.
+   *
+   * None of them were recoverable, and none of them looked like an auth problem:
+   * the API client only reports a 401 upward when it actually sent a token
+   * (`res.status === 401 && token`), so with no token there was no sign-out and
+   * no prompt — just a dead screen.
+   *
+   * Only guest sessions can re-mint themselves; that is the whole point of the
+   * guest endpoint. A real account has a credential behind it, so a missing
+   * token there is a sign-in, not a refresh.
+   */
+  const ensureGuestToken = useCallback(
+    async (opts?: { force?: boolean }): Promise<boolean> => {
+      const current = readSession();
+      if (!current || current.kind !== 'guest') return false;
+      if (current.offline) return false; // synthetic local token; the hub is not involved
+      if (!opts?.force && localStorage.getItem('auth_token')) return true;
+
+      const epoch = sessionEpoch.current;
+      try {
+        const res = await api.post<{ token: string; user: AuthUser; store: StoreProfile | null }>(
+          '/auth/guest-session',
+          {},
+          // noRetry: this IS the refresh. Letting it refresh on its own 401 would
+          // recurse.
+          { timeout: 8000, noRetry: true }
+        );
+        // The session may have ended while this was in flight.
+        if (epoch !== sessionEpoch.current || !readSession()) return false;
+        if (!res.token) return false;
+        setToken(res.token);
+        if (res.user) persist({ ...res.user, is_guest: true }, res.store ?? store ?? DEFAULT_STORE, { kind: 'guest' });
+        return true;
+      } catch {
+        // No hub right now. The app runs from its local database regardless, and
+        // the reconnect listener below will try again — which is the part that
+        // was missing.
+        return false;
+      }
+    },
+    [persist, store]
+  );
+
   /** Guest mode is now a deliberate choice, so it is a sign-*in*, not a fallback. */
   const setGuestMode = useCallback(() => {
     sessionEpoch.current += 1;
     setToken(null);
     persist(GUEST_ADMIN_USER, store ?? DEFAULT_STORE, { kind: 'guest' });
     setOfflineSession(false);
-
-    // Ask the hub for a guest token so API calls are authorized. Stamped with
-    // the epoch: if the user signs out while this is in flight, it is dropped.
-    const epoch = sessionEpoch.current;
-    api
-      .post<{ token: string; user: AuthUser; store: StoreProfile | null }>('/auth/guest-session', {}, { timeout: 3000 })
-      .then((res) => {
-        if (epoch !== sessionEpoch.current) return;
-        if (res.token) setToken(res.token);
-        if (res.user) persist({ ...res.user, is_guest: true }, res.store ?? DEFAULT_STORE, { kind: 'guest' });
-      })
-      .catch(() => {});
-  }, [persist, store]);
+    void ensureGuestToken({ force: true });
+  }, [persist, store, ensureGuestToken]);
 
   const adoptSession = useCallback(
     (nextUser: AuthUser, nextStore?: StoreProfile | null, opts?: { offline?: boolean }) => {
@@ -205,6 +253,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(session.user);
       setOfflineSession(session.offline);
       setEntryScreen('/login');
+      // A restored guest session may have no token — see ensureGuestToken.
+      void ensureGuestToken();
     } else {
       setEntryScreen(entryScreenFor({ onboarded: isOnboarded(), hasStaff: hasCachedStaff() }));
     }
@@ -234,9 +284,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
    * never registered, which is why revoked sessions used to linger indefinitely.
    */
   useEffect(() => {
-    onAuthError(() => logout());
-    return () => onAuthError(null);
-  }, [logout]);
+    onAuthError(() => {
+      // A guest's token expiring is not a reason to throw them out — the guest
+      // endpoint exists precisely so the device can mint another. Anyone with a
+      // real credential does need to sign in again.
+      const current = readSession();
+      if (current?.kind === 'guest' && !current.offline) {
+        setToken(null);
+        void ensureGuestToken({ force: true });
+        return;
+      }
+      logout();
+    });
+    // One retry path for every screen: a request that comes back unauthorized
+    // asks for a token and replays itself, instead of each page inventing its
+    // own recovery (or, as before, having none).
+    onTokenRefresh(() => ensureGuestToken({ force: true }));
+    return () => {
+      onAuthError(null);
+      onTokenRefresh(null);
+    };
+  }, [logout, ensureGuestToken]);
+
+  /**
+   * Retry token acquisition when the hub comes back.
+   *
+   * The original failure was permanent because nothing ever retried: a shop that
+   * opened the app before starting its hub stayed unauthorized until someone
+   * thought to clear their browser storage.
+   */
+  useEffect(() => {
+    function onOnline() {
+      void ensureGuestToken();
+    }
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [ensureGuestToken]);
 
   /**
    * Back-navigation must not resurrect a dead session. A normal back press is
