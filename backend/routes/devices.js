@@ -203,12 +203,17 @@ router.get('/staff-list', async (req, res) => {
 
     if (!storeId) return res.json({ staff: [] });
 
+    // The eight preset emergency accounts are deliberately not staff. Listing
+    // them here would put eight people who do not work at this shop on the lock
+    // screen, in front of the real cashiers, forever. They are reachable from
+    // the Emergency Login Credentials screen, which is where a shop looks when
+    // it actually needs them.
     const { rows } = await pool.query(
       `SELECT id, name, email, role, avatar_url, max_discount_percent,
               (pin_hash IS NOT NULL) AS has_pin,
               (password_hash IS NOT NULL AND NOT is_passwordless) AS has_password
        FROM users
-       WHERE store_id = $1 AND active = true
+       WHERE store_id = $1 AND active = true AND NOT is_preset
        ORDER BY role = 'admin' DESC, role = 'manager' DESC, name ASC`,
       [storeId]
     );

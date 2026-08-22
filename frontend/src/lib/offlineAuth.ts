@@ -296,6 +296,9 @@ export type OfflineLoginResult =
 export async function tryOfflinePinLogin(userIdOrEmail: number | string, pin: string): Promise<OfflineLoginResult> {
   const key = String(userIdOrEmail).trim().toLowerCase();
 
+  /** A failure from the stored-credential path, returned only if no preset matches. */
+  let deferred: OfflineLoginResult | null = null;
+
   // 1. Check PBKDF2 verifiers in local store if supported
   if (offlineLoginSupported) {
     const all = readAllStored();
@@ -318,15 +321,23 @@ export async function tryOfflinePinLogin(userIdOrEmail: number | string, pin: st
       if (lockout.locked) {
         return { ok: false, reason: 'locked', lockoutSeconds: lockout.waitSeconds };
       }
-      if (isExpired(stored)) return { ok: false, reason: 'expired' };
 
-      const candidate = await derive(pin, fromBase64(stored.pin_salt), stored.iterations);
-      if (constantTimeEquals(candidate, stored.pin_verifier)) {
-        resetPinFailures(stored.id);
-        return { ok: true, token: stored.token, user: stored.user };
+      // A stale or non-matching stored record must not short-circuit the preset
+      // check below. The emergency accounts are the thing a shop reaches for
+      // when its own credential is the problem, so "your saved copy of this
+      // account expired" is the last moment to stop honouring them. The failure
+      // is remembered and returned only if the presets do not recognise the key
+      // either, so the message the user sees is still the accurate one.
+      if (isExpired(stored)) {
+        deferred = { ok: false, reason: 'expired' };
       } else {
+        const candidate = await derive(pin, fromBase64(stored.pin_salt), stored.iterations);
+        if (constantTimeEquals(candidate, stored.pin_verifier)) {
+          resetPinFailures(stored.id);
+          return { ok: true, token: stored.token, user: stored.user };
+        }
         recordPinFailure(stored.id);
-        return { ok: false, reason: 'bad-pin' };
+        deferred = { ok: false, reason: 'bad-pin' };
       }
     }
   }
@@ -357,9 +368,8 @@ export async function tryOfflinePinLogin(userIdOrEmail: number | string, pin: st
         rememberCredential(user.email, pin, token, user, true).catch(() => {});
       }
       return { ok: true, token, user };
-    } else {
-      return { ok: false, reason: 'bad-pin' };
     }
+    return deferred ?? { ok: false, reason: 'bad-pin' };
   }
 
   // There was a third path here: any account keyed 'admin', '1' or
@@ -374,12 +384,15 @@ export async function tryOfflinePinLogin(userIdOrEmail: number | string, pin: st
   // Nobody is locked out by its removal: the documented preset accounts still
   // work offline, real credentials still verify against the stored PBKDF2
   // verifiers, and guest mode still opens the app with no credential at all.
-  return { ok: false, reason: 'bad-pin' };
+  return deferred ?? { ok: false, reason: 'bad-pin' };
 }
 
 /** Offline password authentication for owners and managers. */
 export async function tryOfflineLogin(email: string, password: string): Promise<OfflineLoginResult> {
   const normalized = email.trim().toLowerCase();
+
+  /** A failure from the stored-credential path, returned only if no preset matches. */
+  let deferred: OfflineLoginResult | null = null;
 
   // 1. First check if credentials were saved in PBKDF2 offline store
   if (offlineLoginSupported) {
@@ -404,8 +417,12 @@ export async function tryOfflineLogin(email: string, password: string): Promise<
     }
 
     if (stored) {
-      if (isExpired(stored)) return { ok: false, reason: 'expired' };
-      if (stored.verifier && stored.salt) {
+      // An expired saved credential is remembered as the failure to report, but
+      // it does not end the attempt: the emergency accounts below are precisely
+      // what a shop uses when its own saved credential has gone stale.
+      if (isExpired(stored)) {
+        deferred = { ok: false, reason: 'expired' };
+      } else if (stored.verifier && stored.salt) {
         const candidate = await derive(password, fromBase64(stored.salt), stored.iterations);
         if (constantTimeEquals(candidate, stored.verifier)) {
           return { ok: true, token: stored.token, user: stored.user };
@@ -443,7 +460,7 @@ export async function tryOfflineLogin(email: string, password: string): Promise<
   // The password twin of the PIN backdoor removed above — 'admin123' or plain
   // 'admin' for admin@store.local — is gone for the same reason. See the note in
   // tryOfflinePinLogin.
-  return { ok: false, reason: 'bad-password' };
+  return deferred ?? { ok: false, reason: 'bad-password' };
 }
 
 export function offlineLoginMessage(

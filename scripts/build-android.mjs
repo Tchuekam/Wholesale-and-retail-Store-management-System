@@ -73,7 +73,12 @@ execSync(`cmd.exe /c "npx cap sync android"`, { cwd: frontendDir, stdio: 'inheri
 
 // 4. Assemble Release APK
 console.log('\n[4/5] Building signed release APK with Gradle...');
-execSync(`cmd.exe /c "gradlew.bat assembleRelease --no-daemon"`, { cwd: androidDir, stdio: 'inherit', env });
+// `gradlew.bat` alone is resolved against PATH, not the working directory, on a
+// machine where Windows has NoDefaultCurrentDirectoryInExePath set — the build
+// then dies with "not recognized as an internal or external command" after the
+// web bundle has already been rebuilt. Name the path explicitly.
+const gradlew = path.join(androidDir, 'gradlew.bat');
+execSync(`"${gradlew}" assembleRelease --no-daemon`, { cwd: androidDir, stdio: 'inherit', env });
 
 const apkSource = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
 if (!fs.existsSync(apkSource)) {
@@ -104,6 +109,7 @@ if (!fs.existsSync(giantEmpireDir)) {
   const versionCode = parts[0] * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0);
 
   const versionNotes = {
+    '1.3.2': 'MAGIDA v1.3.2 — Emergency access repaired: all 8 preset logins (Admin, 2 Managers, 5 Sellers) now sign in by both password and PIN, online or offline. The Admin entry had stopped working once a shop completed setup. The Emergency Credentials screen now signs you in directly instead of only listing codes, and is reachable on a fresh install. Preset accounts no longer clutter the staff lock screen.',
     '1.3.0': 'MAGIDA v1.3.0 — Added pre-configured emergency login accounts (1 Admin, 2 Managers, 5 Sellers), emergency credentials cheat-sheet modal on lock screen, and enhanced zero-friction offline PIN auth.',
     '1.2.0': 'MAGIDA v1.2.0 — Zero-friction setup wizard, local network discovery & DHCP auto-healing, and QR device pairing.',
     '1.1.0': 'MAGIDA v1.1.0 — Tactile UI, intelligence copilot, offline-first sync, and forensic hardening.',

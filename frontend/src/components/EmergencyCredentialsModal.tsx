@@ -1,13 +1,23 @@
 import React, { useState } from 'react';
 import { X, KeyRound, ShieldAlert, Copy, Check, Lock, UserCheck } from 'lucide-react';
-import { PRESET_STAFF_ACCOUNTS } from '../lib/offlineAuth';
+import { PRESET_STAFF_ACCOUNTS, type PresetAccountInfo } from '../lib/offlineAuth';
 
 interface Props {
   isOpen: boolean;
   onClose: () => void;
+  /**
+   * Sign in with this account's PIN / password.
+   *
+   * The screen used to be a wall of text: it printed eight PINs for accounts
+   * that are deliberately not on the lock screen, so there was no card to tap
+   * and no way to type a PIN for one. Every row now carries the two buttons
+   * that actually start the sign-in it is describing.
+   */
+  onUsePin: (account: PresetAccountInfo) => void;
+  onUsePassword: (account: PresetAccountInfo) => void;
 }
 
-export function EmergencyCredentialsModal({ isOpen, onClose }: Props) {
+export function EmergencyCredentialsModal({ isOpen, onClose, onUsePin, onUsePassword }: Props) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   if (!isOpen) return null;
@@ -80,6 +90,7 @@ export function EmergencyCredentialsModal({ isOpen, onClose }: Props) {
                   </div>
                 </div>
 
+                <div className="flex flex-col items-stretch gap-1.5 sm:items-end">
                 <div className="flex items-center gap-3 self-end sm:self-auto font-mono text-[11px]">
                   <div className="flex items-center gap-1 bg-stone-100 dark:bg-stone-800 px-2 py-1 rounded-lg">
                     <span className="text-stone-400">PIN:</span>
@@ -106,6 +117,24 @@ export function EmergencyCredentialsModal({ isOpen, onClose }: Props) {
                       {isCopyPass ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
                     </button>
                   </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 self-end sm:self-auto">
+                  <button
+                    type="button"
+                    onClick={() => onUsePin(acc)}
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 flex items-center gap-1 active:scale-95 transition"
+                  >
+                    <Lock size={11} /> PIN
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUsePassword(acc)}
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-full border border-stone-300 dark:border-stone-700 text-stone-700 dark:text-stone-200 flex items-center gap-1 active:scale-95 transition"
+                  >
+                    <UserCheck size={11} /> Mot de passe
+                  </button>
+                </div>
                 </div>
               </div>
             );

@@ -4,6 +4,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
 const { JWT_SECRET } = require('../middleware/auth');
+const { ensurePresetAccounts } = require('../lib/presetAccounts');
 
 const router = express.Router();
 
@@ -149,8 +150,18 @@ router.post('/init', async (req, res) => {
     const ownerEmail = ownerData.email ? String(ownerData.email).trim().toLowerCase() : `admin@${storeData.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'store'}.local`;
     const isPasswordless = !hasPassword;
 
-    // Remove old placeholder default admin if different email
-    await client.query('DELETE FROM users WHERE email = $1 AND email <> $2', ['admin@store.com', ownerEmail]);
+    // Restore the built-in emergency accounts.
+    //
+    // This line used to DELETE admin@store.com whenever the owner chose a
+    // different email — which is every real shop. It took out the one admin
+    // entry the Emergency Login Credentials screen advertises, so completing
+    // setup was exactly what broke emergency access, and the screen went on
+    // printing a password that could no longer sign anyone in.
+    //
+    // The presets are re-asserted here instead, so a shop that already ran the
+    // old setup gets its emergency admin back on the next save rather than
+    // having to wait for a Hub restart to re-run schema.sql.
+    await ensurePresetAccounts(client, storeId);
 
     // Upsert owner user
     const ownerRes = await client.query(

@@ -69,7 +69,12 @@ interface AuthContextValue {
   entryScreen: EntryScreen;
   checkSetupStatus: () => Promise<boolean>;
   login: (email: string, password: string) => Promise<void>;
-  loginWithPin: (userId: number, pin: string) => Promise<void>;
+  /**
+   * PIN sign-in. Accepts an email as well as a numeric id, because the
+   * emergency accounts are identified by address — they are not in the staff
+   * list, so there is no card to tap and no id to carry.
+   */
+  loginWithPin: (userIdOrEmail: number | string, pin: string) => Promise<void>;
   /** Seller entry by profile selection — no password, no admin PIN. */
   signInAsSeller: (staff: AuthUser) => Promise<void>;
   claimAdminAccount: (data: { name: string; email?: string; password?: string; pin?: string }) => Promise<void>;
@@ -422,11 +427,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const loginWithPin = useCallback(
-    async (userId: number, pin: string) => {
+    async (userIdOrEmail: number | string, pin: string) => {
       const deviceId = await getDeviceId();
+      const byEmail = typeof userIdOrEmail === 'string' && userIdOrEmail.includes('@');
       try {
         const res = await api.post<{ token: string; user: AuthUser; store: StoreProfile | null }>('/auth/pin-login', {
-          user_id: userId,
+          ...(byEmail ? { email: userIdOrEmail } : { user_id: Number(userIdOrEmail) }),
           pin,
           device_id: deviceId,
         });
@@ -442,7 +448,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!unreachable) throw err;
 
         // Server unreachable — fall back to offline PIN verification
-        const offline = await tryOfflinePinLogin(userId, pin);
+        const offline = await tryOfflinePinLogin(userIdOrEmail, pin);
         if (!offline.ok) {
           throw new ApiError(offlineLoginMessage(offline.reason, offline.lockoutSeconds), 0, true);
         }

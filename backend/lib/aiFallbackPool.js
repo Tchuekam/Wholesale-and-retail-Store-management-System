@@ -7,20 +7,23 @@
  * 3. Tier 3: Local Offline Rule Engine (graceful zero-crash offline fallback)
  */
 
-const DEFAULT_GEMINI_KEYS = [
-  'AQ.Ab8RN6Iy02-X58XGHhqhk3Dgn-wu5l51MH9mc1FPNS-XMSgAVA',
-  'AIzaSyCHUq0vVZvnLdFgIQ8erbEb3-kLgb-HbfY',
-  'AIzaSyCjB20_rwM9cQwNSQUgWZ_ok8lczV2IdCQ',
-  'AIzaSyD949XhWw1ASL2GMzbP99XF-vObhvTzciQ',
-  'AIzaSyACyCUP4i-xNvsBqpvTwYVZnOMibxOcoS4',
-  'AQ.Ab8RN6IOv8KtfIgFB3kx6BdVYbOSImVcHjqHaiR43a19iCio_g',
-];
+// No keys are compiled in.
+//
+// Six live Google Gemini keys and three live Groq keys used to sit here as
+// literals, in a tracked file, in a repository on GitHub. Anyone who cloned or
+// forked the repo could bill AI usage to this project, and deleting them here
+// does not un-publish them — the nine keys that were in this file must be
+// treated as compromised and reissued at their provider consoles.
+//
+// A hub gets its keys from GEMINI_API_KEYS / GROQ_API_KEYS in its own .env.
+// With neither set the pool now holds nothing, every tier reports zero healthy
+// keys, and generate() falls through to the Tier-3 local rule engine — the same
+// graceful degradation an offline shop already gets. That is the correct
+// failure mode: a hub with no configured key answers from the local engine
+// instead of quietly spending somebody else's quota.
+const DEFAULT_GEMINI_KEYS = [];
 
-const DEFAULT_GROQ_KEYS = [
-  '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',
-  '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',
-  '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',
-];
+const DEFAULT_GROQ_KEYS = [];
 
 function parseKeys(envVar, defaults) {
   if (typeof envVar === 'string' && envVar.trim()) {

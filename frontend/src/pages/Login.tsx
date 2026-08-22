@@ -19,7 +19,7 @@ import {
 import { useAuth, ApiError } from '../lib/auth';
 import { useT } from '../lib/i18n';
 import { api } from '../lib/api';
-import { getCachedStaffList, cacheStaffList, type OfflineUser } from '../lib/offlineAuth';
+import { getCachedStaffList, cacheStaffList, type OfflineUser, type PresetAccountInfo } from '../lib/offlineAuth';
 import { discoverLocalHubs, DiscoveredHub } from '../lib/discovery';
 import { setServerUrl, getSavedServerUrl, normalizeServerUrl, testServerUrl } from '../lib/serverUrl';
 import { PinPad } from '../components/PinPad';
@@ -35,6 +35,15 @@ export default function Login() {
 
   const [mode, setMode] = useState<'staff_select' | 'pin_entry' | 'password'>('staff_select');
   const [selectedStaff, setSelectedStaff] = useState<OfflineUser | null>(null);
+
+  /**
+   * Who the PIN pad is signing in — a staff id, or an emergency account's email.
+   *
+   * The emergency accounts are not in the staff list on purpose, so they have no
+   * id this device can know. `/auth/pin-login` accepts either, and so does the
+   * offline verifier, so the address is a perfectly good identity for them.
+   */
+  const [pinIdentity, setPinIdentity] = useState<number | string | null>(null);
 
   const [staff, setStaff] = useState<OfflineUser[]>(() => getCachedStaffList());
   const [loadingStaff, setLoadingStaff] = useState(false);
@@ -103,6 +112,7 @@ export default function Login() {
    */
   const handleStaffPick = async (member: OfflineUser) => {
     setSelectedStaff(member);
+    setPinIdentity(member.id);
     setError(null);
 
     if (member.role === 'seller') {
@@ -131,11 +141,12 @@ export default function Login() {
   };
 
   const handlePinSubmit = async (pin: string) => {
-    if (!selectedStaff) return;
+    const identity = pinIdentity ?? selectedStaff?.id;
+    if (identity === null || identity === undefined) return;
     setError(null);
     setLoading(true);
     try {
-      await loginWithPin(selectedStaff.id, pin);
+      await loginWithPin(identity, pin);
       navigate('/', { replace: true });
     } catch (err: any) {
       setError(err instanceof ApiError ? err.message : t('auth.incorrectPin'));
@@ -156,6 +167,36 @@ export default function Login() {
     } finally {
       setLoading(false);
     }
+  };
+
+  /**
+   * Emergency access, PIN. The account is addressed by email because it has no
+   * card on this screen and therefore no id — see `pinIdentity`.
+   */
+  const handleEmergencyPin = (account: PresetAccountInfo) => {
+    setEmergencyModalOpen(false);
+    setError(null);
+    setSelectedStaff({
+      id: -1,
+      store_id: 1,
+      role: account.role,
+      name: account.name,
+      email: account.email,
+      max_discount_percent: account.role === 'admin' ? 100 : account.role === 'manager' ? 20 : 10,
+      has_pin: true,
+      has_password: true,
+    });
+    setPinIdentity(account.email);
+    setMode('pin_entry');
+  };
+
+  /** Emergency access, password. Prefilled so a shop in trouble only taps once. */
+  const handleEmergencyPassword = (account: PresetAccountInfo) => {
+    setEmergencyModalOpen(false);
+    setError(null);
+    setEmail(account.email);
+    setPassword(account.password);
+    setMode('password');
   };
 
   function handleGuest() {
@@ -343,17 +384,22 @@ export default function Login() {
                 >
                   <QrCode size={14} /> {t('auth.scanQr')}
                 </button>
-
-                <button
-                  type="button"
-                  onClick={() => setEmergencyModalOpen(true)}
-                  className="text-xs text-amber-700 dark:text-amber-400 bg-amber-500/10 hover:bg-amber-500/20 font-semibold py-1.5 px-3 rounded-full flex items-center justify-center gap-1.5 transition border border-amber-500/20 mt-1"
-                >
-                  <KeyRound size={13} />
-                  <span>Identifiants de secours (Emergency Access)</span>
-                </button>
               </div>
             )}
+
+            {/* Emergency access is deliberately outside the `staff.length > 0`
+                branch above. It used to render only when the device already had
+                a staff list, which hid it on exactly the devices most likely to
+                need it: a fresh install, or a till whose staff list never
+                loaded. */}
+            <button
+              type="button"
+              onClick={() => setEmergencyModalOpen(true)}
+              className="w-full text-xs text-amber-700 dark:text-amber-400 bg-amber-500/10 hover:bg-amber-500/20 font-semibold py-1.5 px-3 rounded-full flex items-center justify-center gap-1.5 transition border border-amber-500/20"
+            >
+              <KeyRound size={13} />
+              <span>Identifiants de secours (Emergency Access)</span>
+            </button>
           </div>
         )}
 
@@ -379,6 +425,7 @@ export default function Login() {
                 setEmail(selectedStaff.email || '');
                 setPassword('');
                 setError(null);
+                setPinIdentity(null);
                 setMode('password');
               }}
               className="w-full mt-3 text-xs text-stone-500 font-semibold py-1.5 flex items-center justify-center gap-1.5 hover:text-stone-800 dark:hover:text-stone-200"
@@ -524,6 +571,8 @@ export default function Login() {
       <EmergencyCredentialsModal
         isOpen={emergencyModalOpen}
         onClose={() => setEmergencyModalOpen(false)}
+        onUsePin={handleEmergencyPin}
+        onUsePassword={handleEmergencyPassword}
       />
     </CanvasField>
   );
