@@ -1,6 +1,6 @@
 {
   "name": "magida-backend",
-  "version": "1.0.0",
+  "version": "1.4.0",
   "type": "commonjs",
   "main": "server.js",
   "scripts": {

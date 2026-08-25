@@ -103,6 +103,65 @@ router.get('/summary', requireAuth, requireManager, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// CAMPAIGNS (declared before /:id to prevent route collision)
+// ---------------------------------------------------------------------------
+
+router.get('/campaigns/list', requireAuth, requireManager, async (req, res) => {
+  const { rows } = await pool.query(
+    `SELECT c.*, u.name AS created_by_name FROM customer_campaigns c
+     LEFT JOIN users u ON u.id = c.created_by
+     WHERE c.store_id = $1 ORDER BY c.created_at DESC LIMIT 50`,
+    [req.user.store_id]
+  );
+  res.json(rows);
+});
+
+/**
+ * POST /api/customers/campaigns
+ * Body: { name, segment, message }
+ * Records the campaign and returns the recipients with a ready-to-send
+ * `wa_link` per customer — tapping it opens WhatsApp with the text prefilled.
+ */
+router.post('/campaigns', requireAuth, requireManager, async (req, res) => {
+  const name = text(req.body?.name, 120) || 'Campaign';
+  const segment = text(req.body?.segment, 40) || 'at_risk';
+  const message = text(req.body?.message, 1000);
+  if (!message) return res.status(400).json({ error: 'A message is required' });
+
+  const { customers } = await loadSegmented(req.user.store_id);
+  const recipients = (segment === 'vip'
+    ? customers.filter((c) => c.is_vip)
+    : segment === 'all'
+      ? customers
+      : customers.filter((c) => c.segment === segment)
+  ).filter((c) => c.phone);
+
+  const { rows } = await pool.query(
+    `INSERT INTO customer_campaigns (store_id, name, segment, message, customer_count, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+    [req.user.store_id, name, segment, message, recipients.length, req.user.id]
+  );
+
+  res.status(201).json({
+    ...rows[0],
+    recipients: recipients.map((c) => {
+      // Personalise, then encode once for the wa.me deep link.
+      const body = message.replace(/\{name\}/g, c.name || '').replace(/\{points\}/g, String(c.loyalty_points ?? 0));
+      return {
+        id: c.id,
+        name: c.name,
+        phone: c.phone,
+        total_spent: c.total_spent,
+        segment: c.segment,
+        is_vip: c.is_vip,
+        message: body,
+        wa_link: `https://wa.me/${String(c.phone).replace(/[^0-9]/g, '')}?text=${encodeURIComponent(body)}`,
+      };
+    }),
+  });
+});
+
+// ---------------------------------------------------------------------------
 // GET /api/customers/:id — profile with purchase history and loyalty ledger
 // ---------------------------------------------------------------------------
 router.get('/:id', requireAuth, requireManager, async (req, res) => {
@@ -161,13 +220,26 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
 });
 
 router.put('/:id', requireAuth, requireManager, async (req, res) => {
+  const hasName = req.body?.name !== undefined;
+  const hasPhone = req.body?.phone !== undefined;
+  const hasEmail = req.body?.email !== undefined;
+  const hasNotes = req.body?.notes !== undefined;
+
   const { rows } = await pool.query(
-    `UPDATE customers SET name=$1, phone=$2, email=$3, notes=$4
-     WHERE id=$5 AND store_id=$6 RETURNING *`,
+    `UPDATE customers SET
+       name = CASE WHEN $1::boolean THEN $2 ELSE name END,
+       phone = CASE WHEN $3::boolean THEN $4 ELSE phone END,
+       email = CASE WHEN $5::boolean THEN $6 ELSE email END,
+       notes = CASE WHEN $7::boolean THEN $8 ELSE notes END
+     WHERE id = $9 AND store_id = $10 RETURNING *`,
     [
+      hasName,
       text(req.body?.name, 120),
+      hasPhone,
       text(req.body?.phone, 40),
+      hasEmail,
       text(req.body?.email, 120),
+      hasNotes,
       text(req.body?.notes, 500),
       req.params.id,
       req.user.store_id,
@@ -237,70 +309,6 @@ router.post('/:id/loyalty', requireAuth, requireManager, async (req, res) => {
   } finally {
     client.release();
   }
-});
-
-// ---------------------------------------------------------------------------
-// CAMPAIGNS
-//
-// Magida prepares the list and the message; the owner sends it from their own
-// WhatsApp. Sending on their behalf would need a Business API account, a vetted
-// template and a monthly bill — none of which a corner shop has. Preparing the
-// message costs nothing and works offline.
-// ---------------------------------------------------------------------------
-
-router.get('/campaigns/list', requireAuth, requireManager, async (req, res) => {
-  const { rows } = await pool.query(
-    `SELECT c.*, u.name AS created_by_name FROM customer_campaigns c
-     LEFT JOIN users u ON u.id = c.created_by
-     WHERE c.store_id = $1 ORDER BY c.created_at DESC LIMIT 50`,
-    [req.user.store_id]
-  );
-  res.json(rows);
-});
-
-/**
- * POST /api/customers/campaigns
- * Body: { name, segment, message }
- * Records the campaign and returns the recipients with a ready-to-send
- * `wa_link` per customer — tapping it opens WhatsApp with the text prefilled.
- */
-router.post('/campaigns', requireAuth, requireManager, async (req, res) => {
-  const name = text(req.body?.name, 120) || 'Campaign';
-  const segment = text(req.body?.segment, 40) || 'at_risk';
-  const message = text(req.body?.message, 1000);
-  if (!message) return res.status(400).json({ error: 'A message is required' });
-
-  const { customers } = await loadSegmented(req.user.store_id);
-  const recipients = (segment === 'vip'
-    ? customers.filter((c) => c.is_vip)
-    : segment === 'all'
-      ? customers
-      : customers.filter((c) => c.segment === segment)
-  ).filter((c) => c.phone);
-
-  const { rows } = await pool.query(
-    `INSERT INTO customer_campaigns (store_id, name, segment, message, customer_count, created_by)
-     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-    [req.user.store_id, name, segment, message, recipients.length, req.user.id]
-  );
-
-  res.status(201).json({
-    ...rows[0],
-    recipients: recipients.map((c) => {
-      // Personalise, then encode once for the wa.me deep link.
-      const body = message.replace(/\{name\}/g, c.name || '').replace(/\{points\}/g, String(c.loyalty_points ?? 0));
-      return {
-        id: c.id,
-        name: c.name,
-        phone: c.phone,
-        total_spent: c.total_spent,
-        segment: c.segment,
-        is_vip: c.is_vip,
-        message: body,
-        wa_link: `https://wa.me/${String(c.phone).replace(/[^0-9]/g, '')}?text=${encodeURIComponent(body)}`,
-      };
-    }),
-  });
 });
 
 module.exports = router;

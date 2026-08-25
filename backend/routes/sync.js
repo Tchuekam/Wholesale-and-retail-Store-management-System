@@ -196,15 +196,21 @@ router.post('/sales', requireAuth, async (req, res) => {
             ? 100
             : Number(sellerUser?.max_discount_percent ?? 0);
 
-        // Current price floors, to audit any line that came in under one.
-        const productIds = items.map((i) => i.product_id).filter(Boolean);
+        // Current price floors & valid product IDs in this store
+        const rawProductIds = items
+          .map((i) => (Number.isInteger(Number(i.product_id)) && Number(i.product_id) > 0 ? Number(i.product_id) : null))
+          .filter(Boolean);
+        const validProductIds = new Set();
         const floors = new Map();
-        if (productIds.length) {
+        if (rawProductIds.length) {
           const floorRows = await client.query(
             'SELECT id, min_price FROM products WHERE id = ANY($1::int[]) AND store_id = $2',
-            [productIds, req.user.store_id]
+            [rawProductIds, req.user.store_id]
           );
-          floorRows.rows.forEach((r) => floors.set(r.id, r.min_price == null ? null : Number(r.min_price)));
+          floorRows.rows.forEach((r) => {
+            validProductIds.add(r.id);
+            floors.set(r.id, r.min_price == null ? null : Number(r.min_price));
+          });
         }
 
         const lineTotal = items.reduce((sum, i) => sum + i.subtotal, 0);
@@ -244,13 +250,16 @@ router.post('/sales', requireAuth, async (req, res) => {
         const saleId = saleInsert.rows[0].id;
 
         for (const item of items) {
-          const floor = item.product_id ? (floors.get(Number(item.product_id)) ?? null) : null;
+          const numericId =
+            Number.isInteger(Number(item.product_id)) && Number(item.product_id) > 0 ? Number(item.product_id) : null;
+          const resolvedProductId = numericId && validProductIds.has(numericId) ? numericId : null;
+          const floor = resolvedProductId ? (floors.get(resolvedProductId) ?? null) : null;
           const belowFloor = floor != null && item.unit_price < floor - 0.001;
 
-          if (item.product_id) {
+          if (resolvedProductId) {
             try {
               await applyStockMovement(client, {
-                productId: item.product_id,
+                productId: resolvedProductId,
                 storeId: req.user.store_id,
                 type: 'sale',
                 quantity: -item.quantity,
@@ -260,7 +269,7 @@ router.post('/sales', requireAuth, async (req, res) => {
               });
             } catch (stockErr) {
               if (stockErr.status !== 404) throw stockErr;
-              console.warn(`Sale ${sale.local_id}: product ${item.product_id} no longer in store, stock not adjusted`);
+              console.warn(`Sale ${sale.local_id}: product ${resolvedProductId} no longer in store, stock not adjusted`);
             }
           }
 
@@ -271,7 +280,7 @@ router.post('/sales', requireAuth, async (req, res) => {
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
             [
               saleId,
-              item.product_id || null,
+              resolvedProductId,
               text(item.product_name, 200) || 'Unknown item',
               text(item.category_name, 100),
               item.quantity,

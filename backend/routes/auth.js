@@ -546,29 +546,49 @@ router.post('/avatar', requireAuth, async (req, res) => {
 // PUT /api/auth/store
 router.put('/store', requireAuth, requireAdmin, async (req, res) => {
   const { name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url } = req.body;
+
+  const hasName = name !== undefined;
+  const hasAddress = address !== undefined;
+  const hasPhone = phone !== undefined;
+  const hasEmail = email !== undefined;
+  const hasCurrency = currency !== undefined;
+  const hasFooter = receipt_footer !== undefined;
+  const hasMomo = momo_number !== undefined;
+  const hasOm = om_number !== undefined;
+  const hasLogo = logo_url !== undefined;
+
   const { rows } = await pool.query(
     `UPDATE stores SET
-       name = COALESCE($1, name),
-       address = COALESCE($2, address),
-       phone = COALESCE($3, phone),
-       email = COALESCE($4, email),
-       currency = COALESCE($5, currency),
-       receipt_footer = COALESCE($6, receipt_footer),
-       momo_number = COALESCE($7, momo_number),
-       om_number = COALESCE($8, om_number),
-       logo_url = COALESCE($9, logo_url)
-     WHERE id = $10
+       name = CASE WHEN $1::boolean AND $2::text IS NOT NULL THEN $2 ELSE name END,
+       address = CASE WHEN $3::boolean THEN $4 ELSE address END,
+       phone = CASE WHEN $5::boolean THEN $6 ELSE phone END,
+       email = CASE WHEN $7::boolean THEN $8 ELSE email END,
+       currency = CASE WHEN $9::boolean AND $10::text IS NOT NULL THEN $10 ELSE currency END,
+       receipt_footer = CASE WHEN $11::boolean THEN $12 ELSE receipt_footer END,
+       momo_number = CASE WHEN $13::boolean THEN $14 ELSE momo_number END,
+       om_number = CASE WHEN $15::boolean THEN $16 ELSE om_number END,
+       logo_url = CASE WHEN $17::boolean THEN $18 ELSE logo_url END
+     WHERE id = $19
      RETURNING id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url`,
     [
+      hasName,
       name ? String(name).trim() : null,
-      address !== undefined ? (address ? String(address).trim() : null) : null,
-      phone !== undefined ? (phone ? String(phone).trim() : null) : null,
-      email !== undefined ? (email ? String(email).trim() : null) : null,
+      hasAddress,
+      address ? String(address).trim() : null,
+      hasPhone,
+      phone ? String(phone).trim() : null,
+      hasEmail,
+      email ? String(email).trim() : null,
+      hasCurrency,
       currency ? String(currency).trim() : null,
-      receipt_footer !== undefined ? (receipt_footer ? String(receipt_footer).trim() : null) : null,
-      momo_number !== undefined ? (momo_number ? String(momo_number).trim() : null) : null,
-      om_number !== undefined ? (om_number ? String(om_number).trim() : null) : null,
-      logo_url !== undefined ? (logo_url ? String(logo_url).trim() : null) : null,
+      hasFooter,
+      receipt_footer ? String(receipt_footer).trim() : null,
+      hasMomo,
+      momo_number ? String(momo_number).trim() : null,
+      hasOm,
+      om_number ? String(om_number).trim() : null,
+      hasLogo,
+      logo_url ? String(logo_url).trim() : null,
       req.user.store_id,
     ]
   );

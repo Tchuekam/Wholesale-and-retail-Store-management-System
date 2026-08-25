@@ -39,6 +39,87 @@ router.get('/', requireAuth, async (req, res) => {
   res.json(rows);
 });
 
+// ---- Categories (declared before /:id to prevent route collision) ----
+
+router.get('/categories/all', requireAuth, async (req, res) => {
+  const { rows } = await pool.query(
+    `SELECT c.id, c.name, COUNT(p.id) FILTER (WHERE p.active) AS product_count
+     FROM categories c LEFT JOIN products p ON p.category_id = c.id
+     WHERE c.store_id = $1 GROUP BY c.id ORDER BY c.name ASC`,
+    [req.user.store_id]
+  );
+  res.json(rows);
+});
+
+router.post('/categories', requireAuth, requireManager, async (req, res) => {
+  const name = cleanText(req.body.name);
+  if (!name) return res.status(400).json({ error: 'Name required' });
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO categories (store_id, name) VALUES ($1, $2) RETURNING id, name`,
+      [req.user.store_id, name]
+    );
+    res.status(201).json({ ...rows[0], product_count: '0' });
+  } catch (err) {
+    if (err.code === '23505') {
+      const existing = await pool.query(
+        `SELECT id, name FROM categories WHERE store_id = $1 AND lower(name) = lower($2)`,
+        [req.user.store_id, name]
+      );
+      return res.status(200).json({ ...existing.rows[0], product_count: '0' });
+    }
+    console.error('Create category error:', err);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// PUT /api/products/categories/:id — rename
+router.put('/categories/:id', requireAuth, requireManager, async (req, res) => {
+  const name = cleanText(req.body.name);
+  if (!name) return res.status(400).json({ error: 'Name required' });
+  try {
+    const { rows } = await pool.query(
+      `UPDATE categories SET name = $1 WHERE id = $2 AND store_id = $3 RETURNING id, name`,
+      [name, req.params.id, req.user.store_id]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'Category not found' });
+    res.json(rows[0]);
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ error: 'A category with that name already exists' });
+    console.error('Rename category error:', err);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// DELETE /api/products/categories/:id
+router.delete('/categories/:id', requireAuth, requireManager, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const moved = await client.query(
+      `UPDATE products SET category_id = NULL, updated_at = now()
+       WHERE category_id = $1 AND store_id = $2`,
+      [req.params.id, req.user.store_id]
+    );
+    const { rows } = await client.query(
+      `DELETE FROM categories WHERE id = $1 AND store_id = $2 RETURNING id`,
+      [req.params.id, req.user.store_id]
+    );
+    if (!rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Category not found' });
+    }
+    await client.query('COMMIT');
+    res.json({ ok: true, products_uncategorised: moved.rowCount });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Delete category error:', err);
+    res.status(500).json({ error: 'Server error' });
+  } finally {
+    client.release();
+  }
+});
+
 // GET /api/products/:id — single product details
 router.get('/:id', requireAuth, async (req, res) => {
   const { rows } = await pool.query(
@@ -279,87 +360,6 @@ router.post('/:id/restock', requireAuth, requireManager, async (req, res) => {
     await client.query('ROLLBACK');
     console.error('Restock error:', err);
     res.status(err.status || 500).json({ error: err.status ? err.message : 'Server error' });
-  } finally {
-    client.release();
-  }
-});
-
-// ---- Categories ----
-
-router.get('/categories/all', requireAuth, async (req, res) => {
-  const { rows } = await pool.query(
-    `SELECT c.id, c.name, COUNT(p.id) FILTER (WHERE p.active) AS product_count
-     FROM categories c LEFT JOIN products p ON p.category_id = c.id
-     WHERE c.store_id = $1 GROUP BY c.id ORDER BY c.name ASC`,
-    [req.user.store_id]
-  );
-  res.json(rows);
-});
-
-router.post('/categories', requireAuth, requireManager, async (req, res) => {
-  const name = cleanText(req.body.name);
-  if (!name) return res.status(400).json({ error: 'Name required' });
-  try {
-    const { rows } = await pool.query(
-      `INSERT INTO categories (store_id, name) VALUES ($1, $2) RETURNING id, name`,
-      [req.user.store_id, name]
-    );
-    res.status(201).json({ ...rows[0], product_count: '0' });
-  } catch (err) {
-    if (err.code === '23505') {
-      const existing = await pool.query(
-        `SELECT id, name FROM categories WHERE store_id = $1 AND lower(name) = lower($2)`,
-        [req.user.store_id, name]
-      );
-      return res.status(200).json({ ...existing.rows[0], product_count: '0' });
-    }
-    console.error('Create category error:', err);
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-// PUT /api/products/categories/:id — rename
-router.put('/categories/:id', requireAuth, requireManager, async (req, res) => {
-  const name = cleanText(req.body.name);
-  if (!name) return res.status(400).json({ error: 'Name required' });
-  try {
-    const { rows } = await pool.query(
-      `UPDATE categories SET name = $1 WHERE id = $2 AND store_id = $3 RETURNING id, name`,
-      [name, req.params.id, req.user.store_id]
-    );
-    if (!rows[0]) return res.status(404).json({ error: 'Category not found' });
-    res.json(rows[0]);
-  } catch (err) {
-    if (err.code === '23505') return res.status(409).json({ error: 'A category with that name already exists' });
-    console.error('Rename category error:', err);
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-// DELETE /api/products/categories/:id
-router.delete('/categories/:id', requireAuth, requireManager, async (req, res) => {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const moved = await client.query(
-      `UPDATE products SET category_id = NULL, updated_at = now()
-       WHERE category_id = $1 AND store_id = $2`,
-      [req.params.id, req.user.store_id]
-    );
-    const { rows } = await client.query(
-      `DELETE FROM categories WHERE id = $1 AND store_id = $2 RETURNING id`,
-      [req.params.id, req.user.store_id]
-    );
-    if (!rows[0]) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Category not found' });
-    }
-    await client.query('COMMIT');
-    res.json({ ok: true, products_uncategorised: moved.rowCount });
-  } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('Delete category error:', err);
-    res.status(500).json({ error: 'Server error' });
   } finally {
     client.release();
   }

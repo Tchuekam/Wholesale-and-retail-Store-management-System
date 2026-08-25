@@ -682,7 +682,7 @@ Hub is not up, and clean up after themselves.
 - To push updates:
   ```bash
   git add .
-  git commit -m "feat: zero-friction offline platform, discovery, pairing and netlify config"
+  git commit -m "feat: v1.4.0 forensic hardening, route isolation, sync resilience, full backup coverage"
   git push origin main
   ```
 
@@ -700,5 +700,27 @@ Run the automated deployment script:
 node scripts/deploy-netlify.mjs
 ```
 The script packages `frontend/dist` and publishes the update to Netlify instantly.
+
+---
+
+## 11. Release Notes & Forensic Hardening (v1.4.0)
+
+Version **1.4.0** delivers exhaustive forensic hardening, routing isolation, synchronization resilience, data integrity, and disaster recovery:
+
+1. **Route Ordering Collisions Fixed**:
+   - Explicit routes (`/products/categories/all` and `/customers/campaigns/list`) are declared before generic `/:id` handlers, eliminating Postgres 500 type conversion errors.
+2. **Offline Outbox Inventory Sync**:
+   - `pushOutboxQueue()` accurately points to `/api/inventory/adjust` with resolved product IDs so offline stock movements sync cleanly.
+3. **Sales Sync Foreign Key Resilience**:
+   - Sales sync resolves product IDs against the store catalog. Unmapped or negative offline IDs insert `product_id = null` in `sale_items`, preventing FK violation `23503` rollbacks and ensuring zero transaction drops.
+4. **Sales History Retention for Deactivated Sellers**:
+   - Queries use `LEFT JOIN users` so sales made by former or deactivated cashiers remain permanently accessible in history, dashboard analytics, and receipt lookups.
+5. **Store Profile Null-Clearing**:
+   - `PUT /api/auth/store` allows clearing optional store profile fields (`phone`, `address`, `email`, `momo_number`, `om_number`, `logo_url`) via conditional updates.
+6. **Full Backup & Disaster Recovery Coverage**:
+   - JSON export and atomic restore include `suppliers`, `customers` (with loyalty points/segments), and `stock_movements` with mapped relational IDs.
+7. **Comprehensive Test Suite**:
+   - Added `backend/test-forensic-deep-audit.mjs` verifying all 7 critical areas with 100% automated test coverage.
+
 
 

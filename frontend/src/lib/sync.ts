@@ -252,10 +252,17 @@ export async function pushOutboxQueue(): Promise<{ ok: boolean; synced: number }
           await api.del(`/products/${item.payload.id}`);
         }
       } else if (item.entity_type === 'inventory') {
-        await api.post(`/products/${item.payload.product_id}/adjust-stock`, {
-          adjustment: item.payload.delta,
-          reason: item.payload.reason,
-        });
+        const prodId = Number(item.payload.product_id);
+        const currentProd = await db.products.get(prodId);
+        const resolvedId = currentProd?.id && currentProd.id > 0 ? currentProd.id : prodId;
+        if (resolvedId > 0) {
+          await api.post('/inventory/adjust', {
+            product_id: resolvedId,
+            type: 'adjustment',
+            quantity: item.payload.delta,
+            note: item.payload.reason || 'Offline adjustment',
+          });
+        }
       } else if (item.entity_type === 'customer') {
         if (item.action === 'create') {
           const res = await api.post<any>('/customers', item.payload);

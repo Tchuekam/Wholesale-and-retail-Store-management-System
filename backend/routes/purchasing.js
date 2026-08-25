@@ -60,17 +60,37 @@ router.post('/suppliers', requireAuth, requireManager, async (req, res) => {
 });
 
 router.put('/suppliers/:id', requireAuth, requireManager, async (req, res) => {
+  const hasName = req.body?.name !== undefined;
+  const hasPhone = req.body?.phone !== undefined;
+  const hasEmail = req.body?.email !== undefined;
+  const hasAddress = req.body?.address !== undefined;
+  const hasNotes = req.body?.notes !== undefined;
+  const hasLeadTime = req.body?.lead_time_days !== undefined;
+
   const name = text(req.body?.name, 120);
-  if (!name) return res.status(400).json({ error: 'Supplier name is required' });
+  if (hasName && !name) return res.status(400).json({ error: 'Supplier name cannot be empty' });
+
   const { rows } = await pool.query(
-    `UPDATE suppliers SET name=$1, phone=$2, email=$3, address=$4, notes=$5, lead_time_days=$6
-     WHERE id=$7 AND store_id=$8 RETURNING *`,
+    `UPDATE suppliers SET
+       name = CASE WHEN $1::boolean THEN $2 ELSE name END,
+       phone = CASE WHEN $3::boolean THEN $4 ELSE phone END,
+       email = CASE WHEN $5::boolean THEN $6 ELSE email END,
+       address = CASE WHEN $7::boolean THEN $8 ELSE address END,
+       notes = CASE WHEN $9::boolean THEN $10 ELSE notes END,
+       lead_time_days = CASE WHEN $11::boolean THEN $12 ELSE lead_time_days END
+     WHERE id = $13 AND store_id = $14 RETURNING *`,
     [
+      hasName,
       name,
+      hasPhone,
       text(req.body?.phone, 40),
+      hasEmail,
       text(req.body?.email, 120),
+      hasAddress,
       text(req.body?.address, 240),
+      hasNotes,
       text(req.body?.notes, 500),
+      hasLeadTime,
       Math.max(0, Math.min(num(req.body?.lead_time_days, 3), 365)),
       req.params.id,
       req.user.store_id,

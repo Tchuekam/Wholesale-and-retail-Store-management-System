@@ -62,16 +62,16 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
       [storeId]
     ),
     pool.query(
-      `SELECT u.name AS seller_name, COUNT(*) AS sales_count, COALESCE(SUM(s.total), 0) AS revenue
-       FROM sales s JOIN users u ON u.id = s.seller_id
+      `SELECT COALESCE(u.name, 'Unknown Seller') AS seller_name, COUNT(*) AS sales_count, COALESCE(SUM(s.total), 0) AS revenue
+       FROM sales s LEFT JOIN users u ON u.id = s.seller_id
        WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
        GROUP BY u.name ORDER BY revenue DESC`,
       [storeId]
     ),
     pool.query(
-      `SELECT s.id, s.receipt_number, s.total, s.payment_method, s.created_at, u.name AS seller_name,
+      `SELECT s.id, s.receipt_number, s.total, s.payment_method, s.created_at, COALESCE(u.name, 'Unknown Seller') AS seller_name,
               (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) AS item_count
-       FROM sales s JOIN users u ON u.id = s.seller_id
+       FROM sales s LEFT JOIN users u ON u.id = s.seller_id
        WHERE s.store_id = $1 ORDER BY s.created_at DESC LIMIT 8`,
       [storeId]
     ),
@@ -201,9 +201,9 @@ router.get('/breakdown', requireAuth, requireManager, async (req, res) => {
 
   const [bySeller, byProduct, byCategory, byPayment] = await Promise.all([
     pool.query(
-      `SELECT u.id AS seller_id, u.name AS seller_name, COUNT(*) AS sales_count,
+      `SELECT u.id AS seller_id, COALESCE(u.name, 'Unassigned') AS seller_name, COUNT(*) AS sales_count,
               COALESCE(SUM(s.total), 0) AS revenue, COALESCE(SUM(s.discount), 0) AS discount
-       FROM sales s JOIN users u ON u.id = s.seller_id
+       FROM sales s LEFT JOIN users u ON u.id = s.seller_id
        WHERE ${IN_RANGE} GROUP BY u.id, u.name ORDER BY revenue DESC`,
       params
     ),
@@ -284,9 +284,10 @@ router.get('/sales/list', requireAuth, requireManager, async (req, res) => {
   const [rows, count] = await Promise.all([
     pool.query(
       `SELECT s.id, s.local_id, s.receipt_number, s.subtotal, s.discount, s.total, s.payment_method,
-              s.amount_paid, s.status, s.created_at, s.synced_at, s.customer_name, s.customer_phone, u.name AS seller_name,
+              s.amount_paid, s.status, s.created_at, s.synced_at, s.customer_name, s.customer_phone,
+              COALESCE(u.name, 'Unknown Seller') AS seller_name,
               (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) AS item_count
-       FROM sales s JOIN users u ON u.id = s.seller_id
+       FROM sales s LEFT JOIN users u ON u.id = s.seller_id
        WHERE ${where}
        ORDER BY s.created_at DESC
        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
@@ -330,7 +331,7 @@ router.get('/my-sales', requireAuth, async (req, res) => {
 // Sellers may only open their own.
 router.get('/sales/:id', requireAuth, async (req, res) => {
   const sale = await pool.query(
-    `SELECT s.*, u.name AS seller_name FROM sales s JOIN users u ON u.id = s.seller_id
+    `SELECT s.*, COALESCE(u.name, 'Unknown Seller') AS seller_name FROM sales s LEFT JOIN users u ON u.id = s.seller_id
      WHERE s.id = $1 AND s.store_id = $2`,
     [req.params.id, req.user.store_id]
   );

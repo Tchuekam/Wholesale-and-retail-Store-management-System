@@ -13,11 +13,13 @@ function computeChecksum(data) {
 router.get('/status', requireAuth, requireAdmin, async (req, res) => {
   try {
     const storeId = req.user.store_id;
-    const [products, sales, movements, staff] = await Promise.all([
+    const [products, sales, movements, staff, suppliers, customers] = await Promise.all([
       pool.query('SELECT COUNT(*) FROM products WHERE store_id = $1', [storeId]),
       pool.query('SELECT COUNT(*), MAX(created_at) as last_sale FROM sales WHERE store_id = $1', [storeId]),
       pool.query('SELECT COUNT(*) FROM stock_movements WHERE store_id = $1', [storeId]),
       pool.query('SELECT COUNT(*) FROM users WHERE store_id = $1', [storeId]),
+      pool.query('SELECT COUNT(*) FROM suppliers WHERE store_id = $1', [storeId]),
+      pool.query('SELECT COUNT(*) FROM customers WHERE store_id = $1', [storeId]),
     ]);
 
     res.json({
@@ -27,6 +29,8 @@ router.get('/status', requireAuth, requireAdmin, async (req, res) => {
       last_sale_at: sales.rows[0].last_sale,
       stock_movements_count: parseInt(movements.rows[0].count, 10),
       staff_count: parseInt(staff.rows[0].count, 10),
+      suppliers_count: parseInt(suppliers.rows[0].count, 10),
+      customers_count: parseInt(customers.rows[0].count, 10),
       system_time: new Date().toISOString(),
     });
   } catch (err) {
@@ -40,27 +44,32 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
   try {
     const storeId = req.user.store_id;
 
-    const [storeRes, categoriesRes, productsRes, stockRes, salesRes, saleItemsRes, usersRes] = await Promise.all([
-      pool.query('SELECT * FROM stores WHERE id = $1', [storeId]),
-      pool.query('SELECT * FROM categories WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-      pool.query('SELECT * FROM products WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-      pool.query('SELECT * FROM stock_movements WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-      pool.query('SELECT * FROM sales WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-      pool.query(
-        `SELECT si.* FROM sale_items si
-         JOIN sales s ON s.id = si.sale_id
-         WHERE s.store_id = $1 ORDER BY si.id ASC`,
-        [storeId]
-      ),
-      pool.query('SELECT id, name, email, role, active, max_discount_percent, pin_hash FROM users WHERE store_id = $1', [
-        storeId,
-      ]),
-    ]);
+    const [storeRes, categoriesRes, productsRes, stockRes, salesRes, saleItemsRes, usersRes, suppliersRes, customersRes] =
+      await Promise.all([
+        pool.query('SELECT * FROM stores WHERE id = $1', [storeId]),
+        pool.query('SELECT * FROM categories WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+        pool.query('SELECT * FROM products WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+        pool.query('SELECT * FROM stock_movements WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+        pool.query('SELECT * FROM sales WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+        pool.query(
+          `SELECT si.* FROM sale_items si
+           JOIN sales s ON s.id = si.sale_id
+           WHERE s.store_id = $1 ORDER BY si.id ASC`,
+          [storeId]
+        ),
+        pool.query('SELECT id, name, email, role, active, max_discount_percent, pin_hash FROM users WHERE store_id = $1', [
+          storeId,
+        ]),
+        pool.query('SELECT * FROM suppliers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+        pool.query('SELECT * FROM customers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      ]);
 
     const backupData = {
       store: storeRes.rows[0],
       categories: categoriesRes.rows,
       products: productsRes.rows,
+      suppliers: suppliersRes.rows,
+      customers: customersRes.rows,
       stock_movements: stockRes.rows,
       sales: salesRes.rows,
       sale_items: saleItemsRes.rows,
@@ -97,7 +106,16 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
     return res.status(400).json({ error: 'Invalid Magida backup format' });
   }
 
-  const { store, categories = [], products = [], sales = [], sale_items = [], stock_movements = [] } = snapshot.data;
+  const {
+    store,
+    categories = [],
+    products = [],
+    suppliers = [],
+    customers = [],
+    sales = [],
+    sale_items = [],
+    stock_movements = [],
+  } = snapshot.data;
   const storeId = req.user.store_id;
 
   const client = await pool.connect();
@@ -116,6 +134,68 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
          WHERE id = $6`,
         [store.name, store.phone, store.address, store.currency, store.receipt_footer, storeId]
       );
+    }
+
+    // Suppliers map (old id -> new id)
+    const supplierMap = new Map();
+    for (const sup of suppliers) {
+      const existing = await client.query(
+        'SELECT id FROM suppliers WHERE store_id = $1 AND lower(name) = lower($2)',
+        [storeId, sup.name]
+      );
+      if (existing.rows[0]) {
+        supplierMap.set(sup.id, existing.rows[0].id);
+      } else {
+        const inserted = await client.query(
+          `INSERT INTO suppliers (store_id, name, phone, email, address, notes, lead_time_days, active)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+          [
+            storeId,
+            sup.name,
+            sup.phone || null,
+            sup.email || null,
+            sup.address || null,
+            sup.notes || null,
+            sup.lead_time_days || 3,
+            sup.active !== false,
+          ]
+        );
+        supplierMap.set(sup.id, inserted.rows[0].id);
+      }
+    }
+
+    // Customers map (old id -> new id)
+    const customerMap = new Map();
+    for (const cust of customers) {
+      if (cust.phone) {
+        const existing = await client.query('SELECT id FROM customers WHERE store_id = $1 AND phone = $2', [
+          storeId,
+          cust.phone,
+        ]);
+        if (existing.rows[0]) {
+          customerMap.set(cust.id, existing.rows[0].id);
+          continue;
+        }
+      }
+      const inserted = await client.query(
+        `INSERT INTO customers
+           (store_id, name, phone, email, total_spent, visit_count, loyalty_points, notes, active, created_at, last_purchase_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+        [
+          storeId,
+          cust.name || null,
+          cust.phone || null,
+          cust.email || null,
+          cust.total_spent || 0,
+          cust.visit_count || 0,
+          cust.loyalty_points || 0,
+          cust.notes || null,
+          cust.active !== false,
+          cust.created_at || new Date().toISOString(),
+          cust.last_purchase_at || null,
+        ]
+      );
+      customerMap.set(cust.id, inserted.rows[0].id);
     }
 
     // Categories map (old id -> new id)
@@ -180,6 +260,29 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
       }
     }
 
+    // Restore stock movements
+    let restoredMovementsCount = 0;
+    for (const mov of stock_movements) {
+      const mappedProdId = mov.product_id ? (productMap.get(mov.product_id) ?? null) : null;
+      if (!mappedProdId) continue;
+      await client.query(
+        `INSERT INTO stock_movements
+           (store_id, product_id, type, quantity, note, created_by, created_at, balance_after)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          storeId,
+          mappedProdId,
+          mov.type || 'adjustment',
+          mov.quantity || 0,
+          mov.note || 'Restored from backup',
+          req.user.id,
+          mov.created_at || new Date().toISOString(),
+          mov.balance_after || null,
+        ]
+      );
+      restoredMovementsCount++;
+    }
+
     // Sales and Sale Items
     let restoredSalesCount = 0;
     for (const sale of sales) {
@@ -190,15 +293,18 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
       ]);
       if (existingSale.rows[0]) continue;
 
+      const mappedCustId = sale.customer_id ? (customerMap.get(sale.customer_id) ?? null) : null;
+
       const insertedSale = await client.query(
         `INSERT INTO sales
-           (local_id, store_id, seller_id, subtotal, discount, total, payment_method, amount_paid, status, created_at, receipt_number, device_id, customer_name, customer_phone, synced_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now())
+           (local_id, store_id, seller_id, customer_id, subtotal, discount, total, payment_method, amount_paid, status, created_at, receipt_number, device_id, customer_name, customer_phone, synced_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now())
          RETURNING id`,
         [
           sale.local_id,
           storeId,
           req.user.id,
+          mappedCustId,
           sale.subtotal || sale.total,
           sale.discount || 0,
           sale.total,
@@ -244,6 +350,9 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
       restored: {
         categories_count: categories.length,
         products_count: products.length,
+        suppliers_count: suppliers.length,
+        customers_count: customers.length,
+        stock_movements_count: restoredMovementsCount,
         sales_count: restoredSalesCount,
       },
     });
