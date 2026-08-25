@@ -109,6 +109,7 @@ if (!fs.existsSync(giantEmpireDir)) {
   const versionCode = parts[0] * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0);
 
   const versionNotes = {
+    '1.4.0': 'MAGIDA v1.4.0 — Forensic Hardening & Production Reliability: Resolved route ordering collisions, aligned offline outbox inventory sync to /api/inventory/adjust, hardened sales sync against negative/unmapped product IDs with zero transaction loss, preserved sales history and receipts for deactivated staff via LEFT JOINs, supported store profile null-clearing, and delivered full backup & restore coverage for suppliers, customers, and stock movements.',
     '1.3.2': 'MAGIDA v1.3.2 — Emergency access repaired: all 8 preset logins (Admin, 2 Managers, 5 Sellers) now sign in by both password and PIN, online or offline. The Admin entry had stopped working once a shop completed setup. The Emergency Credentials screen now signs you in directly instead of only listing codes, and is reachable on a fresh install. Preset accounts no longer clutter the staff lock screen.',
     '1.3.0': 'MAGIDA v1.3.0 — Added pre-configured emergency login accounts (1 Admin, 2 Managers, 5 Sellers), emergency credentials cheat-sheet modal on lock screen, and enhanced zero-friction offline PIN auth.',
     '1.2.0': 'MAGIDA v1.2.0 — Zero-friction setup wizard, local network discovery & DHCP auto-healing, and QR device pairing.',
