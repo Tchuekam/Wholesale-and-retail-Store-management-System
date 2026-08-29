@@ -26,7 +26,14 @@ function arg(name, fallback) {
   return i !== -1 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
 }
 
-const sitePath = arg('site', join(root, '..', '..', '..', 'GIANTEMPIRE'));
+const GIANT_CANDIDATES = [
+  process.env.GIANTEMPIRE_DIR,
+  arg('site', null),
+  join(root, '..', '..', 'GIANTEMPIRE'),
+  join(root, '..', 'GIANTEMPIRE'),
+  'C:\\Users\\Rostand\\Downloads\\GIANTEMPIRE',
+];
+const sitePath = GIANT_CANDIDATES.find((p) => p && existsSync(p));
 const notes = arg('notes', '');
 
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));

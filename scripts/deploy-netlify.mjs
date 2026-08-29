@@ -1,66 +1,133 @@
-import fs from 'fs';
-import path from 'path';
-import { execSync } from 'child_process';
-import { fileURLToPath } from 'url';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const DIST_DIR = path.join(ROOT_DIR, 'frontend', 'dist');
-const ZIP_PATH = path.join(ROOT_DIR, 'netlify-deploy.zip');
-
+const MAKE_ZIP_SCRIPT = path.join(ROOT_DIR, 'scripts', 'make-zip.py');
 const NETLIFY_TOKEN = 'nfp_xvs77XsthTbf7GjcpKQAzJttjNQdNjj436b6';
-const SITE_ID = 'f20d31e2-ae64-438b-b6a5-963cee35e150'; // magida-pos
 
-console.log('🚀 Packaging frontend/dist for Netlify deployment...');
+const GIANT_CANDIDATES = [
+  process.env.GIANTEMPIRE_DIR,
+  path.resolve(ROOT_DIR, '..', 'GIANTEMPIRE'),
+  path.resolve(ROOT_DIR, '..', '..', 'GIANTEMPIRE'),
+  'C:\\Users\\Rostand\\Downloads\\GIANTEMPIRE',
+];
 
-if (!fs.existsSync(DIST_DIR)) {
-  console.error('❌ frontend/dist not found! Run npm run build first.');
-  process.exit(1);
+function createZip(sourceDir, zipPath) {
+  if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
+  console.log(`📦 Creating clean POSIX archive for ${sourceDir} -> ${zipPath}...`);
+  execSync(`python "${MAKE_ZIP_SCRIPT}" "${sourceDir}" "${zipPath}"`, { stdio: 'inherit' });
 }
 
-// 1. Create zip of dist folder
-if (fs.existsSync(ZIP_PATH)) fs.unlinkSync(ZIP_PATH);
-
-if (process.platform === 'win32') {
-  execSync(
-    `powershell -Command "Compress-Archive -Path '${DIST_DIR}\\*' -DestinationPath '${ZIP_PATH}' -Force"`,
-    { stdio: 'inherit' }
-  );
-} else {
-  execSync(`cd "${DIST_DIR}" && zip -r "${ZIP_PATH}" .`, { stdio: 'inherit' });
+function uploadZipToNetlify(siteId, zipPath) {
+  console.log(`🚀 Uploading ${zipPath} to Netlify site ${siteId}...`);
+  const curlCmd = `curl.exe -s -S -X POST -H "Authorization: Bearer ${NETLIFY_TOKEN}" -H "Content-Type: application/zip" --data-binary "@${zipPath.replace(/\\/g, '/')}" "https://api.netlify.com/api/v1/sites/${siteId}/deploys"`;
+  const resText = execSync(curlCmd).toString();
+  const deploy = JSON.parse(resText);
+  if (!deploy.id) {
+    throw new Error(`Netlify Deploy Error: ${resText}`);
+  }
+  return deploy;
 }
 
-console.log('📦 Uploading deploy bundle to Netlify...');
+export async function deployWebPOS() {
+  const DIST_DIR = path.join(ROOT_DIR, 'frontend', 'dist');
+  const ZIP_PATH = path.join(ROOT_DIR, 'netlify-deploy.zip');
+  const SITE_ID = 'f20d31e2-ae64-438b-b6a5-963cee35e150'; // magida-pos
 
-const zipBuffer = fs.readFileSync(ZIP_PATH);
+  console.log('\n🚀 Deploying Web POS (magida-pos) to Netlify...');
+  if (!fs.existsSync(DIST_DIR)) {
+    throw new Error('frontend/dist not found! Run npm run build first.');
+  }
 
-try {
-  const res = await fetch(`https://api.netlify.com/api/v1/sites/${SITE_ID}/deploys`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${NETLIFY_TOKEN}`,
-      'Content-Type': 'application/zip',
-    },
-    body: zipBuffer,
+  createZip(DIST_DIR, ZIP_PATH);
+
+  try {
+    const deploy = uploadZipToNetlify(SITE_ID, ZIP_PATH);
+    console.log('✅ NETLIFY WEB POS DEPLOYMENT SUCCESSFUL!');
+    console.log(`  Deploy ID:    ${deploy.id}`);
+    console.log(`  State:        ${deploy.state}`);
+    console.log(`  Live URL:     ${deploy.ssl_url || deploy.url || 'https://magida-pos.netlify.app'}`);
+    return deploy;
+  } finally {
+    if (fs.existsSync(ZIP_PATH)) {
+      fs.unlinkSync(ZIP_PATH);
+    }
+  }
+}
+
+export async function deployDownloadsPortal() {
+  const giantEmpireDir = GIANT_CANDIDATES.find((p) => p && fs.existsSync(p));
+  if (!giantEmpireDir) {
+    throw new Error('GIANTEMPIRE directory not found');
+  }
+
+  const SITE_ID = 'f73ff7af-2257-4a51-b9d0-9c99450997b4'; // giantechempire / tchuekam.com
+  const BUILD_DIR = path.join(giantEmpireDir, 'build');
+  const ZIP_PATH = path.join(giantEmpireDir, 'giantempire-deploy.zip');
+
+  // 1. Ensure static/_headers exists
+  const headersPath = path.join(giantEmpireDir, 'static', '_headers');
+  const headersContent = `# Netlify headers for tchuekam.com
+
+# Release manifests - must revalidate immediately so app update checks are fresh
+/downloads/magida/latest.json
+  Cache-Control: no-cache, no-store, must-revalidate
+  Access-Control-Allow-Origin: *
+  Content-Type: application/json
+
+# Versioned Android APK binaries - permanent cache with direct download disposition
+/downloads/magida/MAGIDA-*.apk
+  Content-Type: application/vnd.android.package-archive
+  Content-Disposition: attachment
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=31536000, immutable
+
+# Stable latest Android APK alias - 1 hour cache
+/downloads/magida/MAGIDA-latest.apk
+  Content-Type: application/vnd.android.package-archive
+  Content-Disposition: attachment; filename="MAGIDA-latest.apk"
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=3600, must-revalidate
+
+# OTA Web Bundles
+/downloads/magida/web/*
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=31536000, immutable
+`;
+  fs.writeFileSync(headersPath, headersContent);
+
+  // 2. Build Docusaurus site
+  console.log('\n🏗️  Building GIANTEMPIRE Docusaurus website...');
+  execSync('cmd.exe /c "npm run build"', { cwd: giantEmpireDir, stdio: 'inherit' });
+
+  // 3. Zip build directory with forward slashes
+  createZip(BUILD_DIR, ZIP_PATH);
+
+  // 4. Upload to Netlify
+  try {
+    const deploy = uploadZipToNetlify(SITE_ID, ZIP_PATH);
+    console.log('✅ NETLIFY GIANTEMPIRE DEPLOYED SUCCESSFULLY!');
+    console.log(`  Deploy ID:  ${deploy.id}`);
+    console.log(`  State:      ${deploy.state}`);
+    console.log(`  Live URL:   ${deploy.ssl_url || deploy.url || 'https://tchuekam.com'}`);
+    return deploy;
+  } finally {
+    if (fs.existsSync(ZIP_PATH)) {
+      fs.unlinkSync(ZIP_PATH);
+    }
+  }
+}
+
+// Standalone execution
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
+  deployWebPOS().catch((err) => {
+    console.error('❌ Deploy failed:', err);
+    process.exit(1);
   });
-
-  if (!res.ok) {
-    const errorText = await res.text();
-    throw new Error(`Netlify API Error (${res.status}): ${errorText}`);
-  }
-
-  const deploy = await res.json();
-  console.log('✅ NETLIFY DEPLOYMENT SUCCESSFUL!');
-  console.log(`  Deploy ID:    ${deploy.id}`);
-  console.log(`  State:        ${deploy.state}`);
-  console.log(`  Live URL:     ${deploy.ssl_url || deploy.url || 'http://magida-pos.netlify.app'}`);
-  console.log(`  Deploy URL:   ${deploy.deploy_ssl_url || deploy.deploy_url}`);
-} catch (err) {
-  console.error('❌ Netlify deployment failed:', err.message);
-  process.exit(1);
-} finally {
-  if (fs.existsSync(ZIP_PATH)) {
-    fs.unlinkSync(ZIP_PATH);
-  }
 }
+
+

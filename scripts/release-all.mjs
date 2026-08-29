@@ -82,6 +82,21 @@ async function main() {
     console.warn(`! Manifest verification timed out. Check Netlify dashboard.`);
   }
 
+  // C. Check Android APK Download
+  try {
+    const apkRes = await fetch(`https://tchuekam.com/downloads/magida/MAGIDA-${version}.apk?t=${Date.now()}`, { method: 'HEAD' });
+    console.log(`✓ Release APK (https://tchuekam.com/downloads/magida/MAGIDA-${version}.apk): HTTP ${apkRes.status} (Content-Type: ${apkRes.headers.get('content-type')})`);
+  } catch (err) {
+    console.warn(`! APK HEAD check failed: ${err.message}`);
+  }
+
+  try {
+    const latestApkRes = await fetch(`https://tchuekam.com/downloads/magida/MAGIDA-latest.apk?t=${Date.now()}`, { method: 'HEAD' });
+    console.log(`✓ Stable APK (https://tchuekam.com/downloads/magida/MAGIDA-latest.apk): HTTP ${latestApkRes.status} (Content-Type: ${latestApkRes.headers.get('content-type')})`);
+  } catch (err) {
+    console.warn(`! Latest APK HEAD check failed: ${err.message}`);
+  }
+
   const durationSec = ((Date.now() - startTime) / 1000).toFixed(1);
   console.log('\n================================================================');
   console.log(` ✓ CONTINUOUS DELIVERY RELEASE COMPLETED IN ${durationSec}s`);
