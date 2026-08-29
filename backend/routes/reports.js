@@ -32,7 +32,7 @@ const IN_RANGE = `s.store_id = $1 AND ${localDate('s.created_at')} BETWEEN $2 AN
 router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
   const storeId = req.user.store_id;
 
-  const [totals, cogs, lowStock, topProducts, bySeller, recentSales, inventory, payments] = await Promise.all([
+  const [totals, cogs, lowStock, topProducts, bySeller, recentSales, inventory, payments, expensesRes] = await Promise.all([
     pool.query(
       `SELECT COALESCE(SUM(total), 0) AS revenue,
               COUNT(*) AS sales_count,
@@ -88,16 +88,23 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
        GROUP BY payment_method ORDER BY revenue DESC`,
       [storeId]
     ),
+    pool.query(
+      `SELECT COALESCE(SUM(amount), 0) AS total_expenses
+       FROM expenses WHERE store_id = $1 AND ${localDate('created_at')} = ${today()}`,
+      [storeId]
+    ),
   ]);
 
   const revenue = Number(totals.rows[0].revenue);
   const costOfGoods = Number(cogs.rows[0].cogs);
+  const todayExpenses = Number(expensesRes.rows[0]?.total_expenses || 0);
 
   res.json({
     today_revenue: revenue,
     today_sales_count: Number(totals.rows[0].sales_count),
     today_discount: Number(totals.rows[0].discount),
-    today_profit: revenue - costOfGoods,
+    today_profit: Math.max(0, revenue - costOfGoods - todayExpenses),
+    today_expenses: todayExpenses,
     today_units_sold: Number(cogs.rows[0].units_sold),
     inventory_cost_value: Number(inventory.rows[0].cost_value),
     inventory_retail_value: Number(inventory.rows[0].retail_value),

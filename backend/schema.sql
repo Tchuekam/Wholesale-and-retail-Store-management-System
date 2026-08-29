@@ -538,3 +538,22 @@ WHERE is_preset AND store_id IS DISTINCT FROM (SELECT id FROM stores ORDER BY id
 
 -- Admins are always allowed to discount, whatever the column defaulted to.
 UPDATE users SET max_discount_percent = 100 WHERE role = 'admin' AND max_discount_percent = 0;
+
+-- =============================================================================
+-- OPERATIONAL EXPENSES
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS expenses (
+  id SERIAL PRIMARY KEY,
+  local_id TEXT UNIQUE,
+  store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  category TEXT NOT NULL,
+  amount NUMERIC(12,2) NOT NULL,
+  description TEXT,
+  seller_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  synced_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_expenses_store ON expenses(store_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_expenses_local_id ON expenses(local_id);

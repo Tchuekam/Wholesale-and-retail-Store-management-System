@@ -1,0 +1,125 @@
+const express = require('express');
+const crypto = require('crypto');
+const pool = require('../db');
+const { requireAuth, requireManager } = require('../middleware/auth');
+
+const router = express.Router();
+
+const RAW_TZ = process.env.REPORT_TZ || 'Africa/Douala';
+const TZ = /^[A-Za-z0-9_+\-/]{1,64}$/.test(RAW_TZ) ? RAW_TZ : 'UTC';
+const localDate = (col) => `(${col} AT TIME ZONE '${TZ}')::date`;
+const today = () => `(now() AT TIME ZONE '${TZ}')::date`;
+
+const text = (v, max) => {
+  if (typeof v !== 'string') return null;
+  const cleaned = v.replace(/\s+/g, ' ').trim().slice(0, max);
+  return cleaned || null;
+};
+const num = (v, fallback = 0) => (Number.isFinite(Number(v)) ? Number(v) : fallback);
+
+// GET /api/expenses?from=&to=&limit=&offset=
+router.get('/', requireAuth, requireManager, async (req, res) => {
+  try {
+    const limit = Math.min(num(req.query.limit, 50), 200);
+    const offset = Math.max(0, num(req.query.offset, 0));
+
+    const filters = ['e.store_id = $1'];
+    const params = [req.user.store_id];
+
+    if (req.query.from) {
+      params.push(req.query.from);
+      filters.push(`${localDate('e.created_at')} >= $${params.length}`);
+    }
+    if (req.query.to) {
+      params.push(req.query.to);
+      filters.push(`${localDate('e.created_at')} <= $${params.length}`);
+    }
+
+    const where = filters.join(' AND ');
+    params.push(limit, offset);
+
+    const [list, totals] = await Promise.all([
+      pool.query(
+        `SELECT e.*, COALESCE(u.name, 'Staff') AS seller_name
+         FROM expenses e
+         LEFT JOIN users u ON u.id = e.seller_id
+         WHERE ${where}
+         ORDER BY e.created_at DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      pool.query(
+        `SELECT COUNT(*) AS total_count, COALESCE(SUM(amount), 0) AS total_amount
+         FROM expenses e
+         WHERE ${where}`,
+        params.slice(0, params.length - 2)
+      ),
+    ]);
+
+    res.json({
+      expenses: list.rows,
+      total_count: parseInt(totals.rows[0].total_count, 10),
+      total_amount: Number(totals.rows[0].total_amount),
+      limit,
+      offset,
+    });
+  } catch (err) {
+    console.error('List expenses error:', err);
+    res.status(500).json({ error: 'Failed to list expenses' });
+  }
+});
+
+// POST /api/expenses — Record an operational expense (e.g. generator fuel, bags)
+router.post('/', requireAuth, async (req, res) => {
+  try {
+    const { local_id, category, amount, description, created_at } = req.body;
+    const expenseCategory = text(category, 60) || 'General';
+    const expenseAmount = Math.max(0, num(amount, 0));
+    if (expenseAmount <= 0) {
+      return res.status(400).json({ error: 'Expense amount must be greater than 0' });
+    }
+
+    const localId = local_id || crypto.randomUUID();
+
+    const { rows } = await pool.query(
+      `INSERT INTO expenses (local_id, store_id, category, amount, description, seller_id, created_at, synced_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+       ON CONFLICT (local_id) DO UPDATE SET
+         category = EXCLUDED.category,
+         amount = EXCLUDED.amount,
+         description = EXCLUDED.description
+       RETURNING *`,
+      [
+        localId,
+        req.user.store_id,
+        expenseCategory,
+        expenseAmount,
+        text(description, 300),
+        req.user.id || null,
+        created_at || new Date().toISOString(),
+      ]
+    );
+
+    res.status(201).json(rows[0]);
+  } catch (err) {
+    console.error('Create expense error:', err);
+    res.status(500).json({ error: 'Failed to record expense' });
+  }
+});
+
+// DELETE /api/expenses/:id
+router.delete('/:id', requireAuth, requireManager, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `DELETE FROM expenses WHERE id = $1 AND store_id = $2 RETURNING id`,
+      [req.params.id, req.user.store_id]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'Expense not found' });
+    res.json({ ok: true, id: rows[0].id });
+  } catch (err) {
+    console.error('Delete expense error:', err);
+    res.status(500).json({ error: 'Failed to delete expense' });
+  }
+});
+
+module.exports = router;

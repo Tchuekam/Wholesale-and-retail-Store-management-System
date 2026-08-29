@@ -176,20 +176,20 @@ router.get('/:id', requireAuth, requireManager, async (req, res) => {
     pool.query(
       `SELECT s.id, s.receipt_number, s.total, s.discount, s.payment_method, s.created_at,
               (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) AS item_count
-       FROM sales s WHERE s.customer_id = $1 ORDER BY s.created_at DESC LIMIT 25`,
-      [req.params.id]
+       FROM sales s WHERE s.customer_id = $1 AND s.store_id = $2 ORDER BY s.created_at DESC LIMIT 25`,
+      [req.params.id, req.user.store_id]
     ),
     pool.query(
       `SELECT id, points, type, note, balance_after, created_at
-       FROM loyalty_events WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 25`,
-      [req.params.id]
+       FROM loyalty_events WHERE customer_id = $1 AND store_id = $2 ORDER BY created_at DESC LIMIT 25`,
+      [req.params.id, req.user.store_id]
     ),
     pool.query(
       `SELECT si.product_name, SUM(si.quantity) AS units, SUM(si.subtotal) AS spent
        FROM sale_items si JOIN sales s ON s.id = si.sale_id
-       WHERE s.customer_id = $1
+       WHERE s.customer_id = $1 AND s.store_id = $2
        GROUP BY si.product_name ORDER BY spent DESC LIMIT 8`,
-      [req.params.id]
+      [req.params.id, req.user.store_id]
     ),
     pool.query(`SELECT total_spent FROM customers WHERE store_id = $1 AND active = true`, [req.user.store_id]),
   ]);
@@ -284,8 +284,8 @@ router.post('/:id/loyalty', requireAuth, requireManager, async (req, res) => {
     }
 
     const updated = await client.query(
-      `UPDATE customers SET loyalty_points = loyalty_points + $1 WHERE id = $2 RETURNING *`,
-      [delta, req.params.id]
+      `UPDATE customers SET loyalty_points = loyalty_points + $1 WHERE id = $2 AND store_id = $3 RETURNING *`,
+      [delta, req.params.id, req.user.store_id]
     );
     await client.query(
       `INSERT INTO loyalty_events (store_id, customer_id, points, type, note, balance_after, created_by)

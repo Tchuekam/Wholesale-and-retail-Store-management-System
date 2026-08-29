@@ -438,7 +438,10 @@ router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
        role = COALESCE($2, role),
        max_discount_percent = COALESCE($3, max_discount_percent),
        name = COALESCE($4, name),
-       pin_hash = CASE WHEN $5::boolean THEN $6 ELSE pin_hash END
+       pin_hash = CASE WHEN $5::boolean THEN $6 ELSE pin_hash END,
+       pin_set_at = CASE WHEN $5::boolean THEN (CASE WHEN $6::text IS NULL THEN NULL ELSE now() END) ELSE pin_set_at END,
+       failed_pin_attempts = CASE WHEN $5::boolean THEN 0 ELSE failed_pin_attempts END,
+       pin_locked_until = CASE WHEN $5::boolean THEN NULL ELSE pin_locked_until END
      WHERE id = $7 AND store_id = $8 AND role <> 'admin'
      RETURNING id, name, email, role, active, max_discount_percent, (pin_hash IS NOT NULL) AS has_pin`,
     [
@@ -462,7 +465,11 @@ router.post('/sellers/:id/pin', requireAuth, requireAdmin, async (req, res) => {
   const pinHash = pin ? await bcrypt.hash(String(pin), 10) : null;
 
   const { rows } = await pool.query(
-    `UPDATE users SET pin_hash = $1
+    `UPDATE users SET
+       pin_hash = $1,
+       pin_set_at = CASE WHEN $1::text IS NULL THEN NULL ELSE now() END,
+       failed_pin_attempts = 0,
+       pin_locked_until = NULL
      WHERE id = $2 AND store_id = $3 AND role <> 'admin'
      RETURNING id, name, email, (pin_hash IS NOT NULL) AS has_pin`,
     [pinHash, req.params.id, req.user.store_id]
@@ -497,7 +504,7 @@ router.post('/sellers/:id/password', requireAuth, requireAdmin, async (req, res)
   }
   const hash = await bcrypt.hash(String(password), 10);
   const { rows } = await pool.query(
-    `UPDATE users SET password_hash = $1
+    `UPDATE users SET password_hash = $1, is_passwordless = false
      WHERE id = $2 AND store_id = $3 AND role <> 'admin'
      RETURNING id, name, email`,
     [hash, req.params.id, req.user.store_id]

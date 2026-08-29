@@ -278,7 +278,14 @@ export async function pushOutboxQueue(): Promise<{ ok: boolean; synced: number }
         }
       } else if (item.entity_type === 'expense') {
         if (item.action === 'create') {
-          await api.post('/expenses', item.payload);
+          const res = await api.post<any>('/expenses', item.payload);
+          if (res?.id && item.payload.id < 0) {
+            const existing = await db.expenses.get(item.payload.id);
+            if (existing) {
+              await db.expenses.delete(item.payload.id);
+              await db.expenses.put({ ...existing, id: res.id });
+            }
+          }
         }
       }
 

@@ -44,7 +44,7 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
   try {
     const storeId = req.user.store_id;
 
-    const [storeRes, categoriesRes, productsRes, stockRes, salesRes, saleItemsRes, usersRes, suppliersRes, customersRes] =
+    const [storeRes, categoriesRes, productsRes, stockRes, salesRes, saleItemsRes, usersRes, suppliersRes, customersRes, expensesRes] =
       await Promise.all([
         pool.query('SELECT * FROM stores WHERE id = $1', [storeId]),
         pool.query('SELECT * FROM categories WHERE store_id = $1 ORDER BY id ASC', [storeId]),
@@ -62,6 +62,7 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
         ]),
         pool.query('SELECT * FROM suppliers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
         pool.query('SELECT * FROM customers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+        pool.query('SELECT * FROM expenses WHERE store_id = $1 ORDER BY id ASC', [storeId]),
       ]);
 
     const backupData = {
@@ -70,6 +71,7 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
       products: productsRes.rows,
       suppliers: suppliersRes.rows,
       customers: customersRes.rows,
+      expenses: expensesRes.rows,
       stock_movements: stockRes.rows,
       sales: salesRes.rows,
       sale_items: saleItemsRes.rows,
@@ -101,7 +103,7 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
 
 // POST /api/backup/import — Restore from JSON backup file
 router.post('/import', requireAuth, requireAdmin, async (req, res) => {
-  const { snapshot } = req.body;
+  const snapshot = req.body?.snapshot || req.body;
   if (!snapshot?.data || !snapshot?.magida_backup_version) {
     return res.status(400).json({ error: 'Invalid Magida backup format' });
   }
@@ -112,6 +114,7 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
     products = [],
     suppliers = [],
     customers = [],
+    expenses = [],
     sales = [],
     sale_items = [],
     stock_movements = [],
@@ -220,43 +223,91 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
     const productMap = new Map();
     for (const prod of products) {
       const catId = prod.category_id ? (categoryMap.get(prod.category_id) ?? null) : null;
-      const inserted = await client.query(
-        `INSERT INTO products
-           (local_id, store_id, name, barcode, sku, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier, active)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-         ON CONFLICT (local_id) DO UPDATE SET
-           name = EXCLUDED.name,
-           barcode = EXCLUDED.barcode,
-           sku = EXCLUDED.sku,
-           category_id = EXCLUDED.category_id,
-           price = EXCLUDED.price,
-           min_price = EXCLUDED.min_price,
-           cost = EXCLUDED.cost,
-           stock_quantity = EXCLUDED.stock_quantity,
-           unit = EXCLUDED.unit,
-           low_stock_threshold = EXCLUDED.low_stock_threshold,
-           active = EXCLUDED.active
-         WHERE products.store_id = EXCLUDED.store_id
-         RETURNING id`,
-        [
-          prod.local_id || crypto.randomUUID(),
+
+      // Check if product already exists in this store by local_id or SKU
+      let existingProd = null;
+      if (prod.local_id) {
+        const byLocalId = await client.query('SELECT id FROM products WHERE store_id = $1 AND local_id = $2', [
           storeId,
-          prod.name,
-          prod.barcode || null,
-          prod.sku || null,
-          catId,
-          prod.price || 0,
-          prod.min_price || prod.price || 0,
-          prod.cost || 0,
-          prod.stock_quantity || 0,
-          prod.unit || 'pcs',
-          prod.low_stock_threshold || 5,
-          prod.supplier || null,
-          prod.active !== false,
-        ]
-      );
-      if (inserted.rows[0]) {
-        productMap.set(prod.id, inserted.rows[0].id);
+          prod.local_id,
+        ]);
+        if (byLocalId.rows[0]) existingProd = byLocalId.rows[0];
+      }
+      if (!existingProd && prod.sku) {
+        const bySku = await client.query('SELECT id FROM products WHERE store_id = $1 AND lower(sku) = lower($2)', [
+          storeId,
+          prod.sku,
+        ]);
+        if (bySku.rows[0]) existingProd = bySku.rows[0];
+      }
+
+      if (existingProd) {
+        await client.query(
+          `UPDATE products SET
+             name = $1,
+             barcode = $2,
+             sku = $3,
+             category_id = $4,
+             price = $5,
+             min_price = $6,
+             cost = $7,
+             stock_quantity = $8,
+             unit = $9,
+             low_stock_threshold = $10,
+             supplier = $11,
+             active = $12,
+             updated_at = now()
+           WHERE id = $13 AND store_id = $14`,
+          [
+            prod.name,
+            prod.barcode || null,
+            prod.sku || null,
+            catId,
+            prod.price || 0,
+            prod.min_price || prod.price || 0,
+            prod.cost || 0,
+            prod.stock_quantity || 0,
+            prod.unit || 'pcs',
+            prod.low_stock_threshold || 5,
+            prod.supplier || null,
+            prod.active !== false,
+            existingProd.id,
+            storeId,
+          ]
+        );
+        productMap.set(prod.id, existingProd.id);
+      } else {
+        let targetLocalId = prod.local_id || crypto.randomUUID();
+        const conflictCheck = await client.query('SELECT id FROM products WHERE local_id = $1', [targetLocalId]);
+        if (conflictCheck.rows[0]) {
+          targetLocalId = crypto.randomUUID();
+        }
+
+        const inserted = await client.query(
+          `INSERT INTO products
+             (local_id, store_id, name, barcode, sku, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier, active)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+           RETURNING id`,
+          [
+            targetLocalId,
+            storeId,
+            prod.name,
+            prod.barcode || null,
+            prod.sku || null,
+            catId,
+            prod.price || 0,
+            prod.min_price || prod.price || 0,
+            prod.cost || 0,
+            prod.stock_quantity || 0,
+            prod.unit || 'pcs',
+            prod.low_stock_threshold || 5,
+            prod.supplier || null,
+            prod.active !== false,
+          ]
+        );
+        if (inserted.rows[0]) {
+          productMap.set(prod.id, inserted.rows[0].id);
+        }
       }
     }
 
@@ -287,11 +338,15 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
     let restoredSalesCount = 0;
     for (const sale of sales) {
       if (!sale.local_id) continue;
-      const existingSale = await client.query('SELECT id FROM sales WHERE local_id = $1 AND store_id = $2', [
-        sale.local_id,
-        storeId,
-      ]);
-      if (existingSale.rows[0]) continue;
+      let targetSaleLocalId = sale.local_id;
+      const existingSale = await client.query('SELECT id, store_id FROM sales WHERE local_id = $1', [targetSaleLocalId]);
+      if (existingSale.rows[0]) {
+        if (existingSale.rows[0].store_id === storeId) {
+          continue; // Already restored for this store
+        } else {
+          targetSaleLocalId = crypto.randomUUID(); // Fresh local_id for imported store
+        }
+      }
 
       const mappedCustId = sale.customer_id ? (customerMap.get(sale.customer_id) ?? null) : null;
 
@@ -301,7 +356,7 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now())
          RETURNING id`,
         [
-          sale.local_id,
+          targetSaleLocalId,
           storeId,
           req.user.id,
           mappedCustId,
@@ -343,6 +398,35 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
       }
     }
 
+    // Restore expenses
+    let restoredExpensesCount = 0;
+    for (const exp of expenses) {
+      let expLocalId = exp.local_id || crypto.randomUUID();
+      const expCheck = await client.query('SELECT id, store_id FROM expenses WHERE local_id = $1', [expLocalId]);
+      if (expCheck.rows[0] && expCheck.rows[0].store_id !== storeId) {
+        expLocalId = crypto.randomUUID();
+      }
+      await client.query(
+        `INSERT INTO expenses
+           (local_id, store_id, category, amount, description, seller_id, created_at, synced_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+         ON CONFLICT (local_id) DO UPDATE SET
+           category = EXCLUDED.category,
+           amount = EXCLUDED.amount,
+           description = EXCLUDED.description`,
+        [
+          expLocalId,
+          storeId,
+          exp.category || 'General',
+          exp.amount || 0,
+          exp.description || null,
+          req.user.id,
+          exp.created_at || new Date().toISOString(),
+        ]
+      );
+      restoredExpensesCount++;
+    }
+
     await client.query('COMMIT');
 
     res.json({
@@ -352,6 +436,7 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
         products_count: products.length,
         suppliers_count: suppliers.length,
         customers_count: customers.length,
+        expenses_count: restoredExpensesCount,
         stock_movements_count: restoredMovementsCount,
         sales_count: restoredSalesCount,
       },

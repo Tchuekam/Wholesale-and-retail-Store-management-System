@@ -149,6 +149,16 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
 
     await client.query('BEGIN');
 
+    // Tenant isolation: verify category belongs to this store
+    let verifiedCategoryId = null;
+    if (category_id) {
+      const catCheck = await client.query('SELECT id FROM categories WHERE id = $1 AND store_id = $2', [
+        Number(category_id),
+        req.user.store_id,
+      ]);
+      if (catCheck.rows[0]) verifiedCategoryId = catCheck.rows[0].id;
+    }
+
     const { rows } = await client.query(
       `INSERT INTO products
         (local_id, store_id, name, sku, barcode, category_id, price, min_price, cost, stock_quantity,
@@ -161,7 +171,7 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
         cleanedName,
         cleanText(sku) || null,
         cleanText(barcode) || null,
-        category_id ? Number(category_id) : null,
+        verifiedCategoryId,
         sellPrice,
         floor,
         clampMoney(cost, 0),
@@ -248,7 +258,20 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
 
     const newSku = sku !== undefined ? cleanText(sku) : currentProd.sku;
     const newBarcode = barcode !== undefined ? cleanText(barcode) : currentProd.barcode;
-    const newCatId = category_id !== undefined ? (category_id ? Number(category_id) : null) : currentProd.category_id;
+    
+    let newCatId = currentProd.category_id;
+    if (category_id !== undefined) {
+      if (category_id) {
+        const catCheck = await client.query('SELECT id FROM categories WHERE id = $1 AND store_id = $2', [
+          Number(category_id),
+          req.user.store_id,
+        ]);
+        newCatId = catCheck.rows[0] ? catCheck.rows[0].id : null;
+      } else {
+        newCatId = null;
+      }
+    }
+
     const newPrice = price !== undefined && price !== '' ? clampMoney(price, currentProd.price) : Number(currentProd.price);
     const newCost = cost !== undefined && cost !== '' ? clampMoney(cost, currentProd.cost) : Number(currentProd.cost);
     
