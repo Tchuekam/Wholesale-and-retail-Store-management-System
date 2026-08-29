@@ -19,6 +19,8 @@ const copilotRoutes = require('./routes/copilot');
 const purchasingRoutes = require('./routes/purchasing');
 const customerRoutes = require('./routes/customers');
 const expenseRoutes = require('./routes/expenses');
+const downloadsRoutes = require('./routes/downloads');
+const telemetryRoutes = require('./routes/telemetry');
 
 const pool = require('./db');
 const { getCommitSha, getAppVersion, getVersionCode, BUILD_TIME } = require('./lib/version');
@@ -138,6 +140,8 @@ app.use('/api/copilot', copilotRoutes);
 app.use('/api/purchasing', purchasingRoutes);
 app.use('/api/customers', customerRoutes);
 app.use('/api/expenses', expenseRoutes);
+app.use('/api/downloads', downloadsRoutes);
+app.use('/api/telemetry', telemetryRoutes);
 
 // Serve the built frontend ourselves when it is sitting next to us.
 //

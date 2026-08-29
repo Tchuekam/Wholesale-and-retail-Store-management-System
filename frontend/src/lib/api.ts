@@ -97,6 +97,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   const deviceId = getHeaderDeviceId();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
+  const _startMs = Date.now();
 
   let res: Response;
   try {
@@ -111,6 +112,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       },
     });
   } catch (err: any) {
+    const durationMs = Date.now() - _startMs;
+    // Telemeter network/timeout failures (non-blocking)
+    import('./analytics/perfTracker').then(({ trackApiCall }) => {
+      trackApiCall(path, init.method || 'GET', durationMs, 0, { offline: true }).catch(() => {});
+    }).catch(() => {});
     throw new ApiError(
       err?.name === 'AbortError'
         ? 'The server took too long to respond. Working offline.'
@@ -150,18 +156,26 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   }
 
   if (!res.ok) {
+    const durationMs = Date.now() - _startMs;
+    // Telemeter 5xx errors (non-blocking, non-blocking)
+    if (res.status >= 500) {
+      import('./analytics/perfTracker').then(({ trackApiCall }) => {
+        trackApiCall(path, init.method || 'GET', durationMs, res.status).catch(() => {});
+      }).catch(() => {});
+    }
     if (res.status === 401 && !noRetry) {
-      // Covers both halves of the problem: no token was sent at all (a session
-      // restored before one was minted), and a token that has expired. Either
-      // way, ask for a fresh one and replay the request exactly once.
       const refreshed = await refreshToken();
       if (refreshed) return request<T>(path, { ...options, noRetry: true });
     }
-    // Only report upward once recovery has genuinely failed, so a routine
-    // refresh no longer looks like a revoked session and signs the user out.
     if (res.status === 401) authErrorHandler?.();
     throw new ApiError(body?.error || `Store request could not be completed (${res.status})`, res.status);
   }
+
+  // Log slow successful calls
+  const durationMs = Date.now() - _startMs;
+  import('./analytics/perfTracker').then(({ trackApiCall }) => {
+    trackApiCall(path, init.method || 'GET', durationMs, res.status).catch(() => {});
+  }).catch(() => {});
 
   return body as T;
 }

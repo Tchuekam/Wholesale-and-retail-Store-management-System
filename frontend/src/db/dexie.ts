@@ -108,6 +108,49 @@ export interface TelemetryEvent {
   attempts: number;
 }
 
+/** One app session — opened on launch, closed on pagehide/visibilityhidden. */
+export interface SessionRecord {
+  id: string; // session_id (sess_…)
+  install_id: string;
+  device_id: string | null;
+  user_id: string | null;
+  store_id: string | null;
+  app_version: string;
+  platform: string;
+  started_at: string;
+  /** Updated on every user interaction. Used for crash-recovery duration. */
+  last_activity_at: string;
+  ended_at: string | null;
+  duration_ms: number | null;
+  screen_count: number;
+  recovered: boolean; // true if this session was closed via crash-recovery
+}
+
+/** Local error event — mirrors a subset to Dexie for fleet analysis. */
+export interface LocalErrorEvent {
+  id: string;
+  session_id: string;
+  install_id: string;
+  error_type: string;
+  message: string;
+  stack: string | null;
+  fingerprint: string;
+  screen: string | null;
+  created_at: string;
+  synced: boolean;
+}
+
+/** Local performance measurement. */
+export interface PerfEvent {
+  id: string;
+  session_id: string;
+  name: string;
+  duration_ms: number;
+  tier: 'good' | 'warn' | 'slow' | 'critical';
+  metadata: Record<string, any>;
+  created_at: string;
+}
+
 export interface CachedBroadcast {
   id: string;
   title: string;
@@ -141,6 +184,9 @@ class MarketDB extends Dexie {
   meta!: Table<Meta, string>;
   telemetryEvents!: Table<TelemetryEvent, string>;
   cachedBroadcasts!: Table<CachedBroadcast, string>;
+  sessions!: Table<SessionRecord, string>;
+  errorEvents!: Table<LocalErrorEvent, string>;
+  perfEvents!: Table<PerfEvent, string>;
 
   constructor() {
     super('SupermarketPOS');
@@ -203,6 +249,24 @@ class MarketDB extends Dexie {
       meta: 'key',
       telemetryEvents: 'id, event, status, created_at',
       cachedBroadcasts: 'id, type, start_at, expires_at, dismissed',
+    });
+
+    // v5 adds session records, local error events, and performance events
+    // for the full observability platform.
+    this.version(5).stores({
+      products: 'id, local_id, name, sku, barcode, category_id',
+      categories: 'id, name',
+      customers: 'id, local_id, name, phone, created_at',
+      expenses: 'id, local_id, category, amount, created_at, seller_id',
+      outboxQueue: 'id, entity_type, action, status, created_at',
+      salesQueue: 'local_id, status, created_at, seller_id',
+      meta: 'key',
+      telemetryEvents: 'id, event, status, created_at',
+      cachedBroadcasts: 'id, type, start_at, expires_at, dismissed',
+      // New in v5:
+      sessions: 'id, install_id, started_at, ended_at',
+      errorEvents: 'id, session_id, fingerprint, created_at, synced',
+      perfEvents: 'id, session_id, name, created_at',
     });
   }
 }

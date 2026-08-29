@@ -1,9 +1,11 @@
 import { db, setMeta, setJsonMeta, META, type Product, type QueuedSale, type OutboxItem } from '../db/dexie';
 import { api, isServerReachable, ApiError } from './api';
-import { flushTelemetryQueue } from './telemetry';
+import { flushTelemetryQueue, track } from './telemetry';
 import { syncRemoteControl } from './remoteControl';
 import { syncBroadcastCampaigns } from './broadcasts';
 import { cacheStaffList } from './offlineAuth';
+import { MagidaEvent } from './analytics/events';
+import { trackSyncDuration } from './analytics/perfTracker';
 
 type SyncListener = (status: SyncStatus) => void;
 
@@ -330,6 +332,10 @@ export async function runSync(): Promise<void> {
 
   syncing = true;
   emit({ syncing: true });
+  const syncStart = Date.now();
+
+  await track(MagidaEvent.SYNC_STARTED, {}).catch(() => {});
+
   try {
     const [pushSales, pushOutbox] = await Promise.all([
       pushQueuedSales(),
@@ -339,7 +345,9 @@ export async function runSync(): Promise<void> {
     const pull = await pullCatalog();
     await refreshPendingCount();
 
-    // Secondary tasks (telemetry flush & remote control sync) — non-blocking
+    const syncDuration = Date.now() - syncStart;
+
+    // Secondary tasks — non-blocking
     flushTelemetryQueue().catch(() => {});
     syncRemoteControl().catch(() => {});
     syncBroadcastCampaigns().catch(() => {});
@@ -347,11 +355,34 @@ export async function runSync(): Promise<void> {
     if (pushSales.ok && pull.ok) {
       await pruneOldSyncedRecords();
       emit({ lastSyncedAt: new Date().toISOString(), lastError: null });
+
+      await track(MagidaEvent.SYNC_COMPLETED, {
+        sales_pushed: pushSales.synced,
+        outbox_pushed: pushOutbox.synced,
+        duration_ms: syncDuration,
+      }).catch(() => {});
+      await trackSyncDuration(syncDuration, {
+        sales_pushed: pushSales.synced,
+        outbox_pushed: pushOutbox.synced,
+        ok: true,
+      }).catch(() => {});
     } else {
-      emit({ lastError: pushSales.error || pull.error || 'Sync did not complete' });
+      const err = pushSales.error || pull.error || 'Sync did not complete';
+      emit({ lastError: err });
+      await track(MagidaEvent.SYNC_FAILED, {
+        error: err,
+        duration_ms: syncDuration,
+        phase: !pushSales.ok ? 'push_sales' : 'pull_catalog',
+      }).catch(() => {});
     }
   } catch (err: any) {
-    emit({ lastError: err?.message || 'Sync failed' });
+    const msg = err?.message || 'Sync failed';
+    emit({ lastError: msg });
+    await track(MagidaEvent.SYNC_FAILED, {
+      error: msg,
+      duration_ms: Date.now() - syncStart,
+      phase: 'unknown',
+    }).catch(() => {});
   } finally {
     syncing = false;
     emit({ syncing: false });

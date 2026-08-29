@@ -1,0 +1,11 @@
+{
+  "bundleVersion": "1.5.0",
+  "minShellVersion": "1.0.0",
+  "bundleHash": "sha256:6162378b55f36d920eb8c5f7dfb19bd3fddb96c6d9a6323a5dd1527dafd7b749",
+  "url": "https://tchuekam.com/downloads/magida/web/staging/magida-web-v1.5.0-staging.zip",
+  "size": "0.57 MB",
+  "sizeBytes": 599895,
+  "notes": "Automated battle test bundle verification",
+  "channel": "staging",
+  "releasedAt": "2026-08-29T10:47:34.663Z"
+}

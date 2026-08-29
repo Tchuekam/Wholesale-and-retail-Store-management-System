@@ -4,6 +4,46 @@ All notable changes to the MAGIDA Supermarket Management System and Point of Sal
 
 ---
 
+## [1.5.0] - 2026-08-29
+
+### 🛰️ Fleet Telemetry, Observability, Remote Control & OTA Platform
+
+#### Added & Enhanced
+- **Global Device & Session Identity Hierarchy**:
+  - Authoritative identity model: `install_id` (permanent per install), `device_id` (hardware-scoped), `session_id` (ephemeral per open), and `user_id` / `store_id`.
+  - Auto-attached metadata to all system events, errors, and performance traces.
+
+- **Session Lifecycle & Crash Recovery Engine**:
+  - Measures true session duration from `last_activity_at` (30s heartbeat) to protect metrics during sudden mobile OS kills.
+  - Automatically identifies and recovers orphaned unclosed sessions upon cold boot.
+
+- **Canonical Event Taxonomy & Telemetry Transport**:
+  - Canonical event registry (`screen_viewed`, `sale_completed`, `sync_completed`, `js_error`, `app_error`, etc.).
+  - Offline-first queuing in Dexie v5 with 7-day TTL, PII scrubbing, and 5-minute background batch flushing to PostHog.
+
+- **Global Error Boundaries & Real-World Performance Monitors**:
+  - Captures uncaught JS errors, unhandled promise rejections, and React render crashes with fingerprint deduplication.
+  - Real-world timing for app startup (Navigation Timing API), API requests (>200ms threshold), and background sync cycles.
+
+- **Dynamic Remote Configuration & Scoped Feature Flags**:
+  - Bounds-checked remote config with 3-tier fallback (memory -> localStorage -> safe hardcoded defaults).
+  - Deterministic hash-based percentage rollouts (0-100%) and instant kill-switches.
+  - Emergency maintenance mode blocker with live countdown timer and admin bypass gate.
+
+- **3-Tier OTA Update System & Web Bundle Hotfixes**:
+  - Tier-2 OTA updater for Android: deploys JS/CSS hotfixes without requiring full APK reinstallation.
+  - Built-in cryptographic SHA-256 integrity verification before bundle extraction.
+  - CLI packaging tool `scripts/publish-web-bundle.mjs` for release artifact creation.
+
+- **Download Tracking Proxy & Backend API**:
+  - `GET /api/downloads/magida.apk` counted redirect proxy with SHA-256 IP anonymization.
+  - `POST /api/telemetry/errors` & `POST /api/telemetry/heartbeat` backend intake routes with Postgres mirroring.
+
+- **Standalone Private Command Center**:
+  - Isolated owner dashboard in `private-command-center/` for fleet management, download analytics, and error tracking across multiple store hubs.
+
+---
+
 ## [1.4.0] - 2026-08-25
 
 ### 🛡️ Forensic Hardening, Route Isolation & Sync Resilience

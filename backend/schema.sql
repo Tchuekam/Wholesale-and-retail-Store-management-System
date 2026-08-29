@@ -557,3 +557,55 @@ CREATE TABLE IF NOT EXISTS expenses (
 
 CREATE INDEX IF NOT EXISTS idx_expenses_store ON expenses(store_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_expenses_local_id ON expenses(local_id);
+
+-- =============================================================================
+-- TELEMETRY & OBSERVABILITY TABLES (added v1.5.0)
+-- =============================================================================
+
+-- APK Download tracking
+-- Records every APK download routed through /api/downloads/magida.apk.
+-- IPs are SHA-256 hashed before storage.
+CREATE TABLE IF NOT EXISTS downloads (
+  id SERIAL PRIMARY KEY,
+  version TEXT NOT NULL DEFAULT 'latest',
+  source TEXT NOT NULL DEFAULT 'unknown',
+  platform TEXT,
+  channel TEXT NOT NULL DEFAULT 'production',
+  user_agent TEXT,
+  ip_hash TEXT,
+  referrer TEXT,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_downloads_created ON downloads(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_downloads_version ON downloads(version, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_downloads_channel ON downloads(channel, created_at DESC);
+
+-- Error telemetry mirror
+-- Subset of PostHog events mirrored here for fleet-level error analysis
+-- without requiring the PostHog API. Stack traces are NOT stored here — only
+-- metadata for aggregation.
+CREATE TABLE IF NOT EXISTS error_reports (
+  id SERIAL PRIMARY KEY,
+  error_id TEXT UNIQUE NOT NULL,
+  install_id TEXT,
+  device_id TEXT,
+  store_id INTEGER,
+  session_id TEXT,
+  app_version TEXT,
+  platform TEXT,
+  screen TEXT,
+  error_type TEXT NOT NULL,
+  error_message TEXT,
+  fingerprint TEXT,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_errors_fingerprint ON error_reports(fingerprint, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_errors_version ON error_reports(app_version, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_errors_install ON error_reports(install_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_errors_created ON error_reports(created_at DESC);
+
+-- Add app_version tracking to devices table (for fleet version distribution)
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS app_version TEXT;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS install_id TEXT;
+

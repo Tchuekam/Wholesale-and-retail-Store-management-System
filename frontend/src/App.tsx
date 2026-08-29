@@ -1,5 +1,5 @@
-import React, { useEffect } from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './lib/auth';
 import { ProtectedRoute, homeFor } from './components/ProtectedRoute';
 import { ToastProvider } from './components/ui/Toast';
@@ -8,9 +8,18 @@ import { I18nProvider, useI18n, localeTag } from './lib/i18n';
 import { startAutoSync, stopAutoSync } from './lib/sync';
 import { startConnectionMonitoring } from './lib/connectionState';
 import { setCurrency, setLocale } from './lib/format';
-import { initTelemetry, trackEvent } from './lib/telemetry';
+import { initTelemetry, track } from './lib/telemetry';
 import { syncRemoteControl } from './lib/remoteControl';
 import { syncBroadcastCampaigns } from './lib/broadcasts';
+import { startSession, updateSessionContext } from './lib/sessionTracker';
+import { initErrorTracker } from './lib/analytics/errorTracker';
+import { initRemoteConfig, syncRemoteConfig, getRemoteConfig } from './lib/analytics/remoteConfig';
+import { setIdentityContext } from './lib/identity';
+import { useRouteAnalytics } from './lib/analytics/useRouteAnalytics';
+import { trackStartupTime } from './lib/analytics/perfTracker';
+import { runWebBundleUpdateCheck } from './lib/webBundleUpdater';
+import { MagidaEvent } from './lib/analytics/events';
+import { MaintenanceScreen } from './components/MaintenanceScreen';
 
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { UpdateBanner } from './components/UpdateBanner';
@@ -54,22 +63,39 @@ function SessionEffects() {
   const { user, store } = useAuth();
   const { language } = useI18n();
 
+  // Route analytics — fires SCREEN_VIEWED on every navigation
+  useRouteAnalytics();
+
+  // One-time platform initialization
   useEffect(() => {
+    // Order matters: identity → config → telemetry → session → errors → perf
+    initRemoteConfig();
     initTelemetry().catch(() => {});
+    startSession().catch(() => {});
+    initErrorTracker();
+    trackStartupTime();
     syncRemoteControl().catch(() => {});
     syncBroadcastCampaigns().catch(() => {});
+    // Check for Android web bundle hotfix
+    runWebBundleUpdateCheck().catch(() => {});
+    // Refresh remote config every 30 minutes
+    const configRefreshId = setInterval(() => syncRemoteConfig().catch(() => {}), 30 * 60 * 1000);
+    return () => clearInterval(configRefreshId);
   }, []);
 
+  // Update identity context + heartbeat when user / store changes
   useEffect(() => {
     if (user && store) {
-      trackEvent('user_session', {
-        user_id: user.id,
-        user_name: user.name,
+      setIdentityContext({ userId: String(user.id), storeId: String(store.id) });
+      updateSessionContext({ userId: String(user.id), storeId: String(store.id) }).catch(() => {});
+      track(MagidaEvent.SESSION_STARTED, {
         user_role: user.role,
         store_id: store.id,
         store_name: store.name,
       }).catch(() => {});
       syncRemoteControl({ id: store.id, name: store.name, email: user.email }).catch(() => {});
+    } else if (!user) {
+      setIdentityContext({ userId: null, storeId: null });
     }
   }, [user, store]);
 
@@ -97,6 +123,34 @@ function SessionEffects() {
   return null;
 }
 
+function MaintenanceGate({ children }: { children: React.ReactNode }) {
+  const { user } = useAuth();
+  const [config, setConfig] = useState(getRemoteConfig());
+  const [adminOverride, setAdminOverride] = useState(false);
+
+  useEffect(() => {
+    const id = setInterval(() => setConfig(getRemoteConfig()), 15000);
+    return () => clearInterval(id);
+  }, []);
+
+  const isAdmin = user?.role === 'admin';
+  const inMaintenance = config.maintenance_mode && !adminOverride;
+  const roleAllowed = isAdmin || (config.maintenance_allowed_roles ?? ['admin']).includes(user?.role ?? '');
+
+  if (inMaintenance && !roleAllowed) {
+    return (
+      <MaintenanceScreen
+        message={config.maintenance_message}
+        endAt={config.maintenance_end}
+        isAdmin={isAdmin}
+        onAdminOverride={isAdmin ? () => setAdminOverride(true) : undefined}
+      />
+    );
+  }
+
+  return <>{children}</>;
+}
+
 export default function App() {
   return (
     <ErrorBoundary>
@@ -106,93 +160,82 @@ export default function App() {
             <AuthProvider>
               <BrowserRouter>
                 <SessionEffects />
-                <Routes>
-                  <Route path="/welcome" element={<Welcome />} />
-                  <Route path="/login" element={<Login />} />
-                  <Route path="/setup" element={<SetupWizard />} />
+                <MaintenanceGate>
+                  <Routes>
+                    <Route path="/welcome" element={<Welcome />} />
+                    <Route path="/login" element={<Login />} />
+                    <Route path="/setup" element={<SetupWizard />} />
 
-                  {/* Admin + manager. Staff and settings are admin-only, enforced again on the server. */}
-                  <Route
-                    path="/admin"
-                    element={
-                      <ProtectedRoute roles={['admin', 'manager']}>
-                        <AdminLayout />
-                      </ProtectedRoute>
-                    }
-                  >
-                    <Route index element={<Dashboard />} />
-                    <Route path="products" element={<Products />} />
-                    <Route path="inventory" element={<Inventory />} />
-                    <Route path="sales" element={<SalesHistory />} />
-                    <Route path="reports" element={<Reports />} />
-                    {/* Intelligence: available to managers too — these are the
-                        screens that change what a manager does each morning. */}
-                    <Route path="copilot" element={<Copilot />} />
-                    <Route path="purchasing" element={<Purchasing />} />
-                    <Route path="customers" element={<CustomersPage />} />
-                    {/* Sensitive: staff, security, backup/restore and store
-                        configuration sit behind the Admin PIN as well as the
-                        admin role. Selling never asks for it. */}
+                    {/* Admin + manager routes */}
                     <Route
-                      path="sellers"
+                      path="/admin"
                       element={
-                        <ProtectedRoute roles={['admin']}>
-                          <AdminPinRoute>
-                            <Sellers />
-                          </AdminPinRoute>
+                        <ProtectedRoute roles={['admin', 'manager']}>
+                          <AdminLayout />
                         </ProtectedRoute>
                       }
-                    />
-                    <Route
-                      path="connection"
-                      element={
-                        <ProtectedRoute roles={['admin']}>
-                          <AdminPinRoute>
-                            <ConnectionCenter />
-                          </AdminPinRoute>
-                        </ProtectedRoute>
-                      }
-                    />
-                    <Route
-                      path="backup"
-                      element={
-                        <ProtectedRoute roles={['admin']}>
-                          <AdminPinRoute>
-                            <BackupRestore />
-                          </AdminPinRoute>
-                        </ProtectedRoute>
-                      }
-                    />
-                    <Route
-                      path="settings"
-                      element={
-                        <ProtectedRoute roles={['admin']}>
-                          <AdminPinRoute>
-                            <Settings />
-                          </AdminPinRoute>
-                        </ProtectedRoute>
-                      }
-                    />
-                  </Route>
+                    >
+                      <Route index element={<Dashboard />} />
+                      <Route path="products" element={<Products />} />
+                      <Route path="inventory" element={<Inventory />} />
+                      <Route path="sales" element={<SalesHistory />} />
+                      <Route path="reports" element={<Reports />} />
+                      <Route path="copilot" element={<Copilot />} />
+                      <Route path="purchasing" element={<Purchasing />} />
+                      <Route path="customers" element={<CustomersPage />} />
+                      <Route
+                        path="sellers"
+                        element={
+                          <ProtectedRoute roles={['admin']}>
+                            <AdminPinRoute><Sellers /></AdminPinRoute>
+                          </ProtectedRoute>
+                        }
+                      />
+                      <Route
+                        path="connection"
+                        element={
+                          <ProtectedRoute roles={['admin']}>
+                            <AdminPinRoute><ConnectionCenter /></AdminPinRoute>
+                          </ProtectedRoute>
+                        }
+                      />
+                      <Route
+                        path="backup"
+                        element={
+                          <ProtectedRoute roles={['admin']}>
+                            <AdminPinRoute><BackupRestore /></AdminPinRoute>
+                          </ProtectedRoute>
+                        }
+                      />
+                      <Route
+                        path="settings"
+                        element={
+                          <ProtectedRoute roles={['admin']}>
+                            <AdminPinRoute><Settings /></AdminPinRoute>
+                          </ProtectedRoute>
+                        }
+                      />
+                    </Route>
 
-                  {/* The till. Managers and admins can open it too — small shops share a device. */}
-                  <Route
-                    path="/pos"
-                    element={
-                      <ProtectedRoute>
-                        <POSLayout />
-                      </ProtectedRoute>
-                    }
-                  >
-                    <Route index element={<POS />} />
-                    <Route path="my-sales" element={<MySales />} />
-                    <Route path="settings" element={<SellerSettings />} />
-                  </Route>
+                    {/* The till */}
+                    <Route
+                      path="/pos"
+                      element={
+                        <ProtectedRoute>
+                          <POSLayout />
+                        </ProtectedRoute>
+                      }
+                    >
+                      <Route index element={<POS />} />
+                      <Route path="my-sales" element={<MySales />} />
+                      <Route path="settings" element={<SellerSettings />} />
+                    </Route>
 
-                  <Route path="/" element={<HomeRedirect />} />
-                  <Route path="*" element={<HomeRedirect />} />
-                </Routes>
-                {/* Outside Routes: a published update is worth knowing about on any screen */}
+                    <Route path="/" element={<HomeRedirect />} />
+                    <Route path="*" element={<HomeRedirect />} />
+                  </Routes>
+                </MaintenanceGate>
+                {/* Outside Routes: update banner shows on any screen */}
                 <UpdateBanner />
               </BrowserRouter>
             </AuthProvider>

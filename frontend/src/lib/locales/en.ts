@@ -96,6 +96,7 @@ export const en = {
   'nav.devices': 'Devices & Network',
   'nav.backup': 'Data & Backups',
   'nav.settings': 'Settings',
+  'nav.command_center': 'Command Center',
   'nav.sell': 'Sell',
   'nav.mySales': 'My sales',
   'nav.adminPanel': '{role} panel',

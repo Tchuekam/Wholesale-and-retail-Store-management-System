@@ -147,6 +147,7 @@ export const fub: Record<string, string> = {
   'nav.reports': 'Rapports',
   'nav.sellers': 'Yeeyoobe',
   'nav.settings': 'Paramètres',
+  'nav.command_center': 'Centre de commande',
   'nav.more': 'Fesoo',
   'nav.menu': 'Menu',
   'nav.operations': 'Kugal',

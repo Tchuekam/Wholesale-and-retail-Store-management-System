@@ -22,6 +22,12 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('Unhandled UI Error caught by ErrorBoundary:', error, errorInfo);
+    // Send to telemetry — import lazily to avoid circular deps at module init
+    try {
+      import('../lib/analytics/errorTracker').then(({ reportBoundaryError }) => {
+        reportBoundaryError(error, errorInfo.componentStack ?? '', window.location.pathname);
+      }).catch(() => {});
+    } catch {}
   }
 
   private handleReload = () => {
