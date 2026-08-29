@@ -35,6 +35,16 @@ router.post('/pairing/start', requireAuth, requireAdmin, async (req, res) => {
 
     const port = process.env.PORT || 4000;
     const ips = getLocalIPv4Addresses();
+    const hostHeader = req.headers.host ? req.headers.host.split(':')[0] : null;
+    if (
+      hostHeader &&
+      hostHeader !== 'localhost' &&
+      hostHeader !== '127.0.0.1' &&
+      !ips.includes(hostHeader) &&
+      !hostHeader.startsWith('169.254.')
+    ) {
+      ips.unshift(hostHeader);
+    }
     const hubUrls = ips.map((ip) => `http://${ip}:${port}`);
 
     res.json({

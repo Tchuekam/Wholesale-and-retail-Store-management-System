@@ -91,12 +91,18 @@ export async function discoverLocalHubs(): Promise<DiscoveredHub[]> {
     const match = current.match(/https?:\/\/(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}/);
     if (match) knownSubnets.add(match[1]);
   }
-  // Standard local hotspot/router subnets
-  knownSubnets.add('192.168.1');
-  knownSubnets.add('192.168.0');
-  knownSubnets.add('192.168.43'); // Android Hotspot
-  knownSubnets.add('172.20.10');  // iOS Hotspot
+  // Standard local hotspot, Wi-Fi, and fiber router subnets
+  knownSubnets.add('192.168.1');   // Common router default
+  knownSubnets.add('192.168.0');   // Common router default
+  knownSubnets.add('192.168.8');   // Huawei / ZTE 4G routers & mobile modems
+  knownSubnets.add('192.168.100'); // Orange / MTN / Fiber ONTs
+  knownSubnets.add('192.168.137'); // Windows Mobile Hotspot
+  knownSubnets.add('192.168.43');  // Android Hotspot
+  knownSubnets.add('172.20.10');   // iOS Hotspot
+  knownSubnets.add('192.168.2');
+  knownSubnets.add('192.168.4');
   knownSubnets.add('10.0.0');
+  knownSubnets.add('10.0.1');
 
   const foundMap = new Map<string, DiscoveredHub>();
 
@@ -114,7 +120,25 @@ export async function discoverLocalHubs(): Promise<DiscoveredHub[]> {
     return Array.from(foundMap.values());
   }
 
-  // 2. Parallel sweep across likely subnets in batches
+  // 2. Fast check common gateway/server host numbers across all subnets first (.1, .50, .100, .101, .150, .200)
+  const commonHostIps: string[] = [];
+  for (const subnet of knownSubnets) {
+    for (const hostNum of [1, 2, 50, 100, 101, 105, 110, 150, 200, 254]) {
+      commonHostIps.push(`http://${subnet}.${hostNum}:4000`);
+    }
+  }
+  const fastResults = await Promise.all(commonHostIps.map((u) => probeHub(u, 750)));
+  for (const res of fastResults) {
+    if (res && !foundMap.has(res.url)) {
+      foundMap.set(res.url, res);
+    }
+  }
+  if (foundMap.size > 0) {
+    isScanning = false;
+    return Array.from(foundMap.values());
+  }
+
+  // 3. Parallel sweep across likely subnets in batches
   for (const subnet of knownSubnets) {
     const batchSize = 25;
     for (let start = 1; start <= 254; start += batchSize) {
@@ -123,7 +147,7 @@ export async function discoverLocalHubs(): Promise<DiscoveredHub[]> {
         urls.push(`http://${subnet}.${i}:4000`);
       }
 
-      const results = await Promise.all(urls.map((u) => probeHub(u, 750)));
+      const results = await Promise.all(urls.map((u) => probeHub(u, 600)));
       for (const res of results) {
         if (res && !foundMap.has(res.url)) {
           foundMap.set(res.url, res);

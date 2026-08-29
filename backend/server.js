@@ -24,6 +24,14 @@ const { getCommitSha, getAppVersion, getVersionCode, BUILD_TIME } = require('./l
 
 const app = express();
 
+// Support Private Network Access (PNA) for Web POS to LAN Hub communication
+app.use((req, res, next) => {
+  if (req.headers['access-control-request-private-network']) {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
+  next();
+});
+
 const corsOrigin = process.env.CORS_ORIGIN
   ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim())
   : '*';
@@ -32,6 +40,9 @@ app.use(
   cors({
     origin: corsOrigin,
     credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-device-id', 'X-Requested-With', 'Accept', 'Origin', 'Access-Control-Request-Private-Network'],
+    exposedHeaders: ['X-App-Version', 'X-Commit-Sha'],
   })
 );
 

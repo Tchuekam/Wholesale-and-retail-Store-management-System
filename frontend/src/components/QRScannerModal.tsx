@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import jsQR from 'jsqr';
 import {
   X,
   QrCode,
@@ -38,6 +39,7 @@ export function QRScannerModal({
 
   // Camera scanner refs
   const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
@@ -85,10 +87,14 @@ export function QRScannerModal({
     try {
       let payload: any = {};
       try {
-        payload = JSON.parse(rawPayload);
+        const parsed = JSON.parse(rawPayload);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          payload = parsed;
+        } else {
+          payload = { pairing_code: String(rawPayload || '').trim() };
+        }
       } catch {
-        // If not json, could be raw token or code
-        payload = { pairing_code: rawPayload.trim() };
+        payload = { pairing_code: String(rawPayload || '').trim() };
       }
 
       const targetHub =
@@ -98,8 +104,11 @@ export function QRScannerModal({
         hubAddress ||
         discoveredHub?.url;
 
+      const targetHubs = Array.isArray(payload.hub_urls) ? payload.hub_urls : [];
+
       const res = await completePairing({
         hub_url: targetHub,
+        hub_urls: targetHubs.length > 0 ? targetHubs : undefined,
         token: payload.token,
         pairing_code: payload.pairing_code || payload.code,
       });
@@ -141,23 +150,68 @@ export function QRScannerModal({
           setCameraActive(true);
         }
 
-        if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
-          const detector = new (window as any).BarcodeDetector({ formats: ['qr_code', 'code_128'] });
-          const tick = async () => {
-            if (isCancelled || !videoRef.current) return;
-            try {
-              const found = await detector.detect(videoRef.current);
-              const val = found?.[0]?.rawValue?.trim();
-              if (val) {
+        if (!canvasRef.current) {
+          canvasRef.current = document.createElement('canvas');
+        }
+        const canvas = canvasRef.current;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+        const hasBarcodeDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
+        const detector = hasBarcodeDetector
+          ? new (window as any).BarcodeDetector({ formats: ['qr_code', 'code_128'] })
+          : null;
+
+        let lastScanTime = 0;
+
+        const tick = async (now: number) => {
+          if (isCancelled || !videoRef.current || videoRef.current.readyState < 2) {
+            rafRef.current = requestAnimationFrame(tick);
+            return;
+          }
+
+          // Throttle decoding to every 120ms to keep UI responsive
+          if (now - lastScanTime > 120) {
+            lastScanTime = now;
+            const video = videoRef.current;
+
+            // 1. Try native BarcodeDetector if available
+            if (detector) {
+              try {
+                const found = await detector.detect(video);
+                const val = found?.[0]?.rawValue?.trim();
+                if (val && !isCancelled) {
+                  navigator.vibrate?.(50);
+                  await handleProcessPayload(val);
+                  return;
+                }
+              } catch {}
+            }
+
+            // 2. Guaranteed jsQR fallback engine
+            if (ctx && video.videoWidth > 0 && video.videoHeight > 0) {
+              const width = Math.min(640, video.videoWidth);
+              const height = Math.round((width / video.videoWidth) * video.videoHeight);
+              canvas.width = width;
+              canvas.height = height;
+              ctx.drawImage(video, 0, 0, width, height);
+
+              const imageData = ctx.getImageData(0, 0, width, height);
+              const code = jsQR(imageData.data, imageData.width, imageData.height, {
+                inversionAttempts: 'attemptBoth',
+              });
+
+              if (code && code.data && code.data.trim() && !isCancelled) {
                 navigator.vibrate?.(50);
-                await handleProcessPayload(val);
+                await handleProcessPayload(code.data.trim());
                 return;
               }
-            } catch {}
-            rafRef.current = requestAnimationFrame(tick);
-          };
+            }
+          }
+
           rafRef.current = requestAnimationFrame(tick);
-        }
+        };
+
+        rafRef.current = requestAnimationFrame(tick);
       } catch (err) {
         console.warn('Camera access error:', err);
         setCameraActive(false);

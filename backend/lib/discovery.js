@@ -9,16 +9,33 @@ let broadcastSocket = null;
 let broadcastTimer = null;
 
 function getLocalIPv4Addresses() {
-  const addresses = [];
+  const primary = [];
+  const secondary = [];
+  const virtual = [];
+
   const interfaces = os.networkInterfaces();
   for (const name of Object.keys(interfaces)) {
+    const isVirtualName = /(vethernet|wsl|vbox|virtualbox|vmnet|docker|br-|tun|tap|virbr|loopback)/i.test(name);
+    const isExplicitPhysical = /(wi-?fi|wlan|wireless|ethernet|eth|en\d|lan|local area)/i.test(name);
+
     for (const iface of interfaces[name] || []) {
-      if (iface.family === 'IPv4' && !iface.internal && !iface.address.startsWith('169.254.')) {
-        addresses.push(iface.address);
+      if (iface.family === 'IPv4' && !iface.internal && !iface.address.startsWith('169.254.') && !iface.address.startsWith('127.')) {
+        const ip = iface.address;
+        const isVirtualIp = ip.startsWith('192.168.56.') || (/^172\.(1[7-9]|2[0-9]|3[0-1])\./.test(ip) && !isExplicitPhysical);
+
+        if (isVirtualName || (isVirtualIp && !isExplicitPhysical)) {
+          virtual.push(ip);
+        } else if (ip.startsWith('192.168.') || ip.startsWith('10.') || ip.startsWith('172.20.10.') || isExplicitPhysical) {
+          primary.push(ip);
+        } else {
+          secondary.push(ip);
+        }
       }
     }
   }
-  return addresses;
+
+  // Deduplicate and return physical Wi-Fi/LAN first, then others, then virtual as last resort
+  return Array.from(new Set([...primary, ...secondary, ...virtual]));
 }
 
 async function getHubInfo(port = 4000) {

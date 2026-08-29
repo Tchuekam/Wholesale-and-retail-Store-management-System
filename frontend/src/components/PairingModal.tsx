@@ -72,9 +72,12 @@ export function PairingModal({
 
   if (!isOpen) return null;
 
+  const primaryHubUrl = session?.hub_urls?.[0] || (typeof window !== 'undefined' ? window.location.origin : '');
+
   const qrPayload = session
     ? JSON.stringify({
-        hub_url: session.hub_urls[0] || window.location.origin,
+        hub_urls: session.hub_urls && session.hub_urls.length > 0 ? session.hub_urls : [primaryHubUrl],
+        hub_url: primaryHubUrl,
         token: session.token,
         pairing_code: session.pairing_code,
         store_id: session.store_id,
@@ -151,9 +154,14 @@ export function PairingModal({
                     </span>
                     {copied ? <Check size={16} className="text-success" /> : <Copy size={16} className="text-ink-400" />}
                   </div>
+                  {primaryHubUrl && (
+                    <span className="text-[10px] font-mono text-ink-400 mt-1.5">
+                      Hub IP: {primaryHubUrl.replace(/^https?:\/\//, '')}
+                    </span>
+                  )}
                 </div>
 
-                <div className="flex items-center gap-2 mt-4 text-xs text-ink-500 font-medium animate-pulse">
+                <div className="flex items-center gap-2 mt-3 text-xs text-ink-500 font-medium animate-pulse">
                   <div className="w-2 h-2 rounded-full bg-emerald-500" />
                   Waiting for device to connect...
                 </div>

@@ -53,6 +53,7 @@ export function subscribeConnectionState(listener: StateListener): () => void {
 }
 
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let lastAutoHealAttempt = 0;
 
 export async function checkConnection(): Promise<boolean> {
   const reachable = await isServerReachable();
@@ -67,20 +68,24 @@ export async function checkConnection(): Promise<boolean> {
     return true;
   }
 
-  // Not reachable — try auto-healing discovery in case DHCP changed IP
-  setConnectionState({ state: 'DISCOVERING' });
-  const healed = await autoHealConnection();
-  if (healed) {
-    const verified = await isServerReachable();
-    if (verified) {
-      setConnectionState({
-        state: 'ONLINE',
-        hubReachable: true,
-        isOnline: true,
-        lastConnectedAt: new Date().toISOString(),
-        retryAttempt: 0,
-      });
-      return true;
+  // Not reachable — try auto-healing discovery in case DHCP changed IP (throttled to at most once per 45s)
+  const now = Date.now();
+  if (now - lastAutoHealAttempt > 45000) {
+    lastAutoHealAttempt = now;
+    setConnectionState({ state: 'DISCOVERING' });
+    const healed = await autoHealConnection();
+    if (healed) {
+      const verified = await isServerReachable();
+      if (verified) {
+        setConnectionState({
+          state: 'ONLINE',
+          hubReachable: true,
+          isOnline: true,
+          lastConnectedAt: new Date().toISOString(),
+          retryAttempt: 0,
+        });
+        return true;
+      }
     }
   }
 

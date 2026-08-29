@@ -77,10 +77,11 @@ export function getDeviceType(): 'pos' | 'tablet' | 'phone' | 'desktop' {
   return 'pos';
 }
 
-import { discoverLocalHubs } from './discovery';
+import { discoverLocalHubs, probeHub } from './discovery';
 
 export interface PairingPayload {
   hub_url?: string;
+  hub_urls?: string[];
   pairing_code?: string;
   token?: string;
   device_name?: string;
@@ -94,11 +95,24 @@ export async function completePairing(
   payload: PairingPayload
 ): Promise<{ ok: boolean; error?: string; store?: PairedStoreInfo }> {
   try {
-    let hubUrl = payload.hub_url;
-    if (hubUrl) {
-      const normalized = normalizeServerUrl(hubUrl);
-      if (normalized) {
-        setServerUrl(normalized);
+    const candidateUrls: string[] = [];
+    if (payload.hub_urls && Array.isArray(payload.hub_urls)) {
+      candidateUrls.push(...payload.hub_urls);
+    }
+    if (payload.hub_url) {
+      candidateUrls.push(payload.hub_url);
+    }
+
+    if (candidateUrls.length > 0) {
+      // Race candidate URLs to find the fastest responding one
+      const probeResults = await Promise.all(candidateUrls.map((u) => probeHub(u, 1500)));
+      const healthyHub = probeResults.find((r) => r !== null);
+      if (healthyHub) {
+        setServerUrl(healthyHub.url);
+      } else {
+        // If probes timed out, try the first normalized URL directly
+        const normalized = normalizeServerUrl(candidateUrls[0]);
+        if (normalized) setServerUrl(normalized);
       }
     } else if (!getSavedServerUrl() || getApiBase() === '/api') {
       // Auto-discover local Store Hub if no URL was explicitly provided

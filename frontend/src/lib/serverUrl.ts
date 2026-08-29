@@ -39,8 +39,13 @@ export function normalizeServerUrl(raw: string): string | null {
   let text = raw.trim();
   if (!text) return null;
 
+  // Reject unsupported URI protocols (file://, ftp://, javascript:, etc.)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(text) && !/^https?:\/\//i.test(text)) {
+    return null;
+  }
+
   if (!/^https?:\/\//i.test(text)) {
-    const looksLocal = /^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(text);
+    const looksLocal = /^(localhost|\d{1,3}(\.\d{1,3}){3}|\[?[a-f0-9:]+\]?)(:\d+)?(\/|$)/i.test(text);
     text = (looksLocal ? 'http://' : 'https://') + text;
   }
 
@@ -52,10 +57,25 @@ export function normalizeServerUrl(raw: string): string | null {
   }
   if (!url.hostname) return null;
 
-  // Local IP addresses and localhost use HTTP rather than HTTPS
+  // Strict protocol security: only HTTP and HTTPS allowed
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return null;
+  }
+
+  // Validate port range if specified
+  if (url.port) {
+    const portNum = Number(url.port);
+    if (isNaN(portNum) || portNum <= 0 || portNum > 65535) {
+      return null;
+    }
+  }
+
+  // Local IP addresses, IPv6 loopback, and localhost use HTTP rather than HTTPS
   const isLocalHost =
     url.hostname === 'localhost' ||
     url.hostname === '127.0.0.1' ||
+    url.hostname === '::1' ||
+    url.hostname === '[::1]' ||
     /^192\.168\./.test(url.hostname) ||
     /^10\./.test(url.hostname) ||
     /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(url.hostname);
