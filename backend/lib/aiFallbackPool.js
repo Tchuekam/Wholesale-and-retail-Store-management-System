@@ -112,7 +112,7 @@ class AIFallbackPool {
    * Execute single request against Gemini API with a specific key.
    */
   async _callGemini(keyState, { prompt, systemPrompt, temperature = 0.2, maxTokens = 800, responseJson = false }) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.geminiModel}:generateContent?key=${keyState.key}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.geminiModel}:generateContent`;
     const contents = [];
     if (systemPrompt) {
       contents.push({ role: 'user', parts: [{ text: `SYSTEM INSTRUCTIONS:\n${systemPrompt}` }] });
@@ -131,7 +131,10 @@ class AIFallbackPool {
 
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': keyState.key,
+      },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(12000),
     });

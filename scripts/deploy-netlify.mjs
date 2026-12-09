@@ -7,12 +7,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const MAKE_ZIP_SCRIPT = path.join(ROOT_DIR, 'scripts', 'make-zip.py');
-const NETLIFY_TOKEN = 'nfp_xvs77XsthTbf7GjcpKQAzJttjNQdNjj436b6';
+const NETLIFY_TOKEN = process.env.NETLIFY_AUTH_TOKEN || process.env.NETLIFY_TOKEN || '';
 
 const GIANT_CANDIDATES = [
   process.env.GIANTEMPIRE_DIR,
   path.resolve(ROOT_DIR, '..', 'GIANTEMPIRE'),
   path.resolve(ROOT_DIR, '..', '..', 'GIANTEMPIRE'),
+  'C:\\Users\\Rostand\\Documents\\GitHub\\GIANTEMPIRE',
   'C:\\Users\\Rostand\\Downloads\\GIANTEMPIRE',
 ];
 
@@ -23,6 +24,9 @@ function createZip(sourceDir, zipPath) {
 }
 
 function uploadZipToNetlify(siteId, zipPath) {
+  if (!NETLIFY_TOKEN) {
+    throw new Error('NETLIFY_AUTH_TOKEN (or NETLIFY_TOKEN) environment variable is required to deploy to Netlify.');
+  }
   console.log(`🚀 Uploading ${zipPath} to Netlify site ${siteId}...`);
   const curlCmd = `curl.exe -s -S -X POST -H "Authorization: Bearer ${NETLIFY_TOKEN}" -H "Content-Type: application/zip" --data-binary "@${zipPath.replace(/\\/g, '/')}" "https://api.netlify.com/api/v1/sites/${siteId}/deploys"`;
   const resText = execSync(curlCmd).toString();

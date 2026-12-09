@@ -1,61 +1,212 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'change-this-secret-in-production';
+const INSECURE_DEFAULT_SECRET = 'change-this-secret-in-production';
+const JWT_SECRET = process.env.JWT_SECRET || INSECURE_DEFAULT_SECRET;
 
-if (!process.env.JWT_SECRET) {
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET === INSECURE_DEFAULT_SECRET) {
   console.warn(
-    '[auth] JWT_SECRET is not set — falling back to a well-known default. ' +
-      'Set JWT_SECRET in .env before running in production.'
+    '[auth] JWT_SECRET is not set or uses the default placeholder — ' +
+      'set a strong random JWT_SECRET (>= 32 chars) in .env before running in production.'
   );
+}
+
+/**
+ * Validate production secret strength during server startup.
+ * Refuses to boot in strict production (`NODE_ENV=production`) with a weak or
+ * default JWT secret unless ALLOW_INSECURE_JWT_SECRET=true is explicitly set.
+ */
+function assertProductionSecrets() {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    process.env.ALLOW_INSECURE_JWT_SECRET !== 'true' &&
+    (!process.env.JWT_SECRET ||
+      process.env.JWT_SECRET === INSECURE_DEFAULT_SECRET ||
+      process.env.JWT_SECRET.trim().length < 24)
+  ) {
+    throw new Error(
+      '[auth] Refusing to start in production without a strong JWT_SECRET (>= 24 characters). ' +
+        'Generate one with `openssl rand -hex 32` and set JWT_SECRET in backend/.env.'
+    );
+  }
+}
+
+function hashToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+function timingSafeHexEquals(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Mint a signed user JWT carrying a unique `jti` (for per-token logout
+ * revocation) and `tv` (user `token_version`, for instant global revocation on
+ * password/PIN change, deactivation, role downgrade, or logout-all).
+ */
+function signUserToken(payload, { tokenVersion = 1, expiresIn = '30d' } = {}) {
+  const jti = crypto.randomUUID();
+  const claims = {
+    ...payload,
+    jti,
+    tv: Number(tokenVersion ?? 1),
+  };
+  return jwt.sign(claims, JWT_SECRET, { algorithm: 'HS256', expiresIn });
+}
+
+/**
+ * Verify a bearer token against cryptographic signature AND authoritative
+ * database state (revocation list, token_version, active status, live role,
+ * and paired device token hash).
+ */
+async function verifyAccessToken(token, db = pool) {
+  let payload;
+  try {
+    payload = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+  } catch {
+    return { ok: false, status: 401, error: 'Invalid or expired token' };
+  }
+
+  // Pairing tokens may ONLY be used on /api/devices/pairing/complete
+  if (payload.type === 'magida_pairing') {
+    return { ok: false, status: 401, error: 'Invalid token type' };
+  }
+
+  // Device token path — verify active status AND token hash match
+  if (payload.type === 'magida_device') {
+    try {
+      const devRes = await db.query(
+        'SELECT status, store_id, device_token_hash FROM devices WHERE device_id = $1 AND store_id = $2',
+        [payload.device_id, payload.store_id]
+      );
+      const dev = devRes.rows[0];
+      if (!dev || dev.status === 'revoked') {
+        return { ok: false, status: 403, error: 'Device has been revoked by store administrator' };
+      }
+      if (dev.status !== 'active') {
+        return { ok: false, status: 403, error: 'Device access is not active' };
+      }
+      // Enforce token hash match whenever a real SHA-256 hash is stored, so
+      // re-pairing a device immediately invalidates any previously issued token.
+      if (dev.device_token_hash && /^[0-9a-f]{64}$/i.test(dev.device_token_hash)) {
+        const presentedHash = hashToken(token);
+        if (!timingSafeHexEquals(presentedHash, dev.device_token_hash)) {
+          return { ok: false, status: 401, error: 'Device token has been superseded. Please re-pair.' };
+        }
+      }
+      return {
+        ok: true,
+        device: payload,
+        user: {
+          type: 'magida_device',
+          device_id: payload.device_id,
+          store_id: dev.store_id,
+          role: 'device',
+        },
+      };
+    } catch (dbErr) {
+      console.error('[auth] Device verification database error:', dbErr);
+      return { ok: false, status: 500, error: 'Security verification failed' };
+    }
+  }
+
+  // User token path — verify non-revoked jti, active user, and token_version
+  if (!payload.id) {
+    return { ok: false, status: 401, error: 'Invalid token payload' };
+  }
+
+  try {
+    if (payload.jti) {
+      const revoked = await db.query('SELECT 1 FROM revoked_tokens WHERE jti = $1 LIMIT 1', [payload.jti]);
+      if (revoked.rows[0]) {
+        return { ok: false, status: 401, error: 'Session has been signed out. Please sign in again.' };
+      }
+    }
+
+    const userRes = await db.query(
+      `SELECT id, store_id, role, name, email, active, max_discount_percent, avatar_url,
+              COALESCE(token_version, 1) AS token_version,
+              password_hash, pin_hash, is_passwordless
+       FROM users WHERE id = $1`,
+      [payload.id]
+    );
+    const dbUser = userRes.rows[0];
+    if (!dbUser || !dbUser.active) {
+      return { ok: false, status: 401, error: 'Account is no longer active' };
+    }
+
+    if (payload.tv !== undefined && Number(payload.tv) !== Number(dbUser.token_version)) {
+      return { ok: false, status: 401, error: 'Session has been revoked. Please sign in again.' };
+    }
+
+    // Hydrate req.user from authoritative DB state so role downgrades or
+    // discount-limit changes take effect immediately on the next request.
+    return {
+      ok: true,
+      device: null,
+      user: {
+        id: dbUser.id,
+        store_id: dbUser.store_id,
+        role: dbUser.role,
+        name: dbUser.name,
+        email: dbUser.email,
+        max_discount_percent: Number(dbUser.max_discount_percent ?? 0),
+        avatar_url: dbUser.avatar_url || null,
+        is_guest: Boolean(payload.is_guest),
+        has_password: Boolean(dbUser.password_hash && !dbUser.is_passwordless),
+        has_pin: Boolean(dbUser.pin_hash),
+        jti: payload.jti || null,
+        tv: Number(dbUser.token_version),
+        exp: payload.exp || null,
+        device_id: payload.device_id || null,
+      },
+    };
+  } catch (dbErr) {
+    console.error('[auth] User verification database error:', dbErr);
+    return { ok: false, status: 500, error: 'Security verification failed' };
+  }
 }
 
 async function requireAuth(req, res, next) {
   const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
   if (!token) return res.status(401).json({ error: 'No token provided' });
 
-  try {
-    const payload = jwt.verify(token, JWT_SECRET);
-
-    // Identify device vs user tokens
-    if (payload.type === 'magida_device') {
-      req.device = payload;
-      // Fail-closed verification of device status in database
-      try {
-        const devRes = await pool.query('SELECT status FROM devices WHERE device_id = $1 AND store_id = $2', [
-          payload.device_id,
-          payload.store_id,
-        ]);
-        if (!devRes.rows[0] || devRes.rows[0].status === 'revoked') {
-          return res.status(403).json({ error: 'Device has been revoked by store administrator' });
-        }
-      } catch (dbErr) {
-        console.error('[auth] Device verification database error:', dbErr);
-        return res.status(500).json({ error: 'Security verification failed' });
-      }
-    }
-
-    req.user = payload; // { id, store_id, role, name, email, max_discount_percent }
-
-    // Check device header if supplied
-    const deviceId = req.headers['x-device-id'] || payload.device_id;
-    if (deviceId) {
-      try {
-        const r = await pool.query('SELECT status FROM devices WHERE device_id = $1', [deviceId]);
-        if (r.rows[0] && r.rows[0].status === 'revoked') {
-          return res.status(403).json({ error: 'Device has been revoked by store administrator' });
-        }
-      } catch (devErr) {
-        console.error('[auth] Header device check error:', devErr);
-        return res.status(500).json({ error: 'Security verification failed' });
-      }
-    }
-
-    next();
-  } catch (err) {
-    return res.status(401).json({ error: 'Invalid or expired token' });
+  const result = await verifyAccessToken(token);
+  if (!result.ok) {
+    return res.status(result.status).json({ error: result.error });
   }
+
+  if (result.device) {
+    req.device = result.device;
+  }
+  req.user = result.user;
+
+  // Check device header if supplied (fail-closed if device was revoked)
+  const deviceId = req.headers['x-device-id'] || result.user.device_id;
+  if (deviceId) {
+    try {
+      const r = await pool.query('SELECT status FROM devices WHERE device_id = $1 AND store_id = $2', [
+        String(deviceId),
+        result.user.store_id,
+      ]);
+      if (r.rows[0] && r.rows[0].status === 'revoked') {
+        return res.status(403).json({ error: 'Device has been revoked by store administrator' });
+      }
+    } catch (devErr) {
+      console.error('[auth] Header device check error:', devErr);
+      return res.status(500).json({ error: 'Security verification failed' });
+    }
+  }
+
+  next();
 }
 
 /** Admin only — user accounts, destructive catalog changes. */
@@ -74,4 +225,14 @@ function requireManager(req, res, next) {
   next();
 }
 
-module.exports = { requireAuth, requireAdmin, requireManager, JWT_SECRET };
+module.exports = {
+  requireAuth,
+  requireAdmin,
+  requireManager,
+  verifyAccessToken,
+  signUserToken,
+  hashToken,
+  timingSafeHexEquals,
+  assertProductionSecrets,
+  JWT_SECRET,
+};

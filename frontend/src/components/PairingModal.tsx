@@ -1,7 +1,33 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { X, Loader2, CheckCircle2, ShieldCheck, Smartphone, RefreshCw, Copy, Check } from 'lucide-react';
+import {
+  X,
+  Loader2,
+  CheckCircle2,
+  ShieldCheck,
+  Smartphone,
+  RefreshCw,
+  Copy,
+  Check,
+  Download,
+  Clock,
+} from 'lucide-react';
 import { api } from '../lib/api';
+import {
+  buildPairingQrPayload,
+  downloadQrPng,
+  downloadQrSvg,
+  QR_BACKGROUND,
+  QR_FOREGROUND,
+  type PairingSessionData,
+} from '../lib/qr';
+
+function formatCountdown(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
 
 export function PairingModal({
   isOpen,
@@ -12,91 +38,177 @@ export function PairingModal({
   onClose: () => void;
   onDevicePaired?: () => void;
 }) {
-  const [session, setSession] = useState<{
-    session_id: string;
-    pairing_code: string;
-    token: string;
-    expires_at: string;
-    store_id: number;
-    hub_urls: string[];
-  } | null>(null);
-
+  const [session, setSession] = useState<PairingSessionData | null>(null);
   const [loading, setLoading] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [claimedDevice, setClaimedDevice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
+  const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
 
-  const fetchSession = async () => {
-    setLoading(true);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const fetchSession = useCallback(async (forceNew = false) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    if (forceNew) setRegenerating(true);
+    else setLoading(true);
     setError(null);
+
     try {
-      const data = await api.post<any>('/devices/pairing/start');
+      let data: PairingSessionData | null = null;
+
+      // On initial open, first check for an existing active unclaimed QR session so
+      // refreshing or reopening the modal keeps the exact same valid QR code.
+      if (!forceNew) {
+        try {
+          const activeRes = await api.get<{ active: boolean; session: PairingSessionData | null }>(
+            '/devices/pairing/active'
+          );
+          if (activeRes?.active && activeRes.session) {
+            data = activeRes.session;
+          }
+        } catch {
+          // Older hub without /pairing/active — fall through to /pairing/start
+        }
+      }
+
+      if (!data) {
+        data = await api.post<PairingSessionData>('/devices/pairing/start', { force_new: forceNew });
+      }
+
+      if (!mountedRef.current) return;
       setSession(data);
+      const rem = Math.max(0, Math.floor((new Date(data.expires_at).getTime() - Date.now()) / 1000));
+      setRemainingSeconds(rem);
     } catch (err: any) {
+      if (!mountedRef.current) return;
       setError(err?.message || 'Could not generate pairing session');
     } finally {
-      setLoading(false);
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+        setRegenerating(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (isOpen) {
       setClaimedDevice(null);
-      fetchSession();
+      setError(null);
+      setDownloadStatus(null);
+      fetchSession(false);
     }
-  }, [isOpen]);
+  }, [isOpen, fetchSession]);
+
+  // Live 1-second expiry countdown
+  useEffect(() => {
+    if (!session || claimedDevice || !isOpen) return;
+    const updateRemaining = () => {
+      const rem = Math.max(0, Math.floor((new Date(session.expires_at).getTime() - Date.now()) / 1000));
+      setRemainingSeconds(rem);
+    };
+    updateRemaining();
+    const timer = setInterval(updateRemaining, 1000);
+    return () => clearInterval(timer);
+  }, [session, claimedDevice, isOpen]);
 
   // Poll for device claim
   useEffect(() => {
     if (!session || claimedDevice || !isOpen) return;
 
+    let cancelled = false;
     const interval = setInterval(async () => {
+      if (cancelled || inFlightRef.current) return;
       try {
-        const status = await api.get<{ claimed: boolean; claimed_by: string | null; expired: boolean }>(
-          `/devices/pairing/status/${session.session_id}`
-        );
+        const status = await api.get<{
+          claimed: boolean;
+          claimed_by: string | null;
+          expired: boolean;
+          revoked?: boolean;
+        }>(`/devices/pairing/status/${session.session_id}`);
+        if (cancelled) return;
         if (status.claimed) {
           setClaimedDevice(status.claimed_by || 'Device');
           onDevicePaired?.();
           setTimeout(() => {
-            onClose();
+            if (!cancelled) onClose();
           }, 1800);
-        } else if (status.expired) {
-          fetchSession();
+        } else if (status.expired || status.revoked) {
+          fetchSession(true);
         }
-      } catch {}
+      } catch {
+        // Ignore transient network errors while polling
+      }
     }, 2000);
 
-    return () => clearInterval(interval);
-  }, [session, claimedDevice, isOpen, onDevicePaired, onClose]);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [session, claimedDevice, isOpen, onDevicePaired, onClose, fetchSession]);
+
+  const primaryHubUrl =
+    session?.hub_urls?.[0] || (typeof window !== 'undefined' ? window.location.origin : '');
+
+  // Keep hub_urls in payload structure (verified by battle suite and multi-IP racing)
+  const qrPayload = useMemo(() => {
+    if (!session) return '';
+    if (session.qr_payload) return session.qr_payload;
+    return buildPairingQrPayload(
+      {
+        ...session,
+        hub_urls: session.hub_urls && session.hub_urls.length > 0 ? session.hub_urls : [primaryHubUrl],
+      },
+      primaryHubUrl
+    );
+  }, [session, primaryHubUrl]);
 
   if (!isOpen) return null;
 
-  const primaryHubUrl = session?.hub_urls?.[0] || (typeof window !== 'undefined' ? window.location.origin : '');
-
-  const qrPayload = session
-    ? JSON.stringify({
-        hub_urls: session.hub_urls && session.hub_urls.length > 0 ? session.hub_urls : [primaryHubUrl],
-        hub_url: primaryHubUrl,
-        token: session.token,
-        pairing_code: session.pairing_code,
-        store_id: session.store_id,
-      })
-    : '';
-
-  const copyCode = () => {
-    if (session?.pairing_code) {
-      navigator.clipboard?.writeText(session.pairing_code);
+  const copyCode = async () => {
+    if (!session?.pairing_code) return;
+    try {
+      await navigator.clipboard?.writeText(session.pairing_code);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard blocked on non-HTTPS LAN origins
     }
+  };
+
+  const handleDownloadPng = async () => {
+    if (!svgRef.current || !session) return;
+    const ok = await downloadQrPng(svgRef.current, `magida-pairing-${session.pairing_code}.png`);
+    setDownloadStatus(ok ? 'PNG saved' : 'PNG export failed');
+    setTimeout(() => setDownloadStatus(null), 2000);
+  };
+
+  const handleDownloadSvg = () => {
+    if (!svgRef.current || !session) return;
+    const ok = downloadQrSvg(svgRef.current, `magida-pairing-${session.pairing_code}.svg`);
+    setDownloadStatus(ok ? 'SVG saved' : 'SVG export failed');
+    setTimeout(() => setDownloadStatus(null), 2000);
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-      <div className="bg-surface-card dark:bg-ink-950 border border-ink-200/80 dark:border-ink-800 rounded-3xl w-full max-w-md overflow-hidden shadow-2xl p-6 relative">
+      <div className="bg-surface-card dark:bg-ink-950 border border-ink-200/80 dark:border-ink-800 rounded-3xl w-full max-w-md max-h-[92vh] overflow-y-auto shadow-2xl p-6 relative">
         <button
+          type="button"
           onClick={onClose}
+          aria-label="Close"
           className="absolute top-4 right-4 p-2 text-ink-400 hover:text-ink-600 rounded-full hover:bg-ink-100 dark:hover:bg-ink-900 transition-colors"
         >
           <X size={20} />
@@ -129,23 +241,70 @@ export function PairingModal({
             ) : error ? (
               <div className="h-64 flex flex-col items-center justify-center p-4">
                 <p className="text-xs text-danger mb-4">{error}</p>
-                <button onClick={fetchSession} className="btn-secondary text-xs px-4 py-2 rounded-xl flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => fetchSession(false)}
+                  className="btn-secondary text-xs px-4 py-2 rounded-xl flex items-center gap-1.5"
+                >
                   <RefreshCw size={14} /> Try Again
                 </button>
               </div>
-            ) : session ? (
+            ) : session && qrPayload ? (
               <div className="w-full flex flex-col items-center my-4">
-                {/* QR Display */}
-                <div className="p-3 bg-white rounded-2xl shadow-md border border-ink-200">
-                  <QRCodeSVG value={qrPayload} size={200} level="M" includeMargin={false} />
+                {/* High-contrast QR Display with ISO standard quiet zone */}
+                <div className="p-2 bg-white rounded-2xl shadow-md border border-ink-200 inline-flex items-center justify-center">
+                  <QRCodeSVG
+                    ref={svgRef}
+                    value={qrPayload}
+                    size={224}
+                    level="M"
+                    includeMargin={true}
+                    marginSize={4}
+                    bgColor={QR_BACKGROUND}
+                    fgColor={QR_FOREGROUND}
+                    title="Magida device pairing QR code"
+                  />
                 </div>
+
+                {/* Export & Regenerate Controls */}
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleDownloadPng}
+                    className="btn-secondary text-[11px] !py-1.5 !px-3 rounded-xl flex items-center gap-1"
+                  >
+                    <Download size={12} /> PNG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadSvg}
+                    className="btn-secondary text-[11px] !py-1.5 !px-3 rounded-xl flex items-center gap-1"
+                  >
+                    <Download size={12} /> SVG
+                  </button>
+                  <button
+                    type="button"
+                    disabled={regenerating}
+                    onClick={() => fetchSession(true)}
+                    className="btn-secondary text-[11px] !py-1.5 !px-3 rounded-xl flex items-center gap-1"
+                    title="Revoke this QR code and generate a new one"
+                  >
+                    <RefreshCw size={12} className={regenerating ? 'animate-spin' : ''} />
+                    <span>{regenerating ? 'Refreshing...' : 'New Code'}</span>
+                  </button>
+                </div>
+
+                {downloadStatus && (
+                  <span className="text-[11px] font-semibold text-emerald-600 mt-1.5">{downloadStatus}</span>
+                )}
 
                 {/* 6-Digit Backup Code */}
                 <div className="mt-4 flex flex-col items-center">
                   <span className="text-[11px] font-semibold text-ink-400 uppercase tracking-wider mb-1">
                     Or Enter Pairing Code
                   </span>
-                  <div
+                  <button
+                    type="button"
                     onClick={copyCode}
                     className="flex items-center gap-2 px-4 py-2 rounded-xl bg-ink-100 dark:bg-ink-900 border border-ink-200 dark:border-ink-800 cursor-pointer hover:border-royal-400 transition-colors"
                   >
@@ -153,10 +312,10 @@ export function PairingModal({
                       {session.pairing_code}
                     </span>
                     {copied ? <Check size={16} className="text-success" /> : <Copy size={16} className="text-ink-400" />}
-                  </div>
+                  </button>
                   {primaryHubUrl && (
                     <span className="text-[10px] font-mono text-ink-400 mt-1.5">
-                      Hub IP: {primaryHubUrl.replace(/^https?:\/\//, '')}
+                      Hub: {primaryHubUrl.replace(/^https?:\/\//, '')}
                     </span>
                   )}
                 </div>
@@ -172,7 +331,10 @@ export function PairingModal({
               <span className="flex items-center gap-1">
                 <ShieldCheck size={13} className="text-success" /> Encrypted & Single-Use
               </span>
-              <span>Valid for 10 minutes</span>
+              <span className="flex items-center gap-1 font-mono">
+                <Clock size={12} />
+                {session ? `Expires in ${formatCountdown(remainingSeconds)}` : 'Valid for 10 minutes'}
+              </span>
             </div>
           </div>
         )}

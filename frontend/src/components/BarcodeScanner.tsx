@@ -40,6 +40,15 @@ export function BarcodeScanner({
   const [torchAvailable, setTorchAvailable] = useState(false);
   const [lastCode, setLastCode] = useState<string | null>(null);
 
+  const onDetectedRef = useRef(onDetected);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onDetectedRef.current = onDetected;
+  }, [onDetected]);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   const stop = useCallback(() => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     rafRef.current = null;
@@ -52,6 +61,10 @@ export function BarcodeScanner({
 
     async function start() {
       if (!scannerSupported()) {
+        setPhase('unavailable');
+        return;
+      }
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
         setPhase('unavailable');
         return;
       }
@@ -74,8 +87,15 @@ export function BarcodeScanner({
         // Torch is a huge win in a dim shop, but is not universally exposed.
         setTorchAvailable(Boolean((track.getCapabilities?.() as any)?.torch));
 
-        // @ts-expect-error — BarcodeDetector is not in the DOM lib yet.
-        const detector = new window.BarcodeDetector({ formats: FORMATS });
+        let detector: any;
+        try {
+          // @ts-expect-error — BarcodeDetector is not in the DOM lib yet.
+          detector = new window.BarcodeDetector({ formats: FORMATS });
+        } catch {
+          stop();
+          setPhase('unavailable');
+          return;
+        }
         setPhase('scanning');
 
         const tick = async () => {
@@ -92,10 +112,10 @@ export function BarcodeScanner({
                 lastHit.current = { code, at: now };
                 setLastCode(code);
                 navigator.vibrate?.(40);
-                const keepOpen = onDetected(code);
+                const keepOpen = onDetectedRef.current(code);
                 if (!keepOpen) {
                   stop();
-                  onClose();
+                  onCloseRef.current();
                   return;
                 }
               }
@@ -103,7 +123,9 @@ export function BarcodeScanner({
           } catch {
             // A single failed frame is normal; keep scanning.
           }
-          rafRef.current = requestAnimationFrame(tick);
+          if (!cancelled) {
+            rafRef.current = requestAnimationFrame(tick);
+          }
         };
         rafRef.current = requestAnimationFrame(tick);
       } catch (err: any) {
@@ -122,7 +144,7 @@ export function BarcodeScanner({
       cancelled = true;
       stop();
     };
-  }, [onDetected, onClose, stop]);
+  }, [stop]);
 
   async function toggleTorch() {
     const track = streamRef.current?.getVideoTracks()[0];

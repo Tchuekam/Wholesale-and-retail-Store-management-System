@@ -72,7 +72,9 @@ export default function Sellers() {
   useEffect(() => {
     load();
     const timer = setInterval(() => {
-      load(true);
+      if (document.visibilityState === 'visible') {
+        load(true);
+      }
     }, 6000);
     return () => clearInterval(timer);
   }, [load]);

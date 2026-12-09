@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { User, KeyRound, Loader2, Save, Image as ImageIcon, Check, CheckCircle2, Lock, LogOut, Shield, ShoppingBag } from 'lucide-react';
-import { api } from '../../lib/api';
+import { api, setToken } from '../../lib/api';
+import { readSession, writeSession } from '../../lib/session';
+import { rememberCredential } from '../../lib/offlineAuth';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/ui/Toast';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
@@ -14,7 +16,7 @@ import { formatMoney } from '../../lib/format';
 import { useT } from '../../lib/i18n';
 
 export default function SellerSettings() {
-  const { user, store, logout } = useAuth();
+  const { user, store, logout, refreshStore } = useAuth();
   const toast = useToast();
   const confirm = useConfirm();
   const navigate = useNavigate();
@@ -39,6 +41,7 @@ export default function SellerSettings() {
     setSavingAvatar(true);
     try {
       await api.post('/auth/avatar', { avatar_url: newUrl });
+      await refreshStore();
       toast.success('Photo de profil mise à jour avec succès!');
     } catch (err: any) {
       toast.error(err.message || 'Erreur lors de la mise à jour de la photo.');
@@ -61,10 +64,20 @@ export default function SellerSettings() {
 
     setChangingPassword(true);
     try {
-      await api.post('/auth/password', {
+      const res = await api.post<{ ok?: boolean; token?: string }>('/auth/password', {
         current_password: currentPassword,
         new_password: newPassword,
       });
+      if (res?.token) setToken(res.token);
+      if (user?.email) {
+        try {
+          const activeToken = res?.token || localStorage.getItem('auth_token') || '';
+          if (activeToken) {
+            await rememberCredential(user.email, newPassword, activeToken, { ...user, has_password: true }, false);
+          }
+        } catch {}
+      }
+      await refreshStore();
       toast.success(t('settings.passwordChanged'));
       setCurrentPassword('');
       setNewPassword('');
@@ -73,9 +86,13 @@ export default function SellerSettings() {
       const unreachable = err?.name === 'ApiError' && (err?.offline || !err?.status);
       if (unreachable && user?.email) {
         try {
-          const { rememberCredential } = await import('../../lib/offlineAuth');
           const token = localStorage.getItem('auth_token') || `offline_jwt_${btoa(JSON.stringify({ id: user.id, role: user.role, email: user.email, offline: true }))}`;
-          await rememberCredential(user.email, newPassword, token, { ...user, has_password: true }, false);
+          const updatedUser = { ...user, has_password: true };
+          await rememberCredential(user.email, newPassword, token, updatedUser, false);
+          const currentSession = readSession();
+          if (currentSession) {
+            writeSession({ ...currentSession, user: updatedUser });
+          }
           toast.success(t('settings.passwordChanged'));
           setCurrentPassword('');
           setNewPassword('');

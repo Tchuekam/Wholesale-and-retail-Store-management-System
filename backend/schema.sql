@@ -66,6 +66,24 @@ ALTER TABLE stores ADD COLUMN IF NOT EXISTS allow_open_seller_entry BOOLEAN NOT 
 -- is only ever stored as the bcrypt hash in users.pin_hash.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_set_at TIMESTAMPTZ;
 
+-- Monotonic per-user session generation counter. Incrementing this immediately
+-- invalidates every previously issued JWT for the user (password/PIN change,
+-- deactivation, role downgrade, or "sign out all sessions").
+ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+
+CREATE INDEX IF NOT EXISTS idx_users_store_active ON users(store_id, active);
+
+-- Explicit per-token revocation list (populated by POST /api/auth/logout).
+-- Expired rows are pruned opportunistically so the table stays tiny.
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  jti TEXT PRIMARY KEY,
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at);
+
 -- Backfill for shops that already had a PIN before the column existed, so the
 -- Settings screen does not report "never set" for a PIN that plainly works.
 UPDATE users SET pin_set_at = COALESCE(created_at, now())
@@ -106,8 +124,17 @@ CREATE TABLE IF NOT EXISTS pairing_sessions (
   claimed_by_device_id TEXT
 );
 
+ALTER TABLE pairing_sessions ADD COLUMN IF NOT EXISTS token_hash TEXT;
+ALTER TABLE pairing_sessions ADD COLUMN IF NOT EXISTS token_encrypted TEXT;
+ALTER TABLE pairing_sessions ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+
 CREATE INDEX IF NOT EXISTS idx_pairing_code ON pairing_sessions(pairing_code);
 CREATE INDEX IF NOT EXISTS idx_pairing_session_id ON pairing_sessions(session_id);
+CREATE INDEX IF NOT EXISTS idx_pairing_sessions_token_hash
+  ON pairing_sessions(token_hash) WHERE token_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pairing_sessions_store_active
+  ON pairing_sessions(store_id, expires_at DESC)
+  WHERE claimed_at IS NULL AND revoked_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS audit_logs (
   id SERIAL PRIMARY KEY,

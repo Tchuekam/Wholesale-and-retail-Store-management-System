@@ -7,15 +7,15 @@ import {
   Loader2,
   AlertCircle,
   CheckCircle2,
-  Camera,
   CameraOff,
   Server,
-  Wifi,
   RefreshCw,
+  Upload,
 } from 'lucide-react';
 import { completePairing, PairedStoreInfo } from '../lib/devicePairing';
-import { getSavedServerUrl, normalizeServerUrl, setServerUrl } from '../lib/serverUrl';
+import { getSavedServerUrl } from '../lib/serverUrl';
 import { discoverLocalHubs, DiscoveredHub } from '../lib/discovery';
+import { decodeQrImageFile, parsePairingQrPayload } from '../lib/qr';
 
 export function QRScannerModal({
   isOpen,
@@ -35,6 +35,7 @@ export function QRScannerModal({
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [cameraError, setCameraError] = useState<string | null>(null);
   const [successStore, setSuccessStore] = useState<PairedStoreInfo | null>(null);
 
   // Camera scanner refs
@@ -42,27 +43,10 @@ export function QRScannerModal({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const processingRef = useRef(false);
+  const lastFailedScanRef = useRef<{ raw: string; at: number }>({ raw: '', at: 0 });
   const [cameraActive, setCameraActive] = useState(false);
-
-  const scanForHubs = useCallback(async () => {
-    setIsScanningHubs(true);
-    try {
-      const hubs = await discoverLocalHubs();
-      if (hubs.length > 0) {
-        setDiscoveredHub(hubs[0]);
-        if (!hubAddress) {
-          setHubAddress(hubs[0].url);
-        }
-      }
-    } catch {}
-    setIsScanningHubs(false);
-  }, [hubAddress]);
-
-  useEffect(() => {
-    if (isOpen) {
-      scanForHubs();
-    }
-  }, [isOpen, scanForHubs]);
 
   const stopCamera = useCallback(() => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
@@ -72,58 +56,94 @@ export function QRScannerModal({
     setCameraActive(false);
   }, []);
 
-  const handlePairingSuccess = (store: PairedStoreInfo) => {
-    stopCamera();
-    setSuccessStore(store);
-    setTimeout(() => {
-      onSuccess(store);
-      onClose();
-    }, 1200);
-  };
-
-  const handleProcessPayload = async (rawPayload: string, explicitHubUrl?: string) => {
-    setError(null);
-    setLoading(true);
+  const scanForHubs = useCallback(async () => {
+    setIsScanningHubs(true);
     try {
-      let payload: any = {};
-      try {
-        const parsed = JSON.parse(rawPayload);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          payload = parsed;
-        } else {
-          payload = { pairing_code: String(rawPayload || '').trim() };
-        }
-      } catch {
-        payload = { pairing_code: String(rawPayload || '').trim() };
+      const hubs = await discoverLocalHubs();
+      if (hubs.length > 0) {
+        setDiscoveredHub(hubs[0]);
+        setHubAddress((prev) => prev || hubs[0].url);
       }
-
-      const targetHub =
-        explicitHubUrl ||
-        payload.hub_url ||
-        payload.url ||
-        hubAddress ||
-        discoveredHub?.url;
-
-      const targetHubs = Array.isArray(payload.hub_urls) ? payload.hub_urls : [];
-
-      const res = await completePairing({
-        hub_url: targetHub,
-        hub_urls: targetHubs.length > 0 ? targetHubs : undefined,
-        token: payload.token,
-        pairing_code: payload.pairing_code || payload.code,
-      });
-
-      if (res.ok && res.store) {
-        handlePairingSuccess(res.store);
-      } else {
-        setError(res.error || 'Pairing was rejected. Please check the code or scan again.');
-      }
-    } catch (err: any) {
-      setError(err?.message || 'Connection failed');
-    } finally {
-      setLoading(false);
+    } catch {
+      // LAN scan is best-effort
     }
-  };
+    setIsScanningHubs(false);
+  }, []);
+
+  // Reset modal state cleanly every time it opens
+  useEffect(() => {
+    if (isOpen) {
+      setSuccessStore(null);
+      setError(null);
+      setCameraError(null);
+      setCode('');
+      setLoading(false);
+      processingRef.current = false;
+      lastFailedScanRef.current = { raw: '', at: 0 };
+      scanForHubs();
+    } else {
+      stopCamera();
+    }
+  }, [isOpen, scanForHubs, stopCamera]);
+
+  const handlePairingSuccess = useCallback(
+    (store: PairedStoreInfo) => {
+      stopCamera();
+      setSuccessStore(store);
+      setTimeout(() => {
+        onSuccess(store);
+        onClose();
+      }, 1200);
+    },
+    [stopCamera, onSuccess, onClose]
+  );
+
+  const handleProcessPayload = useCallback(
+    async (rawPayload: string, explicitHubUrl?: string): Promise<boolean> => {
+      if (processingRef.current) return false;
+
+      const parsed = parsePairingQrPayload(rawPayload);
+      if (!parsed.ok) {
+        setError(parsed.error);
+        return false;
+      }
+
+      processingRef.current = true;
+      setError(null);
+      setLoading(true);
+      try {
+        const targetHub = explicitHubUrl || parsed.hub_url || hubAddress || discoveredHub?.url;
+        const targetHubs = parsed.hub_urls.length > 0 ? parsed.hub_urls : undefined;
+
+        const res = await completePairing({
+          hub_url: targetHub,
+          hub_urls: targetHubs,
+          token: parsed.token,
+          pairing_code: parsed.pairing_code,
+        });
+
+        if (res.ok && res.store) {
+          handlePairingSuccess(res.store);
+          return true;
+        }
+        setError(res.error || 'Pairing was rejected. Please check the code or scan again.');
+        return false;
+      } catch (err: any) {
+        setError(err?.message || 'Connection failed');
+        return false;
+      } finally {
+        processingRef.current = false;
+        setLoading(false);
+      }
+    },
+    [hubAddress, discoveredHub, handlePairingSuccess]
+  );
+
+  // Keep a ref to the latest handler so the camera RAF loop never uses stale closures
+  const processPayloadRef = useRef(handleProcessPayload);
+  useEffect(() => {
+    processPayloadRef.current = handleProcessPayload;
+  }, [handleProcessPayload]);
 
   // Start camera when QR tab is open
   useEffect(() => {
@@ -135,6 +155,15 @@ export function QRScannerModal({
     let isCancelled = false;
 
     async function startCamera() {
+      setCameraError(null);
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        setCameraActive(false);
+        setCameraError(
+          'Live camera requires HTTPS or localhost. Use "Upload QR Image" below or enter the 6-Digit Code.'
+        );
+        return;
+      }
+
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -156,20 +185,42 @@ export function QRScannerModal({
         const canvas = canvasRef.current;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-        const hasBarcodeDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
-        const detector = hasBarcodeDetector
-          ? new (window as any).BarcodeDetector({ formats: ['qr_code', 'code_128'] })
-          : null;
+        // Safely probe native BarcodeDetector; never let an unsupported format kill jsQR
+        let detector: any = null;
+        if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+          try {
+            detector = new (window as any).BarcodeDetector({ formats: ['qr_code'] });
+          } catch {
+            detector = null;
+          }
+        }
 
         let lastScanTime = 0;
 
+        const handleCandidate = async (raw: string): Promise<boolean> => {
+          const nowTs = Date.now();
+          if (
+            lastFailedScanRef.current.raw === raw &&
+            nowTs - lastFailedScanRef.current.at < 2500
+          ) {
+            return false;
+          }
+          navigator.vibrate?.(50);
+          const ok = await processPayloadRef.current(raw);
+          if (!ok) {
+            lastFailedScanRef.current = { raw, at: Date.now() };
+          }
+          return ok;
+        };
+
         const tick = async (now: number) => {
-          if (isCancelled || !videoRef.current || videoRef.current.readyState < 2) {
+          if (isCancelled) return;
+          if (!videoRef.current || videoRef.current.readyState < 2 || processingRef.current) {
             rafRef.current = requestAnimationFrame(tick);
             return;
           }
 
-          // Throttle decoding to every 120ms to keep UI responsive
+          // Throttle decoding to every 120ms to keep UI smooth
           if (now - lastScanTime > 120) {
             lastScanTime = now;
             const video = videoRef.current;
@@ -180,41 +231,48 @@ export function QRScannerModal({
                 const found = await detector.detect(video);
                 const val = found?.[0]?.rawValue?.trim();
                 if (val && !isCancelled) {
-                  navigator.vibrate?.(50);
-                  await handleProcessPayload(val);
-                  return;
+                  const ok = await handleCandidate(val);
+                  if (ok || isCancelled) return;
                 }
-              } catch {}
+              } catch {
+                // Fall through to jsQR
+              }
             }
 
-            // 2. Guaranteed jsQR fallback engine
-            if (ctx && video.videoWidth > 0 && video.videoHeight > 0) {
-              const width = Math.min(640, video.videoWidth);
+            // 2. Guaranteed jsQR software decoder fallback
+            if (ctx && video.videoWidth > 0 && video.videoHeight > 0 && !processingRef.current) {
+              const width = Math.min(800, video.videoWidth);
               const height = Math.round((width / video.videoWidth) * video.videoHeight);
               canvas.width = width;
               canvas.height = height;
               ctx.drawImage(video, 0, 0, width, height);
 
               const imageData = ctx.getImageData(0, 0, width, height);
-              const code = jsQR(imageData.data, imageData.width, imageData.height, {
+              const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
                 inversionAttempts: 'attemptBoth',
               });
 
-              if (code && code.data && code.data.trim() && !isCancelled) {
-                navigator.vibrate?.(50);
-                await handleProcessPayload(code.data.trim());
-                return;
+              if (decoded && decoded.data && decoded.data.trim() && !isCancelled) {
+                const ok = await handleCandidate(decoded.data.trim());
+                if (ok || isCancelled) return;
               }
             }
           }
 
-          rafRef.current = requestAnimationFrame(tick);
+          if (!isCancelled) {
+            rafRef.current = requestAnimationFrame(tick);
+          }
         };
 
         rafRef.current = requestAnimationFrame(tick);
-      } catch (err) {
-        console.warn('Camera access error:', err);
+      } catch (err: any) {
+        if (isCancelled) return;
         setCameraActive(false);
+        setCameraError(
+          err?.name === 'NotAllowedError'
+            ? 'Camera permission was denied. Upload a QR image or use the 6-Digit Code tab.'
+            : 'Camera preview unavailable. Upload a QR image or use the 6-Digit Code tab.'
+        );
       }
     }
 
@@ -223,7 +281,29 @@ export function QRScannerModal({
       isCancelled = true;
       stopCamera();
     };
-  }, [isOpen, tab, successStore]);
+  }, [isOpen, tab, successStore, stopCamera]);
+
+  const handleQrImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (!file) return;
+
+    setError(null);
+    setLoading(true);
+    try {
+      const decoded = await decodeQrImageFile(file);
+      if (!decoded) {
+        setError('No readable QR code was found in that image. Try a clearer screenshot or use the 6-Digit Code.');
+        setLoading(false);
+        return;
+      }
+      setLoading(false);
+      await handleProcessPayload(decoded);
+    } catch {
+      setError('Could not read the selected image.');
+      setLoading(false);
+    }
+  };
 
   const handleManualCodeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -235,13 +315,14 @@ export function QRScannerModal({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-      <div className="bg-surface-card dark:bg-ink-950 border border-ink-200/80 dark:border-ink-800 rounded-3xl w-full max-w-sm overflow-hidden shadow-2xl p-6 relative">
+      <div className="bg-surface-card dark:bg-ink-950 border border-ink-200/80 dark:border-ink-800 rounded-3xl w-full max-w-sm max-h-[92vh] overflow-y-auto shadow-2xl p-6 relative">
         <button
           type="button"
           onClick={() => {
             stopCamera();
             onClose();
           }}
+          aria-label="Close"
           className="absolute top-4 right-4 p-2 text-ink-400 hover:text-ink-600 rounded-full hover:bg-ink-100 dark:hover:bg-ink-900 transition-colors"
         >
           <X size={20} />
@@ -281,7 +362,10 @@ export function QRScannerModal({
             <div className="flex rounded-xl bg-ink-100 dark:bg-ink-900 p-1 mb-4">
               <button
                 type="button"
-                onClick={() => setTab('qr')}
+                onClick={() => {
+                  setError(null);
+                  setTab('qr');
+                }}
                 className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-lg transition-all ${
                   tab === 'qr'
                     ? 'bg-surface-card dark:bg-ink-800 text-royal-600 dark:text-royal-400 shadow-sm'
@@ -295,6 +379,7 @@ export function QRScannerModal({
                 type="button"
                 onClick={() => {
                   stopCamera();
+                  setError(null);
                   setTab('code');
                 }}
                 className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-lg transition-all ${
@@ -321,9 +406,11 @@ export function QRScannerModal({
                   <video ref={videoRef} playsInline muted className="w-full h-full object-cover" />
                   <div className="absolute inset-0 border-2 border-dashed border-white/60 m-6 rounded-xl pointer-events-none animate-pulse" />
                   {!cameraActive && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center bg-ink-900 text-ink-400 p-4 text-center">
+                    <div className="absolute inset-0 flex flex-col items-center justify-center bg-ink-900 text-ink-300 p-4 text-center">
                       <CameraOff size={28} className="mb-2" />
-                      <p className="text-xs">Camera preview unavailable. Please use the 6-Digit Code tab.</p>
+                      <p className="text-xs leading-relaxed">
+                        {cameraError || 'Camera preview unavailable. Upload a QR image or use the 6-Digit Code tab.'}
+                      </p>
                     </div>
                   )}
                   {loading && (
@@ -333,7 +420,26 @@ export function QRScannerModal({
                     </div>
                   )}
                 </div>
-                <p className="text-[11px] text-ink-400 text-center mt-3">
+
+                {/* Upload QR Image fallback (works on HTTP LAN & devices without camera) */}
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={handleQrImageUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="mt-3 btn-secondary text-xs py-2 px-3.5 rounded-xl flex items-center gap-1.5"
+                >
+                  <Upload size={13} />
+                  <span>Upload QR Image</span>
+                </button>
+
+                <p className="text-[11px] text-ink-400 text-center mt-2.5">
                   Point camera at the QR code in <strong>Admin → Connection Center</strong> on the store computer
                 </p>
               </div>

@@ -5,7 +5,8 @@ const express = require('express');
 const cors = require('cors');
 
 const { runMigrations } = require('./lib/migrate');
-const { startHubDiscovery, getHubInfo, getLocalIPv4Addresses } = require('./lib/discovery');
+const { startHubDiscovery, stopHubDiscovery, getHubInfo, getLocalIPv4Addresses } = require('./lib/discovery');
+const { assertProductionSecrets } = require('./middleware/auth');
 
 const authRoutes = require('./routes/auth');
 const productRoutes = require('./routes/products');
@@ -26,6 +27,27 @@ const pool = require('./db');
 const { getCommitSha, getAppVersion, getVersionCode, BUILD_TIME } = require('./lib/version');
 
 const app = express();
+app.disable('x-powered-by');
+
+// Respect reverse proxy headers (nginx / Cloudflare / Docker ingress) when configured
+const rawTrustProxy = process.env.TRUST_PROXY;
+if (rawTrustProxy !== undefined && rawTrustProxy !== '') {
+  if (rawTrustProxy === 'false' || rawTrustProxy === '0') app.set('trust proxy', false);
+  else if (rawTrustProxy === 'true') app.set('trust proxy', true);
+  else if (/^\d+$/.test(rawTrustProxy)) app.set('trust proxy', Number(rawTrustProxy));
+  else app.set('trust proxy', rawTrustProxy);
+} else if (process.env.NODE_ENV === 'production') {
+  app.set('trust proxy', 1);
+}
+
+// Standard HTTP security headers (compatible with LAN POS, PWA, and Capacitor WebViews)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+  next();
+});
 
 // Support Private Network Access (PNA) for Web POS to LAN Hub communication
 app.use((req, res, next) => {
@@ -36,13 +58,13 @@ app.use((req, res, next) => {
 });
 
 const corsOrigin = process.env.CORS_ORIGIN
-  ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim())
+  ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean)
   : '*';
 
 app.use(
   cors({
     origin: corsOrigin,
-    credentials: true,
+    credentials: corsOrigin !== '*',
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-device-id', 'X-Requested-With', 'Accept', 'Origin', 'Access-Control-Request-Private-Network'],
     exposedHeaders: ['X-App-Version', 'X-Commit-Sha'],
@@ -68,9 +90,10 @@ app.get('/api/health', async (req, res) => {
     latencyMs = Date.now() - start;
     dbStatus = 'connected';
   } catch (err) {
-    dbStatus = `error: ${err.message}`;
+    console.error('[health] DB connectivity error:', err.message);
+    dbStatus = 'error';
   }
-  res.json({
+  res.status(dbStatus === 'connected' ? 200 : 503).json({
     ok: dbStatus === 'connected',
     time: new Date().toISOString(),
     version: getAppVersion(),
@@ -91,7 +114,8 @@ app.get('/api/version', async (req, res) => {
     latencyMs = Date.now() - start;
     dbStatus = 'connected';
   } catch (err) {
-    dbStatus = `error: ${err.message}`;
+    console.error('[health] DB connectivity error:', err.message);
+    dbStatus = 'error';
   }
   res.json({
     app: 'magida',
@@ -155,12 +179,16 @@ const staticDir = process.env.STATIC_DIR
   : path.resolve(__dirname, '../frontend/dist');
 
 if (process.env.SERVE_STATIC !== 'false' && fs.existsSync(path.join(staticDir, 'index.html'))) {
+  const NO_CACHE_FILES = new Set(['index.html', 'sw.js', 'registerSW.js', 'manifest.webmanifest']);
   app.use(
     express.static(staticDir, {
       index: false,
       setHeaders: (res, filePath) => {
-        if (path.basename(filePath) === 'index.html') {
-          res.setHeader('Cache-Control', 'no-cache');
+        const base = path.basename(filePath);
+        if (NO_CACHE_FILES.has(base)) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
         }
       },
     })
@@ -168,6 +196,7 @@ if (process.env.SERVE_STATIC !== 'false' && fs.existsSync(path.join(staticDir, '
 
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api/')) return next();
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.sendFile(path.join(staticDir, 'index.html'));
   });
 
@@ -177,18 +206,35 @@ if (process.env.SERVE_STATIC !== 'false' && fs.existsSync(path.join(staticDir, '
 app.use((req, res) => res.status(404).json({ error: 'Not found' }));
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
-  console.error(err);
-  res.status(500).json({ error: 'Internal server error' });
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Malformed JSON request body' });
+  }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request payload too large' });
+  }
+  if (err && (err.code === '22P02' || err.code === '22007' || err.code === '22008')) {
+    return res.status(400).json({ error: 'Invalid identifier or date parameter format' });
+  }
+  if (err && err.code === '23505') {
+    return res.status(409).json({ error: 'Duplicate record conflict' });
+  }
+  console.error('[server] Unhandled request error:', err);
+  res.status(err?.status && err.status >= 400 && err.status < 500 ? err.status : 500).json({
+    error: err?.status && err.status >= 400 && err.status < 500 ? err.message : 'Internal server error',
+  });
 });
 
 const PORT = process.env.PORT || 4000;
 
 async function startServer() {
+  // 0. Fail closed in production if JWT_SECRET is missing/default
+  assertProductionSecrets();
+
   // 1. Auto-run database schema migrations idempotently
   await runMigrations();
 
   // 2. Start Express HTTP server
-  app.listen(PORT, () => {
+  const httpServer = app.listen(PORT, () => {
     console.log(`=========================================`);
     console.log(` MAGIDA STORE HUB RUNNING ON PORT ${PORT} `);
     console.log(`=========================================`);
@@ -204,12 +250,37 @@ async function startServer() {
 
     // 3. Start local network discovery beacon
     startHubDiscovery(PORT);
+
+    // 4. Periodically prune expired revoked_tokens & stale unclaimed pairing sessions
+    const pruneExpiredSecurityRows = () => {
+      pool.query('DELETE FROM revoked_tokens WHERE expires_at < now()').catch(() => {});
+      pool
+        .query("DELETE FROM pairing_sessions WHERE expires_at < now() - interval '24 hours' AND claimed_at IS NULL")
+        .catch(() => {});
+    };
+    pruneExpiredSecurityRows();
+    const pruneInterval = setInterval(pruneExpiredSecurityRows, 6 * 60 * 60 * 1000);
+    if (typeof pruneInterval.unref === 'function') pruneInterval.unref();
   });
+
+  const shutdown = (signal) => {
+    console.log(`[server] Received ${signal}, shutting down gracefully...`);
+    stopHubDiscovery();
+    httpServer.close(() => {
+      pool.end().catch(() => {}).finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
+
+  return httpServer;
 }
 
 if (require.main === module) {
   startServer().catch((err) => {
     console.error('Failed to start Magida Hub:', err);
+    process.exit(1);
   });
 }
 

@@ -34,6 +34,10 @@ export class ErrorBoundary extends Component<Props, State> {
     window.location.reload();
   };
 
+  private handleReturnHome = () => {
+    window.location.href = '/';
+  };
+
   public render() {
     if (this.state.hasError) {
       return (
@@ -49,18 +53,26 @@ export class ErrorBoundary extends Component<Props, State> {
               </p>
             </div>
 
-            {this.state.error && (
+            {import.meta.env.DEV && this.state.error && (
               <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-700/60 text-left font-mono text-[11px] text-rose-300 overflow-x-auto max-h-32">
                 {this.state.error.message}
               </div>
             )}
 
-            <button
-              onClick={this.handleReload}
-              className="w-full min-h-[48px] rounded-2xl bg-royal-600 hover:bg-royal-500 text-white font-bold text-sm flex items-center justify-center gap-2 transition active:scale-[0.98]"
-            >
-              <RefreshCw size={16} /> Recharger la Caisse
-            </button>
+            <div className="space-y-2">
+              <button
+                onClick={this.handleReload}
+                className="w-full min-h-[48px] rounded-2xl bg-royal-600 hover:bg-royal-500 text-white font-bold text-sm flex items-center justify-center gap-2 transition active:scale-[0.98]"
+              >
+                <RefreshCw size={16} /> Recharger la Caisse
+              </button>
+              <button
+                onClick={this.handleReturnHome}
+                className="w-full min-h-[42px] rounded-2xl bg-slate-700/70 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition"
+              >
+                Retour à l'accueil
+              </button>
+            </div>
           </div>
         </div>
       );

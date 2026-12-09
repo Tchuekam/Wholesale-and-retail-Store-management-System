@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { api, setToken, ApiError, onAuthError, onTokenRefresh, shouldFallBackOffline } from './api';
+import { getApiBase } from './serverUrl';
 import {
   rememberCredential,
   forgetCredential,
@@ -12,7 +13,7 @@ import {
 } from './offlineAuth';
 import { db, getJsonMeta, setJsonMeta, getDeviceId, META } from '../db/dexie';
 import { getPairedStore, setPairedStore } from './devicePairing';
-import { lockAdmin } from './adminPin';
+import { lockAdmin, setAdminPin } from './adminPin';
 import {
   clearSession,
   entryScreenFor,
@@ -20,6 +21,7 @@ import {
   markOnboarded,
   migrateLegacySession,
   readSession,
+  SESSION_KEY,
   writeSession,
   type EntryScreen,
   type StoredSession,
@@ -101,6 +103,41 @@ const DEFAULT_STORE: StoreProfile = {
   receipt_footer: null,
 };
 
+/**
+ * Best-effort server-side token revocation on sign-out so a stolen or lingering
+ * JWT cannot be replayed after the user explicitly signs out. Never blocks
+ * local sign-out if the hub is unreachable.
+ */
+function revokeServerToken(token: string | null) {
+  if (!token || token.startsWith('offline_jwt_')) return;
+  try {
+    void fetch(`${getApiBase()}/auth/logout`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      keepalive: true,
+    }).catch(() => {});
+  } catch {}
+}
+
+/** Decode the `exp` claim of a standard JWT without relying on external libs. */
+function isJwtExpired(token: string | null): boolean {
+  if (!token || token.startsWith('offline_jwt_')) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded));
+    if (typeof payload?.exp === 'number') {
+      return payload.exp * 1000 <= Date.now();
+    }
+  } catch {}
+  return false;
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [store, setStore] = useState<StoreProfile | null>(null);
@@ -155,6 +192,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
    */
   const logout = useCallback(() => {
     sessionEpoch.current += 1;
+    revokeServerToken(localStorage.getItem('auth_token'));
     setToken(null);
     clearSession();
     lockAdmin();
@@ -254,7 +292,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // app no longer invents an admin to fill the gap.
   useEffect(() => {
     const session = migrateLegacySession() ?? readSession();
-    if (session) {
+    const storedToken = localStorage.getItem('auth_token');
+    if (session && session.kind === 'account' && !session.offline && storedToken && isJwtExpired(storedToken)) {
+      // An explicitly expired JWT must not be resurrected across reloads.
+      setToken(null);
+      clearSession();
+      lockAdmin();
+      setEntryScreen(entryScreenFor({ onboarded: isOnboarded(), hasStaff: hasCachedStaff() }));
+    } else if (session) {
       setUser(session.user);
       setOfflineSession(session.offline);
       setEntryScreen('/login');
@@ -294,6 +339,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // endpoint exists precisely so the device can mint another. Anyone with a
       // real credential does need to sign in again.
       const current = readSession();
+      if (current?.offline) {
+        // Offline sessions carry a synthetic local token (`offline_jwt_*`);
+        // background requests failing 401 when the hub appears must not kick an
+        // offline cashier off the till.
+        return;
+      }
       if (current?.kind === 'guest' && !current.offline) {
         setToken(null);
         void ensureGuestToken({ force: true });
@@ -344,6 +395,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const claimAdminAccount = useCallback(
     async (data: { name: string; email?: string; password?: string; pin?: string }) => {
+      const trimmedPassword = data.password?.trim() || '';
+      const trimmedPin = data.pin?.trim() || '';
       try {
         const res = await api.post<{ ok: boolean; token: string; user: AuthUser; store: StoreProfile | null }>(
           '/auth/claim-admin',
@@ -351,10 +404,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         );
         if (res.token) setToken(res.token);
         persist(res.user, res.store ?? store ?? DEFAULT_STORE, { kind: 'account' });
-        if (data.password) {
-          await rememberCredential(res.user.email, data.password, res.token, res.user, false);
-        } else if (data.pin) {
-          await rememberCredential(res.user.email, data.pin, res.token, res.user, true);
+        if (trimmedPassword) {
+          await rememberCredential(res.user.email, trimmedPassword, res.token, res.user, false);
+        }
+        if (trimmedPin) {
+          await rememberCredential(res.user.email, trimmedPin, res.token, res.user, true);
+          await setAdminPin(trimmedPin).catch(() => {});
         }
       } catch (err: any) {
         const unreachable = err instanceof ApiError && err.offline;
@@ -366,10 +421,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           name: data.name.trim(),
           email: data.email?.trim() || user?.email || 'admin@store.local',
           is_guest: false,
-          has_password: Boolean(data.password && data.password.trim().length > 0),
-          has_pin: Boolean(data.pin && data.pin.trim().length > 0),
+          has_password: Boolean(trimmedPassword) || Boolean(user?.has_password),
+          has_pin: Boolean(trimmedPin) || Boolean(user?.has_pin),
         };
-        persist(updatedUser, store ?? DEFAULT_STORE, { kind: 'account' });
+        const activeToken =
+          localStorage.getItem('auth_token') ||
+          `offline_jwt_${btoa(JSON.stringify({ id: updatedUser.id, role: updatedUser.role, email: updatedUser.email, offline: true }))}`;
+        persist(updatedUser, store ?? DEFAULT_STORE, { kind: 'account', offline: true });
+        if (trimmedPassword) {
+          await rememberCredential(updatedUser.email, trimmedPassword, activeToken, updatedUser, false);
+        }
+        if (trimmedPin) {
+          await rememberCredential(updatedUser.email, trimmedPin, activeToken, updatedUser, true);
+          await setAdminPin(trimmedPin).catch(() => {});
+        }
       }
     },
     [persist, store, user]
@@ -390,6 +455,43 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Offline or transient — the cached profile stays valid.
     }
   }, [persistStore]);
+
+  // Verify restored online account sessions against the hub so server-side
+  // revocations, deactivations, or role changes take effect immediately.
+  useEffect(() => {
+    const current = readSession();
+    if (current?.kind === 'account' && !current.offline) {
+      void refreshStore();
+    }
+    function syncAccountOnOnline() {
+      const active = readSession();
+      if (active?.kind === 'account' && !active.offline) {
+        void refreshStore();
+      }
+    }
+    window.addEventListener('online', syncAccountOnOnline);
+    return () => window.removeEventListener('online', syncAccountOnOnline);
+  }, [refreshStore]);
+
+  // Synchronize sign-out and account switching across browser tabs.
+  useEffect(() => {
+    function onStorage(event: StorageEvent) {
+      if (event.key !== null && event.key !== SESSION_KEY) return;
+      const next = readSession();
+      if (!next) {
+        sessionEpoch.current += 1;
+        lockAdmin();
+        setUser(null);
+        setOfflineSession(false);
+        setEntryScreen(entryScreenFor({ onboarded: isOnboarded(), hasStaff: hasCachedStaff() }));
+      } else {
+        setUser(next.user);
+        setOfflineSession(next.offline);
+      }
+    }
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   const login = useCallback(
     async (email: string, password: string) => {

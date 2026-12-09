@@ -1,7 +1,8 @@
 const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
-const { requireAuth, requireAdmin } = require('../middleware/auth');
+const { requireAuth, requireAdmin, timingSafeHexEquals } = require('../middleware/auth');
+const { wrapRouter } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
@@ -57,7 +58,7 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
            WHERE s.store_id = $1 ORDER BY si.id ASC`,
           [storeId]
         ),
-        pool.query('SELECT id, name, email, role, active, max_discount_percent, pin_hash FROM users WHERE store_id = $1', [
+        pool.query('SELECT id, name, email, role, active, max_discount_percent FROM users WHERE store_id = $1', [
           storeId,
         ]),
         pool.query('SELECT * FROM suppliers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
@@ -104,8 +105,17 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
 // POST /api/backup/import — Restore from JSON backup file
 router.post('/import', requireAuth, requireAdmin, async (req, res) => {
   const snapshot = req.body?.snapshot || req.body;
-  if (!snapshot?.data || !snapshot?.magida_backup_version) {
+  if (!snapshot?.data || typeof snapshot.data !== 'object' || !snapshot?.magida_backup_version) {
     return res.status(400).json({ error: 'Invalid Magida backup format' });
+  }
+
+  // Verify SHA-256 integrity checksum whenever supplied so corrupted or tampered
+  // backup files cannot silently pollute store data.
+  if (snapshot.checksum !== undefined && snapshot.checksum !== null) {
+    const expected = computeChecksum(snapshot.data);
+    if (!timingSafeHexEquals(String(snapshot.checksum), expected)) {
+      return res.status(400).json({ error: 'Backup integrity check failed (checksum mismatch). File may be corrupted.' });
+    }
   }
 
   const {
@@ -119,6 +129,19 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
     sale_items = [],
     stock_movements = [],
   } = snapshot.data;
+
+  if (
+    !Array.isArray(categories) ||
+    !Array.isArray(products) ||
+    !Array.isArray(suppliers) ||
+    !Array.isArray(customers) ||
+    !Array.isArray(expenses) ||
+    !Array.isArray(sales) ||
+    !Array.isArray(sale_items) ||
+    !Array.isArray(stock_movements)
+  ) {
+    return res.status(400).json({ error: 'Malformed backup data collections' });
+  }
   const storeId = req.user.store_id;
 
   const client = await pool.connect();
@@ -413,7 +436,8 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
          ON CONFLICT (local_id) DO UPDATE SET
            category = EXCLUDED.category,
            amount = EXCLUDED.amount,
-           description = EXCLUDED.description`,
+           description = EXCLUDED.description
+         WHERE expenses.store_id = EXCLUDED.store_id`,
         [
           expLocalId,
           storeId,
@@ -442,12 +466,12 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
       },
     });
   } catch (err) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     console.error('Backup restore error:', err);
-    res.status(500).json({ error: err.message || 'Backup restore failed' });
+    res.status(500).json({ error: 'Backup restore failed' });
   } finally {
     client.release();
   }
 });
 
-module.exports = router;
+module.exports = wrapRouter(router);

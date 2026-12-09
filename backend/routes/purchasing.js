@@ -3,6 +3,7 @@ const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
 const { applyStockMovement } = require('../lib/stock');
 const forecast = require('../lib/forecast');
+const { wrapRouter, parsePositiveInt } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
@@ -60,6 +61,8 @@ router.post('/suppliers', requireAuth, requireManager, async (req, res) => {
 });
 
 router.put('/suppliers/:id', requireAuth, requireManager, async (req, res) => {
+  const supId = parsePositiveInt(req.params.id);
+  if (!supId) return res.status(400).json({ error: 'Invalid supplier ID' });
   const hasName = req.body?.name !== undefined;
   const hasPhone = req.body?.phone !== undefined;
   const hasEmail = req.body?.email !== undefined;
@@ -92,7 +95,7 @@ router.put('/suppliers/:id', requireAuth, requireManager, async (req, res) => {
       text(req.body?.notes, 500),
       hasLeadTime,
       Math.max(0, Math.min(num(req.body?.lead_time_days, 3), 365)),
-      req.params.id,
+      supId,
       req.user.store_id,
     ]
   );
@@ -102,9 +105,11 @@ router.put('/suppliers/:id', requireAuth, requireManager, async (req, res) => {
 
 /** Soft delete: purchase history must keep pointing at a supplier that existed. */
 router.delete('/suppliers/:id', requireAuth, requireManager, async (req, res) => {
+  const supId = parsePositiveInt(req.params.id);
+  if (!supId) return res.status(400).json({ error: 'Invalid supplier ID' });
   const { rows } = await pool.query(
     `UPDATE suppliers SET active = false WHERE id=$1 AND store_id=$2 RETURNING id`,
-    [req.params.id, req.user.store_id]
+    [supId, req.user.store_id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'Supplier not found' });
   res.json({ ok: true });
@@ -215,13 +220,15 @@ router.get('/orders', requireAuth, requireManager, async (req, res) => {
 });
 
 router.get('/orders/:id', requireAuth, requireManager, async (req, res) => {
+  const orderId = parsePositiveInt(req.params.id);
+  if (!orderId) return res.status(400).json({ error: 'Invalid purchase order ID' });
   const order = await pool.query(
     `SELECT po.*, s.name AS supplier_name, s.phone AS supplier_phone, u.name AS created_by_name
      FROM purchase_orders po
      LEFT JOIN suppliers s ON s.id = po.supplier_id
      LEFT JOIN users u ON u.id = po.created_by
      WHERE po.id = $1 AND po.store_id = $2`,
-    [req.params.id, req.user.store_id]
+    [orderId, req.user.store_id]
   );
   if (!order.rows[0]) return res.status(404).json({ error: 'Purchase order not found' });
   const items = await pool.query(
@@ -229,7 +236,7 @@ router.get('/orders/:id', requireAuth, requireManager, async (req, res) => {
      FROM purchase_order_items i
      LEFT JOIN products p ON p.id = i.product_id
      WHERE i.purchase_order_id = $1 ORDER BY i.id ASC`,
-    [req.params.id]
+    [orderId]
   );
   res.json({ ...order.rows[0], items: items.rows });
 });
@@ -322,6 +329,8 @@ router.post('/orders', requireAuth, requireManager, async (req, res) => {
 const STATUS_FLOW = ['draft', 'sent', 'partial', 'received', 'cancelled'];
 
 router.patch('/orders/:id/status', requireAuth, requireManager, async (req, res) => {
+  const orderId = parsePositiveInt(req.params.id);
+  if (!orderId) return res.status(400).json({ error: 'Invalid purchase order ID' });
   const status = req.body?.status;
   if (!STATUS_FLOW.includes(status)) return res.status(400).json({ error: 'Unknown status' });
   const { rows } = await pool.query(
@@ -330,7 +339,7 @@ router.patch('/orders/:id/status', requireAuth, requireManager, async (req, res)
          sent_at = CASE WHEN $1 = 'sent' AND sent_at IS NULL THEN now() ELSE sent_at END
      WHERE id = $2 AND store_id = $3 AND status <> 'received'
      RETURNING *`,
-    [status, req.params.id, req.user.store_id]
+    [status, orderId, req.user.store_id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'Purchase order not found, or already received' });
   res.json(rows[0]);
@@ -346,6 +355,8 @@ router.patch('/orders/:id/status', requireAuth, requireManager, async (req, res)
  * normal here, so receiving is additive and can be run more than once.
  */
 router.post('/orders/:id/receive', requireAuth, requireManager, async (req, res) => {
+  const orderId = parsePositiveInt(req.params.id);
+  if (!orderId) return res.status(400).json({ error: 'Invalid purchase order ID' });
   const lines = Array.isArray(req.body?.lines) ? req.body.lines : [];
   if (lines.length === 0) return res.status(400).json({ error: 'Nothing to receive' });
 
@@ -357,7 +368,7 @@ router.post('/orders/:id/receive', requireAuth, requireManager, async (req, res)
     // cannot both add the stock.
     const order = await client.query(
       `SELECT * FROM purchase_orders WHERE id=$1 AND store_id=$2 FOR UPDATE`,
-      [req.params.id, req.user.store_id]
+      [orderId, req.user.store_id]
     );
     if (!order.rows[0]) {
       await client.query('ROLLBACK');
@@ -370,7 +381,7 @@ router.post('/orders/:id/receive', requireAuth, requireManager, async (req, res)
 
     const existing = await client.query(
       `SELECT * FROM purchase_order_items WHERE purchase_order_id = $1`,
-      [req.params.id]
+      [orderId]
     );
     const byId = new Map(existing.rows.map((r) => [r.id, r]));
 
@@ -419,7 +430,7 @@ router.post('/orders/:id/receive', requireAuth, requireManager, async (req, res)
     const after = await client.query(
       `SELECT COALESCE(SUM(quantity_ordered - quantity_received), 0) AS outstanding
        FROM purchase_order_items WHERE purchase_order_id = $1`,
-      [req.params.id]
+      [orderId]
     );
     const complete = Number(after.rows[0].outstanding) <= 0;
 
@@ -427,7 +438,7 @@ router.post('/orders/:id/receive', requireAuth, requireManager, async (req, res)
       `UPDATE purchase_orders
        SET status = $1, received_at = CASE WHEN $2::bool THEN now() ELSE received_at END
        WHERE id = $3 RETURNING *`,
-      [complete ? 'received' : 'partial', complete, req.params.id]
+      [complete ? 'received' : 'partial', complete, orderId]
     );
 
     await client.query('COMMIT');
@@ -441,4 +452,4 @@ router.post('/orders/:id/receive', requireAuth, requireManager, async (req, res)
   }
 });
 
-module.exports = router;
+module.exports = wrapRouter(router);

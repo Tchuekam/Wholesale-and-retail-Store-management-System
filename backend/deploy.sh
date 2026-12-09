@@ -1,28 +1,31 @@
 #!/usr/bin/env bash
-# Supermarket deploy script — rebuild frontend, restart API, reload nginx.
+# MAGIDA Store Hub deploy script — clean install, build frontend, restart API, reload nginx, verify health.
 # Adjust PROJECT_DIR to wherever you cloned this on the VPS.
-set -e
+set -euo pipefail
 
-PROJECT_DIR="/var/www/supermarket"
+PROJECT_DIR="${PROJECT_DIR:-/var/www/supermarket}"
 
 echo "==> Pulling latest..."
 cd "$PROJECT_DIR"
-# api.ts sometimes conflicts on pull (same as DivineLink) — reset it first if needed:
-# git checkout frontend/src/lib/api.ts
-git pull
+git pull --ff-only
 
-echo "==> Building frontend..."
+echo "==> Installing & building frontend..."
 cd "$PROJECT_DIR/frontend"
-npm install
-npm run build
+npm ci
+npm run build:prod
+
+echo "==> Installing backend production dependencies..."
+cd "$PROJECT_DIR/backend"
+npm ci --omit=dev
 
 echo "==> Restarting API..."
-cd "$PROJECT_DIR/backend"
-npm install
-pm2 restart supermarket-api
+pm2 restart supermarket-api --update-env
 
 echo "==> Reloading nginx..."
 sudo nginx -t && sudo systemctl reload nginx
 
-echo "==> Done. Health check:"
-curl -s http://localhost:4000/api/health && echo
+echo "==> Verifying health check..."
+sleep 2
+curl -sf http://localhost:4000/api/health
+echo ""
+echo "==> Deploy succeeded."

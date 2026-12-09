@@ -2,6 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
+const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
@@ -27,11 +28,13 @@ router.get('/', requireAuth, requireManager, async (req, res) => {
     const params = [req.user.store_id];
 
     if (req.query.from) {
-      params.push(req.query.from);
+      if (!isValidIsoDate(String(req.query.from))) return res.status(400).json({ error: 'Invalid from date (expected YYYY-MM-DD)' });
+      params.push(String(req.query.from).trim());
       filters.push(`${localDate('e.created_at')} >= $${params.length}`);
     }
     if (req.query.to) {
-      params.push(req.query.to);
+      if (!isValidIsoDate(String(req.query.to))) return res.status(400).json({ error: 'Invalid to date (expected YYYY-MM-DD)' });
+      params.push(String(req.query.to).trim());
       filters.push(`${localDate('e.created_at')} <= $${params.length}`);
     }
 
@@ -88,6 +91,7 @@ router.post('/', requireAuth, async (req, res) => {
          category = EXCLUDED.category,
          amount = EXCLUDED.amount,
          description = EXCLUDED.description
+       WHERE expenses.store_id = EXCLUDED.store_id
        RETURNING *`,
       [
         localId,
@@ -100,6 +104,9 @@ router.post('/', requireAuth, async (req, res) => {
       ]
     );
 
+    if (!rows[0]) {
+      return res.status(409).json({ error: 'Expense identifier belongs to another store' });
+    }
     res.status(201).json(rows[0]);
   } catch (err) {
     console.error('Create expense error:', err);
@@ -109,10 +116,12 @@ router.post('/', requireAuth, async (req, res) => {
 
 // DELETE /api/expenses/:id
 router.delete('/:id', requireAuth, requireManager, async (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid expense ID' });
   try {
     const { rows } = await pool.query(
       `DELETE FROM expenses WHERE id = $1 AND store_id = $2 RETURNING id`,
-      [req.params.id, req.user.store_id]
+      [id, req.user.store_id]
     );
     if (!rows[0]) return res.status(404).json({ error: 'Expense not found' });
     res.json({ ok: true, id: rows[0].id });
@@ -122,4 +131,4 @@ router.delete('/:id', requireAuth, requireManager, async (req, res) => {
   }
 });
 
-module.exports = router;
+module.exports = wrapRouter(router);

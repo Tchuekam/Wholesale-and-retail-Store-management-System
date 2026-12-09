@@ -48,7 +48,7 @@ export default defineConfig({
         ],
         shortcuts: [
           { name: 'New sale', short_name: 'Sell', url: '/pos' },
-          { name: 'My sales', short_name: 'Sales', url: '/pos/sales' },
+          { name: 'My sales', short_name: 'Sales', url: '/pos/my-sales' },
         ],
       },
       workbox: {
@@ -81,6 +81,22 @@ export default defineConfig({
       },
     }),
   ],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('react-router') || id.includes('react-dom') || id.includes('/react/')) {
+            return 'vendor-react';
+          }
+          if (id.includes('dexie')) return 'vendor-dexie';
+          if (id.includes('qrcode.react') || id.includes('jsqr')) return 'vendor-qr';
+          if (id.includes('lucide-react')) return 'vendor-icons';
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     // Bind on all interfaces so the POS can be opened from a phone on the same

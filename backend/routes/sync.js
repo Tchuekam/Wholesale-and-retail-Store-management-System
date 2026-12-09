@@ -3,6 +3,7 @@ const pool = require('../db');
 const { requireAuth } = require('../middleware/auth');
 const { applyStockMovement } = require('../lib/stock');
 const { pointsForSale } = require('../lib/forecast');
+const { wrapRouter } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
@@ -145,9 +146,10 @@ router.post('/sales', requireAuth, async (req, res) => {
 
         await client.query('BEGIN');
 
-        const existing = await client.query('SELECT id, receipt_number FROM sales WHERE local_id = $1', [
-          sale.local_id,
-        ]);
+        const existing = await client.query(
+          'SELECT id, receipt_number FROM sales WHERE local_id = $1 AND store_id = $2',
+          [sale.local_id, req.user.store_id]
+        );
         if (existing.rows[0]) {
           await client.query('COMMIT');
           results.push({
@@ -189,8 +191,15 @@ router.post('/sales', requireAuth, async (req, res) => {
           continue;
         }
 
-        const sellerUser = staffMap.get(Number(sale.seller_id)) || (req.user?.id ? staffMap.get(req.user.id) : null);
-        const sellerId = sellerUser ? sellerUser.id : req.user.id;
+        // Prevent a seller from spoofing an admin/manager seller_id to bypass
+        // their own max_discount_percent authorization. Only managers/admins or
+        // shared paired devices may attribute queued shift sales to another staff id.
+        const canAttributeOtherSeller =
+          req.user.role === 'admin' || req.user.role === 'manager' || req.user.type === 'magida_device';
+        const requestedSeller = canAttributeOtherSeller ? staffMap.get(Number(sale.seller_id)) : null;
+        const actingUser = req.user?.id ? staffMap.get(req.user.id) : null;
+        const sellerUser = requestedSeller || actingUser;
+        const sellerId = sellerUser ? sellerUser.id : req.user.id || null;
         const maxAllowedDiscountPct =
           sellerUser?.role === 'admin' || sellerUser?.role === 'manager'
             ? 100
@@ -316,7 +325,14 @@ router.post('/sales', requireAuth, async (req, res) => {
         await client.query('ROLLBACK');
 
         if (err.code === '23505') {
-          const existing = await client.query('SELECT id, receipt_number FROM sales WHERE local_id = $1', [sale.local_id]);
+          const existing = await client.query(
+            'SELECT id, receipt_number FROM sales WHERE local_id = $1 AND store_id = $2',
+            [sale.local_id, req.user.store_id]
+          );
+          if (!existing.rows[0]) {
+            results.push({ local_id: sale.local_id, status: 'error', error: 'Duplicate sale identifier conflict' });
+            continue;
+          }
           results.push({
             local_id: sale.local_id,
             status: 'already_synced',
@@ -327,7 +343,7 @@ router.post('/sales', requireAuth, async (req, res) => {
         }
 
         console.error('Sync sale error for', sale?.local_id, err);
-        results.push({ local_id: sale?.local_id ?? null, status: 'error', error: err.message });
+        results.push({ local_id: sale?.local_id ?? null, status: 'error', error: 'Failed to sync sale' });
       }
     }
     res.json({ results, synced_at: new Date().toISOString() });
@@ -338,6 +354,7 @@ router.post('/sales', requireAuth, async (req, res) => {
 
 // GET /api/sync/catalog — everything a device needs to work fully offline
 router.get('/catalog', requireAuth, async (req, res) => {
+  const isDeviceToken = req.user.type === 'magida_device';
   const [products, categories, store, me] = await Promise.all([
     pool.query(
       `SELECT p.id, p.local_id, p.name, p.sku, p.barcode, p.category_id, p.price, p.min_price, p.cost,
@@ -353,7 +370,9 @@ router.get('/catalog', requireAuth, async (req, res) => {
        FROM stores WHERE id = $1`,
       [req.user.store_id]
     ),
-    pool.query(`SELECT id, name, role, active, max_discount_percent FROM users WHERE id = $1`, [req.user.id]),
+    isDeviceToken
+      ? Promise.resolve({ rows: [{ active: true, max_discount_percent: 0 }] })
+      : pool.query(`SELECT id, name, role, active, max_discount_percent FROM users WHERE id = $1`, [req.user.id]),
   ]);
 
   // A deactivated account must stop working on the next sync, not on the next login.
@@ -370,4 +389,4 @@ router.get('/catalog', requireAuth, async (req, res) => {
   });
 });
 
-module.exports = router;
+module.exports = wrapRouter(router);

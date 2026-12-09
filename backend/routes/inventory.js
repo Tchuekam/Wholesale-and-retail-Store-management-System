@@ -2,6 +2,7 @@ const express = require('express');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
 const { applyStockMovement, signedQuantity } = require('../lib/stock');
+const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
@@ -9,26 +10,30 @@ const ADJUSTMENT_TYPES = ['restock', 'damage', 'loss', 'adjustment', 'return'];
 
 // GET /api/inventory/movements?product_id=&type=&from=&to=&limit=&offset=
 router.get('/movements', requireAuth, requireManager, async (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 50, 200);
-  const offset = Number(req.query.offset) || 0;
+  const limit = Math.max(1, Math.min(Number(req.query.limit) || 50, 200));
+  const offset = Math.max(0, Number(req.query.offset) || 0);
 
   const filters = ['m.store_id = $1'];
   const params = [req.user.store_id];
 
   if (req.query.product_id) {
-    params.push(req.query.product_id);
+    const pid = parsePositiveInt(req.query.product_id);
+    if (!pid) return res.status(400).json({ error: 'Invalid product_id' });
+    params.push(pid);
     filters.push(`m.product_id = $${params.length}`);
   }
   if (req.query.type) {
-    params.push(req.query.type);
+    params.push(String(req.query.type));
     filters.push(`m.type = $${params.length}`);
   }
   if (req.query.from) {
-    params.push(req.query.from);
+    if (!isValidIsoDate(String(req.query.from))) return res.status(400).json({ error: 'Invalid from date (expected YYYY-MM-DD)' });
+    params.push(String(req.query.from).trim());
     filters.push(`m.created_at >= $${params.length}::date`);
   }
   if (req.query.to) {
-    params.push(req.query.to);
+    if (!isValidIsoDate(String(req.query.to))) return res.status(400).json({ error: 'Invalid to date (expected YYYY-MM-DD)' });
+    params.push(String(req.query.to).trim());
     filters.push(`m.created_at < ($${params.length}::date + interval '1 day')`);
   }
 
@@ -52,7 +57,8 @@ router.get('/movements', requireAuth, requireManager, async (req, res) => {
 // POST /api/inventory/adjust — damage, loss, returns and manual corrections
 router.post('/adjust', requireAuth, requireManager, async (req, res) => {
   const { product_id, type, quantity, note } = req.body;
-  if (!product_id) return res.status(400).json({ error: 'Product required' });
+  const parsedProductId = parsePositiveInt(product_id);
+  if (!parsedProductId) return res.status(400).json({ error: 'Valid product required' });
   if (!ADJUSTMENT_TYPES.includes(type)) {
     return res.status(400).json({ error: `Type must be one of: ${ADJUSTMENT_TYPES.join(', ')}` });
   }
@@ -67,7 +73,7 @@ router.post('/adjust', requireAuth, requireManager, async (req, res) => {
   try {
     await client.query('BEGIN');
     const product = await applyStockMovement(client, {
-      productId: product_id,
+      productId: parsedProductId,
       storeId: req.user.store_id,
       type,
       quantity: delta,
@@ -135,4 +141,4 @@ router.get('/summary', requireAuth, requireManager, async (req, res) => {
   });
 });
 
-module.exports = router;
+module.exports = wrapRouter(router);

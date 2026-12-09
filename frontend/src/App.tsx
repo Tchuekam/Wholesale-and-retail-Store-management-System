@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { Loader2 } from 'lucide-react';
 import { AuthProvider, useAuth } from './lib/auth';
 import { ProtectedRoute, homeFor } from './components/ProtectedRoute';
 import { ToastProvider } from './components/ui/Toast';
@@ -27,24 +28,34 @@ import { AdminPinRoute } from './components/AdminPinGate';
 
 import Login from './pages/Login';
 import Welcome from './pages/Welcome';
-import SetupWizard from './pages/SetupWizard';
 import AdminLayout from './pages/admin/AdminLayout';
-import Dashboard from './pages/admin/Dashboard';
-import Products from './pages/admin/Products';
-import Inventory from './pages/admin/Inventory';
-import SalesHistory from './pages/admin/SalesHistory';
-import Sellers from './pages/admin/Sellers';
-import ConnectionCenter from './pages/admin/ConnectionCenter';
-import BackupRestore from './pages/admin/BackupRestore';
-import Reports from './pages/admin/Reports';
-import Copilot from './pages/admin/Copilot';
-import Purchasing from './pages/admin/Purchasing';
-import CustomersPage from './pages/admin/Customers';
-import Settings from './pages/admin/Settings';
 import POSLayout from './pages/pos/POSLayout';
-import POS from './pages/pos/POS';
-import MySales from './pages/pos/MySales';
-import SellerSettings from './pages/pos/SellerSettings';
+
+// Route-level code splitting keeps cold-start bundle light on budget Android devices
+const SetupWizard = lazy(() => import('./pages/SetupWizard'));
+const Dashboard = lazy(() => import('./pages/admin/Dashboard'));
+const Products = lazy(() => import('./pages/admin/Products'));
+const Inventory = lazy(() => import('./pages/admin/Inventory'));
+const SalesHistory = lazy(() => import('./pages/admin/SalesHistory'));
+const Sellers = lazy(() => import('./pages/admin/Sellers'));
+const ConnectionCenter = lazy(() => import('./pages/admin/ConnectionCenter'));
+const BackupRestore = lazy(() => import('./pages/admin/BackupRestore'));
+const Reports = lazy(() => import('./pages/admin/Reports'));
+const Copilot = lazy(() => import('./pages/admin/Copilot'));
+const Purchasing = lazy(() => import('./pages/admin/Purchasing'));
+const CustomersPage = lazy(() => import('./pages/admin/Customers'));
+const Settings = lazy(() => import('./pages/admin/Settings'));
+const POS = lazy(() => import('./pages/pos/POS'));
+const MySales = lazy(() => import('./pages/pos/MySales'));
+const SellerSettings = lazy(() => import('./pages/pos/SellerSettings'));
+
+function RouteLoader() {
+  return (
+    <div className="min-h-[40vh] flex items-center justify-center p-8 text-ink/40">
+      <Loader2 size={24} className="animate-spin" />
+    </div>
+  );
+}
 
 function HomeRedirect() {
   const { user, loading, entryScreen } = useAuth();
@@ -161,6 +172,7 @@ export default function App() {
               <BrowserRouter>
                 <SessionEffects />
                 <MaintenanceGate>
+                  <Suspense fallback={<RouteLoader />}>
                   <Routes>
                     <Route path="/welcome" element={<Welcome />} />
                     <Route path="/login" element={<Login />} />
@@ -234,6 +246,7 @@ export default function App() {
                     <Route path="/" element={<HomeRedirect />} />
                     <Route path="*" element={<HomeRedirect />} />
                   </Routes>
+                  </Suspense>
                 </MaintenanceGate>
                 {/* Outside Routes: update banner shows on any screen */}
                 <UpdateBanner />

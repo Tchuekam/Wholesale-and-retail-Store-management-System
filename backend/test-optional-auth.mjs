@@ -191,7 +191,14 @@ async function runTests() {
     registeredHeaders
   );
   assert(setPassRes.status === 200, `Set password expected 200, got ${setPassRes.status}`);
-  console.log('  ✓ PASS: New password set on passwordless account without current_password blocker');
+  assert(setPassRes.body.token, 'Expected rotated token after setting password');
+
+  // Verify previous token is invalidated immediately after password change
+  const staleCheck = await request('GET', '/api/auth/me', null, registeredHeaders);
+  assert(staleCheck.status === 401, `Previous token must be invalidated after password change, got ${staleCheck.status}`);
+
+  const rotatedHeaders = { Authorization: `Bearer ${setPassRes.body.token}` };
+  console.log('  ✓ PASS: New password set on passwordless account and previous token revoked');
 
   // --------------------------------------------------------------------------
   // TEST 6: Changing Password on Secured Account Enforces Current Password
@@ -204,7 +211,7 @@ async function runTests() {
       current_password: 'wrongPassword',
       new_password: 'anotherNewPassword456!',
     },
-    registeredHeaders
+    rotatedHeaders
   );
   assert(badChangeRes.status === 401, `Expected 401 with wrong current password, got ${badChangeRes.status}`);
 
@@ -215,9 +222,10 @@ async function runTests() {
       current_password: 'superSecretPassword123!',
       new_password: 'anotherNewPassword456!',
     },
-    registeredHeaders
+    rotatedHeaders
   );
   assert(goodChangeRes.status === 200, `Expected 200 with correct current password, got ${goodChangeRes.status}`);
+  assert(goodChangeRes.body.token, 'Expected rotated token after changing password');
   console.log('  ✓ PASS: Password change security enforced once password is set');
 
   // --------------------------------------------------------------------------

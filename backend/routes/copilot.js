@@ -5,6 +5,7 @@ const { parseQuestion, SUGGESTIONS, PERIODS } = require('../lib/copilot');
 const forecast = require('../lib/forecast');
 const { buildBriefing } = require('../lib/briefing');
 const { aiPool } = require('../lib/aiFallbackPool');
+const { wrapRouter } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
@@ -496,5 +497,5 @@ router.get('/status', requireAuth, requireManager, (req, res) => {
   res.json(aiPool.getPoolStatus());
 });
 
-module.exports = router;
+module.exports = wrapRouter(router);
 

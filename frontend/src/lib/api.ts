@@ -91,6 +91,26 @@ interface RequestOptions extends RequestInit {
   noRetry?: boolean;
 }
 
+/**
+ * Credential-verification endpoints legitimately return HTTP 401 when the user
+ * enters a wrong password or PIN. Those 401s must surface as an ApiError to the
+ * form rather than triggering token refresh or signing out an active session.
+ */
+function isCredentialCheckFailure(path: string, errorMessage?: string): boolean {
+  const clean = path.split('?')[0].replace(/\/+$/, '');
+  if (clean === '/auth/login' || clean === '/auth/pin-login') return true;
+  if (clean === '/auth/password') {
+    const msg = String(errorMessage || '').toLowerCase();
+    const isSessionRejection =
+      msg.includes('token') ||
+      msg.includes('session') ||
+      msg.includes('account disabled') ||
+      msg.includes('device revoked');
+    return !isSessionRejection;
+  }
+  return false;
+}
+
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { timeout = DEFAULT_TIMEOUT, noRetry, ...init } = options;
   const token = getToken();
@@ -151,23 +171,24 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   // just work locally. A genuinely empty body (204/empty 200, no content-type)
   // is not caught here and still resolves to `null`, exactly as before.
   if (parseFailed && contentType && !looksJson) {
-    if (res.status === 401 && token) authErrorHandler?.();
+    if (res.status === 401 && token && !isCredentialCheckFailure(path)) authErrorHandler?.();
     throw new ApiError('The store server is not reachable from this address.', 0, true);
   }
 
   if (!res.ok) {
     const durationMs = Date.now() - _startMs;
-    // Telemeter 5xx errors (non-blocking, non-blocking)
+    // Telemeter 5xx errors (non-blocking)
     if (res.status >= 500) {
       import('./analytics/perfTracker').then(({ trackApiCall }) => {
         trackApiCall(path, init.method || 'GET', durationMs, res.status).catch(() => {});
       }).catch(() => {});
     }
-    if (res.status === 401 && !noRetry) {
+    const credentialFailure = isCredentialCheckFailure(path, body?.error);
+    if (res.status === 401 && !noRetry && !credentialFailure) {
       const refreshed = await refreshToken();
       if (refreshed) return request<T>(path, { ...options, noRetry: true });
     }
-    if (res.status === 401) authErrorHandler?.();
+    if (res.status === 401 && !credentialFailure) authErrorHandler?.();
     throw new ApiError(body?.error || `Store request could not be completed (${res.status})`, res.status);
   }
 

@@ -1,20 +1,28 @@
 const express = require('express');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
 const pool = require('../db');
-const { JWT_SECRET, requireAuth, requireAdmin } = require('../middleware/auth');
-const { loginRateLimiter, sellerEntryRateLimiter } = require('../middleware/rateLimit');
+const { requireAuth, requireAdmin, signUserToken } = require('../middleware/auth');
+const {
+  loginRateLimiter,
+  guestSessionRateLimiter,
+  passwordChangeRateLimiter,
+  sellerEntryRateLimiter,
+} = require('../middleware/rateLimit');
+const { wrapRouter, parsePositiveInt, isSafeImageUrl } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
 const STAFF_ROLES = ['manager', 'seller'];
+const PIN_REGEX = /^\d{4,8}$/;
+// Dummy bcrypt hash used to equalize response timing when an unknown email is submitted
+const DUMMY_BCRYPT_HASH = '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
 
 function tokenPayload(user) {
   const isGuest = Boolean(
     user.is_guest === true ||
-    user.email === 'guest@store.local' ||
-    (user.email === 'admin@store.local' && user.name === 'Administrateur')
+      user.email === 'guest@store.local' ||
+      (user.email === 'admin@store.local' && user.name === 'Administrateur')
   );
   return {
     id: user.id,
@@ -25,17 +33,28 @@ function tokenPayload(user) {
     max_discount_percent: Number(user.max_discount_percent ?? 0),
     avatar_url: user.avatar_url || null,
     is_guest: isGuest,
-    has_password: Boolean(user.password_hash && !user.is_passwordless && user.password_hash !== '$2a$10$VXdqxqYHSJlERCi2D6w7uOBMNpyntocmdNUia/L87KJxAcVkk.Xfa'),
+    has_password: Boolean(
+      user.password_hash &&
+        !user.is_passwordless &&
+        user.password_hash !== '$2a$10$VXdqxqYHSJlERCi2D6w7uOBMNpyntocmdNUia/L87KJxAcVkk.Xfa'
+    ),
     has_pin: Boolean(user.pin_hash),
   };
 }
 
-// POST /api/auth/guest-session — Seamless zero-friction entry for first launch & guest admins
-router.post('/guest-session', async (req, res) => {
+function isValidEmailFormat(email) {
+  if (typeof email !== 'string') return false;
+  const trimmed = email.trim();
+  if (trimmed.length < 3 || trimmed.length > 254) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+}
+
+// POST /api/auth/guest-session — Seamless zero-friction entry for unclaimed stores only
+router.post('/guest-session', guestSessionRateLimiter, async (req, res) => {
   try {
     // Ensure store 1 exists
     let storeRes = await pool.query(
-      'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = 1'
+      'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url, setup_completed FROM stores ORDER BY id ASC LIMIT 1'
     );
     let store = storeRes.rows[0];
     if (!store) {
@@ -43,14 +62,40 @@ router.post('/guest-session', async (req, res) => {
         "INSERT INTO stores (id, name, currency) VALUES (1, 'Supermarché', 'XAF') ON CONFLICT (id) DO NOTHING"
       );
       storeRes = await pool.query(
-        'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = 1'
+        'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url, setup_completed FROM stores ORDER BY id ASC LIMIT 1'
       );
       store = storeRes.rows[0];
     }
 
-    // Find or create default admin
+    // Security boundary: once a store has been claimed or configured with a real
+    // administrator, unauthenticated guest-session minting MUST be rejected so an
+    // anonymous caller cannot escalate to store admin.
+    const claimedAdminRes = await pool.query(
+      `SELECT id FROM users
+       WHERE store_id = $1
+         AND role = 'admin'
+         AND active = true
+         AND NOT is_preset
+         AND (
+           lower(email) <> 'admin@store.local'
+           OR name <> 'Administrateur'
+           OR NOT is_passwordless
+           OR pin_hash IS NOT NULL
+         )
+       LIMIT 1`,
+      [store.id]
+    );
+    if (store.setup_completed === true || claimedAdminRes.rows[0]) {
+      return res.status(403).json({
+        error: 'This store has already been claimed. Please sign in with your administrator credentials.',
+      });
+    }
+
+    // Find or create the dedicated unclaimed guest admin (never attach to a preset row)
     let adminRes = await pool.query(
-      "SELECT * FROM users WHERE store_id = $1 AND role = 'admin' AND active = true ORDER BY id ASC LIMIT 1",
+      `SELECT * FROM users
+       WHERE store_id = $1 AND role = 'admin' AND active = true AND NOT is_preset
+       ORDER BY id ASC LIMIT 1`,
       [store.id]
     );
     let user = adminRes.rows[0];
@@ -60,8 +105,11 @@ router.post('/guest-session', async (req, res) => {
       // password. Guest admins are reached through guest mode, not /auth/login.
       const hash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
       const insert = await pool.query(
-        `INSERT INTO users (store_id, name, email, password_hash, role, max_discount_percent, is_passwordless)
-         VALUES ($1, 'Administrateur', 'admin@store.local', $2, 'admin', 100, true)
+        `INSERT INTO users (store_id, name, email, password_hash, role, max_discount_percent, is_passwordless, is_preset)
+         VALUES ($1, 'Administrateur', 'admin@store.local', $2, 'admin', 100, true, false)
+         ON CONFLICT (email) DO UPDATE SET
+           store_id = EXCLUDED.store_id,
+           active = true
          RETURNING *`,
         [store.id, hash]
       );
@@ -69,9 +117,11 @@ router.post('/guest-session', async (req, res) => {
     }
 
     const payload = tokenPayload({ ...user, is_guest: true });
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '30d' });
+    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
 
-    res.json({ token, user: payload, store });
+    const publicStore = { ...store };
+    delete publicStore.setup_completed;
+    res.json({ token, user: payload, store: publicStore });
   } catch (err) {
     console.error('Guest session creation error:', err);
     res.status(500).json({ error: 'Server error initializing guest session' });
@@ -79,27 +129,25 @@ router.post('/guest-session', async (req, res) => {
 });
 
 // POST /api/auth/claim-admin — Set/Update admin profile, optional password, and optional PIN from Settings
-router.post('/claim-admin', requireAuth, requireAdmin, async (req, res) => {
+router.post('/claim-admin', requireAuth, requireAdmin, passwordChangeRateLimiter, async (req, res) => {
+  const client = await pool.connect();
   try {
     const { name, email, password, pin } = req.body;
     if (!name || !String(name).trim()) {
       return res.status(400).json({ error: 'Administrator name is required' });
     }
 
-    const adminName = String(name).trim();
-    const adminEmail = email ? String(email).trim().toLowerCase() : `admin@store.local`;
-
-    // Check if email taken by another user in the system
-    const check = await pool.query(
-      'SELECT id FROM users WHERE lower(email) = lower($1) AND id <> $2',
-      [adminEmail, req.user.id]
-    );
-    if (check.rows[0]) {
-      return res.status(409).json({ error: 'This email is already in use by another account' });
+    const adminName = String(name).trim().slice(0, 120);
+    const hasEmailInput = email !== undefined && email !== null && String(email).trim().length > 0;
+    const adminEmail = hasEmailInput
+      ? String(email).trim().toLowerCase()
+      : String(req.user.email || 'admin@store.local').trim().toLowerCase();
+    if (hasEmailInput && !isValidEmailFormat(adminEmail)) {
+      return res.status(400).json({ error: 'Please provide a valid email address' });
     }
 
-    let passwordHash = undefined;
-    let isPasswordless = true;
+    let passwordHash = null;
+    let settingPassword = false;
     if (password !== undefined && password !== null) {
       const passStr = String(password).trim();
       if (passStr.length > 0) {
@@ -107,52 +155,99 @@ router.post('/claim-admin', requireAuth, requireAdmin, async (req, res) => {
           return res.status(400).json({ error: 'Password must be at least 6 characters' });
         }
         passwordHash = await bcrypt.hash(passStr, 10);
-        isPasswordless = false;
+        settingPassword = true;
       }
     }
 
-    let pinHash = undefined;
-    if (pin !== undefined && pin !== null) {
+    let pinHash = null;
+    const updatingPin = pin !== undefined;
+    if (updatingPin && pin !== null && String(pin).trim().length > 0) {
       const pinStr = String(pin).trim();
-      pinHash = pinStr.length > 0 ? await bcrypt.hash(pinStr, 10) : null;
+      if (!PIN_REGEX.test(pinStr)) {
+        return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+      }
+      pinHash = await bcrypt.hash(pinStr, 10);
     }
 
-    const { rows } = await pool.query(
+    await client.query('BEGIN');
+
+    // Check if email is taken by another user in the system
+    const check = await client.query(
+      'SELECT id FROM users WHERE lower(email) = lower($1) AND id <> $2',
+      [adminEmail, req.user.id]
+    );
+    if (check.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'This email is already in use by another account' });
+    }
+
+    // Preserve existing password state when no new password is sent; never mark
+    // a claimed owner as `is_preset`; rotate token_version to revoke prior guest tokens.
+    const { rows } = await client.query(
       `UPDATE users SET
          name = $1,
          email = $2,
-         password_hash = CASE WHEN $3::text IS NOT NULL THEN $3 ELSE password_hash END,
-         is_passwordless = $4,
-         pin_hash = CASE WHEN $5::boolean THEN $6 ELSE pin_hash END
+         password_hash = CASE WHEN $3::boolean THEN $4 ELSE password_hash END,
+         is_passwordless = CASE WHEN $3::boolean THEN false ELSE is_passwordless END,
+         pin_hash = CASE WHEN $5::boolean THEN $6 ELSE pin_hash END,
+         pin_set_at = CASE WHEN $5::boolean THEN (CASE WHEN $6::text IS NULL THEN NULL ELSE now() END) ELSE pin_set_at END,
+         failed_pin_attempts = CASE WHEN $5::boolean THEN 0 ELSE failed_pin_attempts END,
+         pin_locked_until = CASE WHEN $5::boolean THEN NULL ELSE pin_locked_until END,
+         is_preset = false,
+         token_version = COALESCE(token_version, 1) + 1
        WHERE id = $7 AND store_id = $8
        RETURNING *`,
       [
         adminName,
         adminEmail,
-        passwordHash || null,
-        isPasswordless,
-        pin !== undefined,
-        pinHash !== undefined ? pinHash : null,
+        settingPassword,
+        passwordHash,
+        updatingPin,
+        pinHash,
         req.user.id,
         req.user.store_id,
       ]
     );
 
-    if (!rows[0]) return res.status(404).json({ error: 'User not found' });
+    if (!rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    // Mark the store as claimed so unauthenticated guest-session minting is closed.
+    await client.query('UPDATE stores SET setup_completed = true WHERE id = $1', [req.user.store_id]);
+
+    await client.query(
+      `INSERT INTO audit_logs (store_id, user_id, action, details)
+       VALUES ($1, $2, 'admin_account_claimed', $3)`,
+      [
+        req.user.store_id,
+        req.user.id,
+        JSON.stringify({ email: adminEmail, has_password: settingPassword, has_pin: Boolean(rows[0].pin_hash) }),
+      ]
+    );
+
+    await client.query('COMMIT');
 
     const updatedUser = rows[0];
     const payload = tokenPayload({ ...updatedUser, is_guest: false });
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '30d' });
+    const token = signUserToken(payload, { tokenVersion: updatedUser.token_version, expiresIn: '30d' });
 
-    const storeRes = await pool.query(
+    const storeRes = await client.query(
       'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
       [req.user.store_id]
     );
 
     res.json({ ok: true, token, user: payload, store: storeRes.rows[0] || null });
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'This email is already in use by another account' });
+    }
     console.error('Claim admin error:', err);
     res.status(500).json({ error: 'Server error updating admin account' });
+  } finally {
+    client.release();
   }
 });
 
@@ -160,14 +255,20 @@ router.post('/claim-admin', requireAuth, requireAdmin, async (req, res) => {
 router.post('/login', loginRateLimiter, async (req, res) => {
   try {
     const { email, password, device_id } = req.body;
-    if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+    if (!email || !password || typeof password !== 'string') {
+      return res.status(400).json({ error: 'Email and password required' });
+    }
 
     const { rows } = await pool.query(
       'SELECT * FROM users WHERE lower(email) = lower($1) AND active = true',
       [String(email).trim()]
     );
     const user = rows[0];
-    if (!user) return res.status(401).json({ error: 'Invalid email or password' });
+    if (!user || user.is_passwordless) {
+      // Equalize response timing to prevent email enumeration
+      await bcrypt.compare(password, DUMMY_BCRYPT_HASH);
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
 
     const valid = await bcrypt.compare(password, user.password_hash);
     if (!valid) return res.status(401).json({ error: 'Invalid email or password' });
@@ -178,12 +279,15 @@ router.post('/login', loginRateLimiter, async (req, res) => {
 
     if (device_id) {
       pool
-        .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1', [device_id])
+        .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1 AND store_id = $2', [
+          String(device_id),
+          user.store_id,
+        ])
         .catch(() => {});
     }
 
     const payload = tokenPayload(user);
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '30d' });
+    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
 
     const store = await pool.query(
       'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
@@ -206,8 +310,12 @@ router.post('/pin-login', loginRateLimiter, async (req, res) => {
     }
 
     let user;
-    if (user_id) {
-      const { rows } = await pool.query('SELECT * FROM users WHERE id = $1 AND active = true', [user_id]);
+    if (user_id !== undefined && user_id !== null && user_id !== '') {
+      const parsedUserId = parsePositiveInt(user_id);
+      if (!parsedUserId) {
+        return res.status(400).json({ error: 'Invalid user identifier' });
+      }
+      const { rows } = await pool.query('SELECT * FROM users WHERE id = $1 AND active = true', [parsedUserId]);
       user = rows[0];
     } else if (email) {
       const { rows } = await pool.query('SELECT * FROM users WHERE lower(email) = lower($1) AND active = true', [
@@ -217,6 +325,7 @@ router.post('/pin-login', loginRateLimiter, async (req, res) => {
     }
 
     if (!user) {
+      await bcrypt.compare(String(pin), DUMMY_BCRYPT_HASH);
       return res.status(401).json({ error: 'User not found or inactive' });
     }
 
@@ -234,22 +343,26 @@ router.post('/pin-login', loginRateLimiter, async (req, res) => {
 
     const valid = await bcrypt.compare(String(pin), user.pin_hash);
     if (!valid) {
-      const attempts = (Number(user.failed_pin_attempts) || 0) + 1;
-      if (attempts >= 5) {
-        await pool.query(
-          "UPDATE users SET failed_pin_attempts = 0, pin_locked_until = now() + interval '5 minutes' WHERE id = $1",
-          [user.id]
-        );
+      // Atomic increment prevents concurrent brute-force requests from bypassing the 5-attempt cap
+      const failUpdate = await pool.query(
+        `UPDATE users
+         SET failed_pin_attempts = CASE WHEN failed_pin_attempts + 1 >= 5 THEN 0 ELSE failed_pin_attempts + 1 END,
+             pin_locked_until = CASE WHEN failed_pin_attempts + 1 >= 5 THEN now() + interval '5 minutes' ELSE pin_locked_until END
+         WHERE id = $1
+         RETURNING failed_pin_attempts, pin_locked_until`,
+        [user.id]
+      );
+      const updated = failUpdate.rows[0];
+      if (updated?.pin_locked_until && new Date(updated.pin_locked_until).getTime() > Date.now()) {
         return res.status(429).json({
           error: 'Account locked for 5 minutes after 5 incorrect PIN attempts. Use password to sign in.',
-        });
-      } else {
-        await pool.query('UPDATE users SET failed_pin_attempts = $1 WHERE id = $2', [attempts, user.id]);
-        const remaining = 5 - attempts;
-        return res.status(401).json({
-          error: `Incorrect PIN. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining before temporary lockout.`,
+          retryAfterSeconds: 300,
         });
       }
+      const remaining = Math.max(1, 5 - Number(updated?.failed_pin_attempts || 1));
+      return res.status(401).json({
+        error: `Incorrect PIN. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining before temporary lockout.`,
+      });
     }
 
     pool
@@ -260,12 +373,15 @@ router.post('/pin-login', loginRateLimiter, async (req, res) => {
 
     if (device_id) {
       pool
-        .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1', [device_id])
+        .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1 AND store_id = $2', [
+          String(device_id),
+          user.store_id,
+        ])
         .catch(() => {});
     }
 
     const payload = tokenPayload(user);
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '30d' });
+    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
 
     const store = await pool.query(
       'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
@@ -298,11 +414,12 @@ router.post('/pin-login', loginRateLimiter, async (req, res) => {
 router.post('/seller-session', sellerEntryRateLimiter, async (req, res) => {
   try {
     const { user_id, device_id } = req.body;
-    if (!user_id) return res.status(400).json({ error: 'Cashier is required' });
+    const parsedUserId = parsePositiveInt(user_id);
+    if (!parsedUserId) return res.status(400).json({ error: 'Cashier is required' });
 
     const { rows } = await pool.query(
       "SELECT * FROM users WHERE id = $1 AND active = true AND role = 'seller'",
-      [user_id]
+      [parsedUserId]
     );
     const user = rows[0];
     if (!user) {
@@ -325,7 +442,12 @@ router.post('/seller-session', sellerEntryRateLimiter, async (req, res) => {
     }
 
     if (device_id) {
-      pool.query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1', [device_id]).catch(() => {});
+      pool
+        .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1 AND store_id = $2', [
+          String(device_id),
+          user.store_id,
+        ])
+        .catch(() => {});
     }
     pool
       .query('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id])
@@ -334,12 +456,12 @@ router.post('/seller-session', sellerEntryRateLimiter, async (req, res) => {
     pool
       .query(
         "INSERT INTO audit_logs (store_id, user_id, device_id, action, details) VALUES ($1, $2, $3, 'seller_session_opened', $4)",
-        [user.store_id, user.id, device_id || null, JSON.stringify({ ip: req.ip || null })]
+        [user.store_id, user.id, device_id ? String(device_id) : null, JSON.stringify({ ip: req.ip || null })]
       )
       .catch((err) => console.error('audit log write failed:', err));
 
     const payload = { ...tokenPayload(user), is_guest: false };
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '12h' });
+    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '12h' });
 
     if (store) delete store.allow_open_seller_entry;
     res.json({ token, user: payload, store: store || null });
@@ -349,8 +471,97 @@ router.post('/seller-session', sellerEntryRateLimiter, async (req, res) => {
   }
 });
 
+// POST /api/auth/logout — Server-side session revocation for the current bearer token
+router.post('/logout', requireAuth, async (req, res) => {
+  if (req.user?.jti) {
+    const expiresAt = req.user.exp
+      ? new Date(req.user.exp * 1000)
+      : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    await pool.query(
+      `INSERT INTO revoked_tokens (jti, user_id, expires_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (jti) DO NOTHING`,
+      [req.user.jti, req.user.id || null, expiresAt]
+    );
+    // Prune already-expired revocation rows asynchronously
+    pool.query('DELETE FROM revoked_tokens WHERE expires_at < now()').catch(() => {});
+  }
+
+  if (req.user?.id && req.user?.store_id) {
+    pool
+      .query(
+        "INSERT INTO audit_logs (store_id, user_id, device_id, action, details) VALUES ($1, $2, $3, 'user_logout', $4)",
+        [req.user.store_id, req.user.id, req.headers['x-device-id'] || null, JSON.stringify({ jti: req.user.jti || null })]
+      )
+      .catch(() => {});
+  }
+  // Opportunistically prune already-expired revocation rows
+  pool.query('DELETE FROM revoked_tokens WHERE expires_at < now()').catch(() => {});
+
+  res.json({ ok: true });
+});
+
+// POST /api/auth/logout-all — Revoke EVERY active session for the signed-in user across all devices
+router.post('/logout-all', requireAuth, async (req, res) => {
+  if (!req.user?.id) {
+    return res.status(400).json({ error: 'User session required' });
+  }
+  await pool.query(
+    'UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = $1 AND store_id = $2',
+    [req.user.id, req.user.store_id]
+  );
+  pool
+    .query(
+      "INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, 'logout_all_sessions', $3)",
+      [req.user.store_id, req.user.id, JSON.stringify({ ip: req.ip || null })]
+    )
+    .catch(() => {});
+
+  res.json({ ok: true });
+});
+
+// POST /api/auth/refresh — Rotate a valid user token with live DB permissions
+router.post('/refresh', requireAuth, async (req, res) => {
+  if (!req.user?.id) {
+    return res.status(401).json({ error: 'User session required' });
+  }
+  const { rows } = await pool.query(
+    `SELECT id, store_id, name, email, role, active, max_discount_percent, avatar_url,
+            pin_hash, password_hash, is_passwordless, COALESCE(token_version, 1) AS token_version
+     FROM users WHERE id = $1`,
+    [req.user.id]
+  );
+  if (!rows[0] || !rows[0].active) {
+    return res.status(401).json({ error: 'Account is no longer active' });
+  }
+
+  // Revoke the previous jti so rotated tokens cannot be replayed
+  if (req.user.jti) {
+    const prevExp = req.user.exp ? new Date(req.user.exp * 1000) : new Date(Date.now() + 86400_000);
+    await pool.query(
+      'INSERT INTO revoked_tokens (jti, user_id, expires_at) VALUES ($1, $2, $3) ON CONFLICT (jti) DO NOTHING',
+      [req.user.jti, req.user.id, prevExp]
+    );
+  }
+
+  const user = rows[0];
+  const payload = tokenPayload({ ...user, is_guest: req.user.is_guest });
+  const expiresIn = user.role === 'seller' ? '12h' : '30d';
+  const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn });
+
+  const store = await pool.query(
+    'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
+    [user.store_id]
+  );
+
+  res.json({ token, user: payload, store: store.rows[0] || null });
+});
+
 // GET /api/auth/me
 router.get('/me', requireAuth, async (req, res) => {
+  if (!req.user?.id) {
+    return res.status(401).json({ error: 'User session required' });
+  }
   const { rows } = await pool.query(
     'SELECT id, store_id, name, email, role, active, max_discount_percent, avatar_url, pin_hash, password_hash, is_passwordless FROM users WHERE id = $1',
     [req.user.id]
@@ -358,9 +569,9 @@ router.get('/me', requireAuth, async (req, res) => {
   if (!rows[0] || !rows[0].active) return res.status(401).json({ error: 'Account is no longer active' });
   const store = await pool.query(
     'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
-    [req.user.store_id]
+    [rows[0].store_id]
   );
-  res.json({ user: tokenPayload(rows[0]), store: store.rows[0] || null });
+  res.json({ user: tokenPayload({ ...rows[0], is_guest: req.user.is_guest }), store: store.rows[0] || null });
 });
 
 // ---- Staff accounts (sellers + managers) ----
@@ -392,23 +603,34 @@ router.get('/sellers', requireAuth, requireAdmin, async (req, res) => {
 router.post('/sellers', requireAuth, requireAdmin, async (req, res) => {
   try {
     const { name, email, password, role, max_discount_percent, pin } = req.body;
-    if (!name || !email || !password) {
+    if (!name || !String(name).trim() || !email || !password) {
       return res.status(400).json({ error: 'Name, email and password required' });
     }
-    if (String(password).length < 6) {
+    const cleanEmail = String(email).toLowerCase().trim();
+    if (!isValidEmailFormat(cleanEmail)) {
+      return res.status(400).json({ error: 'Valid email address is required' });
+    }
+    const passStr = String(password);
+    if (passStr.trim().length < 6) {
       return res.status(400).json({ error: 'Password must be at least 6 characters' });
     }
+    if (pin !== undefined && pin !== null && String(pin).trim() !== '') {
+      if (!PIN_REGEX.test(String(pin).trim())) {
+        return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+      }
+    }
+
     const staffRole = STAFF_ROLES.includes(role) ? role : 'seller';
     const discount = Math.min(100, Math.max(0, Number(max_discount_percent) || 0));
 
-    const hash = await bcrypt.hash(password, 10);
-    const pinHash = pin ? await bcrypt.hash(String(pin), 10) : null;
+    const hash = await bcrypt.hash(passStr, 10);
+    const pinHash = pin && String(pin).trim() ? await bcrypt.hash(String(pin).trim(), 10) : null;
 
     const { rows } = await pool.query(
-      `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `INSERT INTO users (store_id, name, email, password_hash, pin_hash, pin_set_at, role, max_discount_percent, is_preset)
+       VALUES ($1, $2, $3, $4, $5, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END, $6, $7, false)
        RETURNING id, name, email, role, active, created_at, max_discount_percent, (pin_hash IS NOT NULL) AS has_pin`,
-      [req.user.store_id, String(name).trim(), String(email).toLowerCase().trim(), hash, pinHash, staffRole, discount]
+      [req.user.store_id, String(name).trim().slice(0, 120), cleanEmail, hash, pinHash, staffRole, discount]
     );
     res.status(201).json(rows[0]);
   } catch (err) {
@@ -420,6 +642,9 @@ router.post('/sellers', requireAuth, requireAdmin, async (req, res) => {
 
 // PATCH /api/auth/sellers/:id — activate/deactivate, change role or discount limit
 router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
+  const sellerId = parsePositiveInt(req.params.id);
+  if (!sellerId) return res.status(400).json({ error: 'Invalid staff member ID' });
+
   const { active, role, max_discount_percent, name, pin } = req.body;
   if (role !== undefined && !STAFF_ROLES.includes(role)) {
     return res.status(400).json({ error: 'Role must be manager or seller' });
@@ -429,8 +654,18 @@ router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
 
   let pinHash = undefined;
   if (pin !== undefined) {
-    pinHash = pin ? await bcrypt.hash(String(pin), 10) : null;
+    if (pin !== null && String(pin).trim() !== '') {
+      if (!PIN_REGEX.test(String(pin).trim())) {
+        return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+      }
+      pinHash = await bcrypt.hash(String(pin).trim(), 10);
+    } else {
+      pinHash = null;
+    }
   }
+
+  // Rotate token_version whenever account is deactivated, role changes, or PIN changes
+  const shouldRotateSession = active === false || role !== undefined || pin !== undefined;
 
   const { rows } = await pool.query(
     `UPDATE users SET
@@ -441,17 +676,19 @@ router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
        pin_hash = CASE WHEN $5::boolean THEN $6 ELSE pin_hash END,
        pin_set_at = CASE WHEN $5::boolean THEN (CASE WHEN $6::text IS NULL THEN NULL ELSE now() END) ELSE pin_set_at END,
        failed_pin_attempts = CASE WHEN $5::boolean THEN 0 ELSE failed_pin_attempts END,
-       pin_locked_until = CASE WHEN $5::boolean THEN NULL ELSE pin_locked_until END
-     WHERE id = $7 AND store_id = $8 AND role <> 'admin'
+       pin_locked_until = CASE WHEN $5::boolean THEN NULL ELSE pin_locked_until END,
+       token_version = CASE WHEN $7::boolean THEN COALESCE(token_version, 1) + 1 ELSE token_version END
+     WHERE id = $8 AND store_id = $9 AND role <> 'admin'
      RETURNING id, name, email, role, active, max_discount_percent, (pin_hash IS NOT NULL) AS has_pin`,
     [
       active ?? null,
       role ?? null,
       discount,
-      name ?? null,
+      name ? String(name).trim().slice(0, 120) : null,
       pin !== undefined,
       pinHash ?? null,
-      req.params.id,
+      shouldRotateSession,
+      sellerId,
       req.user.store_id,
     ]
   );
@@ -459,67 +696,106 @@ router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
   res.json(rows[0]);
 });
 
-// POST /api/auth/sellers/:id/pin — admin sets a staff member's 4-digit PIN
+// POST /api/auth/sellers/:id/pin — admin sets a staff member's PIN
 router.post('/sellers/:id/pin', requireAuth, requireAdmin, async (req, res) => {
+  const sellerId = parsePositiveInt(req.params.id);
+  if (!sellerId) return res.status(400).json({ error: 'Invalid staff member ID' });
+
   const { pin } = req.body;
-  const pinHash = pin ? await bcrypt.hash(String(pin), 10) : null;
+  let pinHash = null;
+  if (pin !== null && pin !== undefined && String(pin).trim() !== '') {
+    const pinStr = String(pin).trim();
+    if (!PIN_REGEX.test(pinStr)) {
+      return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+    }
+    pinHash = await bcrypt.hash(pinStr, 10);
+  }
 
   const { rows } = await pool.query(
     `UPDATE users SET
        pin_hash = $1,
        pin_set_at = CASE WHEN $1::text IS NULL THEN NULL ELSE now() END,
        failed_pin_attempts = 0,
-       pin_locked_until = NULL
+       pin_locked_until = NULL,
+       token_version = COALESCE(token_version, 1) + 1
      WHERE id = $2 AND store_id = $3 AND role <> 'admin'
      RETURNING id, name, email, (pin_hash IS NOT NULL) AS has_pin`,
-    [pinHash, req.params.id, req.user.store_id]
+    [pinHash, sellerId, req.user.store_id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'Staff member not found' });
   res.json({ ok: true, user: rows[0] });
 });
 
 // POST /api/auth/pin — any signed-in user sets or updates their own PIN
-router.post('/pin', requireAuth, async (req, res) => {
+router.post('/pin', requireAuth, passwordChangeRateLimiter, async (req, res) => {
+  if (!req.user?.id) return res.status(401).json({ error: 'User session required' });
+
   const { pin } = req.body;
-  if (pin !== null && pin !== undefined && pin !== '') {
+  let pinHash = null;
+  if (pin !== null && pin !== undefined && String(pin).trim() !== '') {
     const pinStr = String(pin).trim();
-    if (!/^\d{4,8}$/.test(pinStr)) {
+    if (!PIN_REGEX.test(pinStr)) {
       return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
     }
+    pinHash = await bcrypt.hash(pinStr, 10);
   }
-  const pinHash = pin ? await bcrypt.hash(String(pin).trim(), 10) : null;
 
-  await pool.query(
-    'UPDATE users SET pin_hash = $1, pin_set_at = CASE WHEN $1::text IS NULL THEN NULL ELSE now() END, failed_pin_attempts = 0, pin_locked_until = NULL WHERE id = $2',
-    [pinHash, req.user.id]
+  const { rows } = await pool.query(
+    `UPDATE users SET
+       pin_hash = $1,
+       pin_set_at = CASE WHEN $1::text IS NULL THEN NULL ELSE now() END,
+       failed_pin_attempts = 0,
+       pin_locked_until = NULL,
+       token_version = COALESCE(token_version, 1) + 1
+     WHERE id = $2 AND store_id = $3
+     RETURNING *`,
+    [pinHash, req.user.id, req.user.store_id]
   );
-  res.json({ ok: true });
+  if (!rows[0]) return res.status(404).json({ error: 'User not found' });
+
+  const updated = rows[0];
+  const payload = tokenPayload({ ...updated, is_guest: req.user.is_guest });
+  const expiresIn = updated.role === 'seller' ? '12h' : '30d';
+  const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn });
+
+  res.json({ ok: true, token, user: payload });
 });
 
 // POST /api/auth/sellers/:id/password — admin resets a staff password
 router.post('/sellers/:id/password', requireAuth, requireAdmin, async (req, res) => {
+  const sellerId = parsePositiveInt(req.params.id);
+  if (!sellerId) return res.status(400).json({ error: 'Invalid staff member ID' });
+
   const { password } = req.body;
-  if (!password || String(password).length < 6) {
+  if (!password || String(password).trim().length < 6) {
     return res.status(400).json({ error: 'Password must be at least 6 characters' });
   }
   const hash = await bcrypt.hash(String(password), 10);
   const { rows } = await pool.query(
-    `UPDATE users SET password_hash = $1, is_passwordless = false
+    `UPDATE users SET
+       password_hash = $1,
+       is_passwordless = false,
+       token_version = COALESCE(token_version, 1) + 1
      WHERE id = $2 AND store_id = $3 AND role <> 'admin'
      RETURNING id, name, email`,
-    [hash, req.params.id, req.user.store_id]
+    [hash, sellerId, req.user.store_id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'Staff member not found' });
   res.json({ ok: true, user: rows[0] });
 });
 
 // POST /api/auth/password — any signed-in user changes or sets their own password
-router.post('/password', requireAuth, async (req, res) => {
+router.post('/password', requireAuth, passwordChangeRateLimiter, async (req, res) => {
+  if (!req.user?.id) return res.status(401).json({ error: 'User session required' });
+
   const { current_password, new_password } = req.body;
-  if (!new_password || String(new_password).length < 6) {
+  if (!new_password || String(new_password).trim().length < 6) {
     return res.status(400).json({ error: 'New password must be at least 6 characters' });
   }
-  const { rows } = await pool.query('SELECT password_hash, is_passwordless, email FROM users WHERE id = $1', [req.user.id]);
+  const { rows } = await pool.query(
+    'SELECT * FROM users WHERE id = $1 AND store_id = $2',
+    [req.user.id, req.user.store_id]
+  );
   if (!rows[0]) return res.status(404).json({ error: 'User not found' });
   const user = rows[0];
 
@@ -529,21 +805,38 @@ router.post('/password', requireAuth, async (req, res) => {
     if (!current_password) {
       return res.status(400).json({ error: 'Current password is required' });
     }
-    const valid = await bcrypt.compare(current_password, user.password_hash);
+    const valid = await bcrypt.compare(String(current_password), user.password_hash);
     if (!valid) return res.status(401).json({ error: 'Current password is incorrect' });
   }
 
   const hash = await bcrypt.hash(String(new_password), 10);
-  await pool.query('UPDATE users SET password_hash = $1, is_passwordless = false WHERE id = $2', [hash, req.user.id]);
-  res.json({ ok: true });
+  const updatedRes = await pool.query(
+    `UPDATE users SET
+       password_hash = $1,
+       is_passwordless = false,
+       token_version = COALESCE(token_version, 1) + 1
+     WHERE id = $2
+     RETURNING *`,
+    [hash, req.user.id]
+  );
+  const updated = updatedRes.rows[0];
+  const payload = tokenPayload({ ...updated, is_guest: req.user.is_guest });
+  const expiresIn = updated.role === 'seller' ? '12h' : '30d';
+  const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn });
+
+  res.json({ ok: true, token, user: payload });
 });
 
 // POST /api/auth/avatar — any user updates their profile picture
 router.post('/avatar', requireAuth, async (req, res) => {
+  if (!req.user?.id) return res.status(401).json({ error: 'User session required' });
   const { avatar_url } = req.body;
+  if (!isSafeImageUrl(avatar_url)) {
+    return res.status(400).json({ error: 'Invalid avatar image format or size' });
+  }
   const { rows } = await pool.query(
-    'UPDATE users SET avatar_url = $1 WHERE id = $2 RETURNING id, name, email, avatar_url',
-    [avatar_url || null, req.user.id]
+    'UPDATE users SET avatar_url = $1 WHERE id = $2 AND store_id = $3 RETURNING id, name, email, avatar_url',
+    [avatar_url ? String(avatar_url).trim() : null, req.user.id, req.user.store_id]
   );
   res.json({ ok: true, user: rows[0] });
 });
@@ -553,6 +846,10 @@ router.post('/avatar', requireAuth, async (req, res) => {
 // PUT /api/auth/store
 router.put('/store', requireAuth, requireAdmin, async (req, res) => {
   const { name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url } = req.body;
+
+  if (logo_url !== undefined && !isSafeImageUrl(logo_url)) {
+    return res.status(400).json({ error: 'Invalid store logo format or size' });
+  }
 
   const hasName = name !== undefined;
   const hasAddress = address !== undefined;
@@ -579,21 +876,21 @@ router.put('/store', requireAuth, requireAdmin, async (req, res) => {
      RETURNING id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url`,
     [
       hasName,
-      name ? String(name).trim() : null,
+      name ? String(name).trim().slice(0, 120) : null,
       hasAddress,
-      address ? String(address).trim() : null,
+      address ? String(address).trim().slice(0, 240) : null,
       hasPhone,
-      phone ? String(phone).trim() : null,
+      phone ? String(phone).trim().slice(0, 40) : null,
       hasEmail,
-      email ? String(email).trim() : null,
+      email ? String(email).trim().slice(0, 120) : null,
       hasCurrency,
-      currency ? String(currency).trim() : null,
+      currency ? String(currency).trim().slice(0, 10) : null,
       hasFooter,
-      receipt_footer ? String(receipt_footer).trim() : null,
+      receipt_footer ? String(receipt_footer).trim().slice(0, 300) : null,
       hasMomo,
-      momo_number ? String(momo_number).trim() : null,
+      momo_number ? String(momo_number).trim().slice(0, 40) : null,
       hasOm,
-      om_number ? String(om_number).trim() : null,
+      om_number ? String(om_number).trim().slice(0, 40) : null,
       hasLogo,
       logo_url ? String(logo_url).trim() : null,
       req.user.store_id,
@@ -603,4 +900,4 @@ router.put('/store', requireAuth, requireAdmin, async (req, res) => {
   res.json(rows[0]);
 });
 
-module.exports = router;
+module.exports = wrapRouter(router);

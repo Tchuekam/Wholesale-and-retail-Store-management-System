@@ -2,6 +2,7 @@ const express = require('express');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
 const { buildBriefing } = require('../lib/briefing');
+const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
@@ -18,8 +19,10 @@ const today = () => `(now() AT TIME ZONE '${TZ}')::date`;
 const GROUPS = { day: 'day', week: 'week', month: 'month' };
 
 function dateRange(query) {
-  const to = query.to || new Date().toISOString().slice(0, 10);
-  const from = query.from || new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10);
+  const defaultTo = new Date().toISOString().slice(0, 10);
+  const defaultFrom = new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10);
+  const to = query.to && isValidIsoDate(String(query.to)) ? String(query.to).trim() : defaultTo;
+  const from = query.from && isValidIsoDate(String(query.from)) ? String(query.from).trim() : defaultFrom;
   return { from, to };
 }
 
@@ -260,22 +263,26 @@ router.get('/breakdown', requireAuth, requireManager, async (req, res) => {
 
 // GET /api/reports/sales/list?from&to&seller_id&payment_method&q&limit&offset
 router.get('/sales/list', requireAuth, requireManager, async (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 25, 100);
-  const offset = Number(req.query.offset) || 0;
+  const limit = Math.max(1, Math.min(Number(req.query.limit) || 25, 100));
+  const offset = Math.max(0, Number(req.query.offset) || 0);
 
   const filters = ['s.store_id = $1'];
   const params = [req.user.store_id];
 
   if (req.query.from) {
-    params.push(req.query.from);
+    if (!isValidIsoDate(String(req.query.from))) return res.status(400).json({ error: 'Invalid from date (expected YYYY-MM-DD)' });
+    params.push(String(req.query.from).trim());
     filters.push(`${localDate('s.created_at')} >= $${params.length}`);
   }
   if (req.query.to) {
-    params.push(req.query.to);
+    if (!isValidIsoDate(String(req.query.to))) return res.status(400).json({ error: 'Invalid to date (expected YYYY-MM-DD)' });
+    params.push(String(req.query.to).trim());
     filters.push(`${localDate('s.created_at')} <= $${params.length}`);
   }
   if (req.query.seller_id) {
-    params.push(req.query.seller_id);
+    const sid = parsePositiveInt(req.query.seller_id);
+    if (!sid) return res.status(400).json({ error: 'Invalid seller_id' });
+    params.push(sid);
     filters.push(`s.seller_id = $${params.length}`);
   }
   if (req.query.payment_method) {
@@ -337,10 +344,12 @@ router.get('/my-sales', requireAuth, async (req, res) => {
 // GET /api/reports/sales/:id — one transaction with its lines (receipt detail).
 // Sellers may only open their own.
 router.get('/sales/:id', requireAuth, async (req, res) => {
+  const saleId = parsePositiveInt(req.params.id);
+  if (!saleId) return res.status(400).json({ error: 'Invalid sale ID' });
   const sale = await pool.query(
     `SELECT s.*, COALESCE(u.name, 'Unknown Seller') AS seller_name FROM sales s LEFT JOIN users u ON u.id = s.seller_id
      WHERE s.id = $1 AND s.store_id = $2`,
-    [req.params.id, req.user.store_id]
+    [saleId, req.user.store_id]
   );
   if (!sale.rows[0]) return res.status(404).json({ error: 'Sale not found' });
   if (req.user.role === 'seller' && sale.rows[0].seller_id !== req.user.id) {
@@ -349,9 +358,9 @@ router.get('/sales/:id', requireAuth, async (req, res) => {
   const items = await pool.query(
     `SELECT product_id, product_name, category_name, quantity, unit_price, subtotal
      FROM sale_items WHERE sale_id = $1 ORDER BY id ASC`,
-    [req.params.id]
+    [saleId]
   );
   res.json({ ...sale.rows[0], items: items.rows });
 });
 
-module.exports = router;
+module.exports = wrapRouter(router);

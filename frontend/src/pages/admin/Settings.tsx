@@ -23,7 +23,9 @@ import {
   AlertCircle,
   ExternalLink,
 } from 'lucide-react';
-import { api } from '../../lib/api';
+import { api, setToken } from '../../lib/api';
+import { readSession, writeSession } from '../../lib/session';
+import { rememberCredential } from '../../lib/offlineAuth';
 import { useAuth, type StoreProfile } from '../../lib/auth';
 import { useToast } from '../../components/ui/Toast';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
@@ -186,10 +188,17 @@ function AdminAccountSection({
     }
     setChangingPassword(true);
     try {
-      await api.post('/auth/password', {
+      const res = await api.post<{ ok?: boolean; token?: string }>('/auth/password', {
         current_password: user?.has_password ? currentPassword : undefined,
         new_password: newPassword,
       });
+      if (res?.token) setToken(res.token);
+      try {
+        const activeToken = res?.token || localStorage.getItem('auth_token') || '';
+        if (user?.email && activeToken) {
+          await rememberCredential(user.email, newPassword, activeToken, { ...user, has_password: true }, false);
+        }
+      } catch {}
       await refreshStore();
       setCurrentPassword('');
       setNewPassword('');
@@ -200,11 +209,15 @@ function AdminAccountSection({
       const unreachable = err?.name === 'ApiError' && (err?.offline || !err?.status);
       if (unreachable) {
         try {
-          const { rememberCredential } = await import('../../lib/offlineAuth');
           const token = localStorage.getItem('auth_token') || `offline_jwt_${btoa(JSON.stringify({ id: user?.id || 1, role: user?.role || 'admin', email: user?.email || 'admin@store.local', offline: true }))}`;
           const updatedUser = { ...(user || {}), has_password: true };
           await rememberCredential(user?.email || 'admin@store.local', newPassword, token, updatedUser, false);
-          localStorage.setItem('auth_user', JSON.stringify(updatedUser));
+          const currentSession = readSession();
+          if (currentSession) {
+            writeSession({ ...currentSession, user: updatedUser });
+          } else {
+            localStorage.setItem('auth_user', JSON.stringify(updatedUser));
+          }
           setCurrentPassword('');
           setNewPassword('');
           setRepeatPassword('');
@@ -237,18 +250,24 @@ function AdminAccountSection({
 
     setSavingPin(true);
     try {
+      const res = await api.post<{ ok?: boolean; token?: string }>('/auth/pin', { pin: trimmed || null });
+      if (res?.token) setToken(res.token);
+
       if (trimmed) {
         const local = await setAdminPin(trimmed);
         if (!local.ok && local.reason !== 'unsupported') {
           toast.error(t('adminPin.tooSimple'));
-          setSavingPin(false);
-          return;
         }
+        try {
+          const activeToken = res?.token || localStorage.getItem('auth_token') || '';
+          if (user?.email && activeToken) {
+            await rememberCredential(user.email, trimmed, activeToken, { ...user, has_pin: true }, true);
+          }
+        } catch {}
       } else {
         clearAdminPin();
       }
 
-      await api.post('/auth/pin', { pin: trimmed || null });
       await refreshStore();
       setShowPinModal(false);
       setCustomPin('');
@@ -257,13 +276,22 @@ function AdminAccountSection({
       const unreachable = err?.name === 'ApiError' && (err?.offline || !err?.status);
       if (unreachable) {
         try {
-          const { rememberCredential } = await import('../../lib/offlineAuth');
-          const token = localStorage.getItem('auth_token') || `offline_jwt_${btoa(JSON.stringify({ id: user?.id || 1, role: user?.role || 'admin', email: user?.email || 'admin@store.local', offline: true }))}`;
-          const updatedUser = { ...(user || {}), has_pin: Boolean(customPin.trim()) };
-          if (customPin.trim()) {
-            await rememberCredential(user?.email || 'admin@store.local', customPin.trim(), token, updatedUser, true);
+          if (trimmed) {
+            await setAdminPin(trimmed);
+          } else {
+            clearAdminPin();
           }
-          localStorage.setItem('auth_user', JSON.stringify(updatedUser));
+          const token = localStorage.getItem('auth_token') || `offline_jwt_${btoa(JSON.stringify({ id: user?.id || 1, role: user?.role || 'admin', email: user?.email || 'admin@store.local', offline: true }))}`;
+          const updatedUser = { ...(user || {}), has_pin: Boolean(trimmed) };
+          if (trimmed) {
+            await rememberCredential(user?.email || 'admin@store.local', trimmed, token, updatedUser, true);
+          }
+          const currentSession = readSession();
+          if (currentSession) {
+            writeSession({ ...currentSession, user: updatedUser });
+          } else {
+            localStorage.setItem('auth_user', JSON.stringify(updatedUser));
+          }
           setShowPinModal(false);
           setCustomPin('');
           toast.success(t('settings.pinSaved'));
@@ -420,9 +448,9 @@ function AdminAccountSection({
                 <label className="label">{t('settings.optionalPin')}</label>
                 <input
                   type="password"
-                  maxLength={6}
+                  maxLength={8}
                   inputMode="numeric"
-                  placeholder="Ex: 1234 (Optionnel)"
+                  placeholder="Ex: 8317 (Optionnel)"
                   value={pin}
                   onChange={(e) => setPin(e.target.value)}
                   className="input text-xs font-mono"
@@ -567,12 +595,12 @@ function AdminAccountSection({
 
             <form onSubmit={handlePinUpdate} className="space-y-3">
               <div>
-                <label className="label text-xs">Code PIN (4 chiffres)</label>
+                <label className="label text-xs">Code PIN (4 à 8 chiffres)</label>
                 <input
-                  type="text"
-                  maxLength={6}
+                  type="password"
+                  maxLength={8}
                   inputMode="numeric"
-                  placeholder="Ex: 1234 (Laissez vide pour supprimer)"
+                  placeholder="Ex: 8317 (Laissez vide pour supprimer)"
                   value={customPin}
                   onChange={(e) => setCustomPin(e.target.value)}
                   className="input text-xs font-mono text-center tracking-widest"

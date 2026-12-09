@@ -2,6 +2,7 @@ const express = require('express');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
 const forecast = require('../lib/forecast');
+const { wrapRouter, parsePositiveInt } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
@@ -165,10 +166,12 @@ router.post('/campaigns', requireAuth, requireManager, async (req, res) => {
 // GET /api/customers/:id — profile with purchase history and loyalty ledger
 // ---------------------------------------------------------------------------
 router.get('/:id', requireAuth, requireManager, async (req, res) => {
+  const custId = parsePositiveInt(req.params.id);
+  if (!custId) return res.status(400).json({ error: 'Invalid customer ID' });
   const customer = await pool.query(
     `SELECT c.*, EXTRACT(DAY FROM (now() - c.last_purchase_at)) AS days_since_last_purchase
      FROM customers c WHERE c.id = $1 AND c.store_id = $2`,
-    [req.params.id, req.user.store_id]
+    [custId, req.user.store_id]
   );
   if (!customer.rows[0]) return res.status(404).json({ error: 'Customer not found' });
 
@@ -177,19 +180,19 @@ router.get('/:id', requireAuth, requireManager, async (req, res) => {
       `SELECT s.id, s.receipt_number, s.total, s.discount, s.payment_method, s.created_at,
               (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) AS item_count
        FROM sales s WHERE s.customer_id = $1 AND s.store_id = $2 ORDER BY s.created_at DESC LIMIT 25`,
-      [req.params.id, req.user.store_id]
+      [custId, req.user.store_id]
     ),
     pool.query(
       `SELECT id, points, type, note, balance_after, created_at
        FROM loyalty_events WHERE customer_id = $1 AND store_id = $2 ORDER BY created_at DESC LIMIT 25`,
-      [req.params.id, req.user.store_id]
+      [custId, req.user.store_id]
     ),
     pool.query(
       `SELECT si.product_name, SUM(si.quantity) AS units, SUM(si.subtotal) AS spent
        FROM sale_items si JOIN sales s ON s.id = si.sale_id
        WHERE s.customer_id = $1 AND s.store_id = $2
        GROUP BY si.product_name ORDER BY spent DESC LIMIT 8`,
-      [req.params.id, req.user.store_id]
+      [custId, req.user.store_id]
     ),
     pool.query(`SELECT total_spent FROM customers WHERE store_id = $1 AND active = true`, [req.user.store_id]),
   ]);
@@ -220,6 +223,8 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
 });
 
 router.put('/:id', requireAuth, requireManager, async (req, res) => {
+  const custId = parsePositiveInt(req.params.id);
+  if (!custId) return res.status(400).json({ error: 'Invalid customer ID' });
   const hasName = req.body?.name !== undefined;
   const hasPhone = req.body?.phone !== undefined;
   const hasEmail = req.body?.email !== undefined;
@@ -241,7 +246,7 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
       text(req.body?.email, 120),
       hasNotes,
       text(req.body?.notes, 500),
-      req.params.id,
+      custId,
       req.user.store_id,
     ]
   );
@@ -259,6 +264,8 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
  * "the customer wants to spend their points" and for corrections.
  */
 router.post('/:id/loyalty', requireAuth, requireManager, async (req, res) => {
+  const custId = parsePositiveInt(req.params.id);
+  if (!custId) return res.status(400).json({ error: 'Invalid customer ID' });
   const type = ['redeem', 'adjustment'].includes(req.body?.type) ? req.body.type : null;
   if (!type) return res.status(400).json({ error: 'Type must be redeem or adjustment' });
   const magnitude = Math.abs(num(req.body?.points, 0));
@@ -271,7 +278,7 @@ router.post('/:id/loyalty', requireAuth, requireManager, async (req, res) => {
     await client.query('BEGIN');
     const locked = await client.query(
       `SELECT id, loyalty_points FROM customers WHERE id=$1 AND store_id=$2 FOR UPDATE`,
-      [req.params.id, req.user.store_id]
+      [custId, req.user.store_id]
     );
     if (!locked.rows[0]) {
       await client.query('ROLLBACK');
@@ -285,14 +292,14 @@ router.post('/:id/loyalty', requireAuth, requireManager, async (req, res) => {
 
     const updated = await client.query(
       `UPDATE customers SET loyalty_points = loyalty_points + $1 WHERE id = $2 AND store_id = $3 RETURNING *`,
-      [delta, req.params.id, req.user.store_id]
+      [delta, custId, req.user.store_id]
     );
     await client.query(
       `INSERT INTO loyalty_events (store_id, customer_id, points, type, note, balance_after, created_by)
        VALUES ($1,$2,$3,$4,$5,$6,$7)`,
       [
         req.user.store_id,
-        req.params.id,
+        custId,
         delta,
         type,
         text(req.body?.note, 200),
@@ -311,4 +318,4 @@ router.post('/:id/loyalty', requireAuth, requireManager, async (req, res) => {
   }
 });
 
-module.exports = router;
+module.exports = wrapRouter(router);

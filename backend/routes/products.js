@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const pool = require('../db');
 const { requireAuth, requireAdmin, requireManager } = require('../middleware/auth');
 const { applyStockMovement } = require('../lib/stock');
+const { wrapRouter, parsePositiveInt, isSafeImageUrl } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
@@ -75,12 +76,14 @@ router.post('/categories', requireAuth, requireManager, async (req, res) => {
 
 // PUT /api/products/categories/:id — rename
 router.put('/categories/:id', requireAuth, requireManager, async (req, res) => {
+  const catId = parsePositiveInt(req.params.id);
+  if (!catId) return res.status(400).json({ error: 'Invalid category ID' });
   const name = cleanText(req.body.name);
   if (!name) return res.status(400).json({ error: 'Name required' });
   try {
     const { rows } = await pool.query(
       `UPDATE categories SET name = $1 WHERE id = $2 AND store_id = $3 RETURNING id, name`,
-      [name, req.params.id, req.user.store_id]
+      [name, catId, req.user.store_id]
     );
     if (!rows[0]) return res.status(404).json({ error: 'Category not found' });
     res.json(rows[0]);
@@ -93,17 +96,19 @@ router.put('/categories/:id', requireAuth, requireManager, async (req, res) => {
 
 // DELETE /api/products/categories/:id
 router.delete('/categories/:id', requireAuth, requireManager, async (req, res) => {
+  const catId = parsePositiveInt(req.params.id);
+  if (!catId) return res.status(400).json({ error: 'Invalid category ID' });
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const moved = await client.query(
       `UPDATE products SET category_id = NULL, updated_at = now()
        WHERE category_id = $1 AND store_id = $2`,
-      [req.params.id, req.user.store_id]
+      [catId, req.user.store_id]
     );
     const { rows } = await client.query(
       `DELETE FROM categories WHERE id = $1 AND store_id = $2 RETURNING id`,
-      [req.params.id, req.user.store_id]
+      [catId, req.user.store_id]
     );
     if (!rows[0]) {
       await client.query('ROLLBACK');
@@ -122,11 +127,13 @@ router.delete('/categories/:id', requireAuth, requireManager, async (req, res) =
 
 // GET /api/products/:id — single product details
 router.get('/:id', requireAuth, async (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid product ID' });
   const { rows } = await pool.query(
     `SELECT ${PRODUCT_COLUMNS}
      FROM products p LEFT JOIN categories c ON c.id = p.category_id
      WHERE p.id = $1 AND p.store_id = $2`,
-    [req.params.id, req.user.store_id]
+    [id, req.user.store_id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'Product not found' });
   res.json(rows[0]);
@@ -141,6 +148,9 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
     const cleanedName = cleanText(name);
     if (!cleanedName || price == null || price === '') {
       return res.status(400).json({ error: 'Name and price are required' });
+    }
+    if (image_url !== undefined && !isSafeImageUrl(image_url)) {
+      return res.status(400).json({ error: 'Invalid product image format or size' });
     }
 
     const openingStock = Math.max(0, Number(stock_quantity) || 0);
@@ -206,12 +216,17 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
 
 // PATCH /api/products/:id/image — sellers and managers add/edit product image
 router.patch('/:id/image', requireAuth, async (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid product ID' });
   const { image_url } = req.body;
+  if (!isSafeImageUrl(image_url)) {
+    return res.status(400).json({ error: 'Invalid product image format or size' });
+  }
   const isSeller = req.user.role === 'seller';
 
   const { rows: current } = await pool.query(
     'SELECT id, image_url FROM products WHERE id = $1 AND store_id = $2',
-    [req.params.id, req.user.store_id]
+    [id, req.user.store_id]
   );
   if (!current[0]) return res.status(404).json({ error: 'Product not found' });
 
@@ -226,13 +241,18 @@ router.patch('/:id/image', requireAuth, async (req, res) => {
 
   const { rows } = await pool.query(
     `UPDATE products SET image_url = $1, updated_at = now() WHERE id = $2 AND store_id = $3 RETURNING *`,
-    [image_url || null, req.params.id, req.user.store_id]
+    [image_url || null, id, req.user.store_id]
   );
   res.json(rows[0]);
 });
 
 // PUT /api/products/:id — Manager and Admin full catalog editing
 router.put('/:id', requireAuth, requireManager, async (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid product ID' });
+  if (req.body?.image_url !== undefined && !isSafeImageUrl(req.body.image_url)) {
+    return res.status(400).json({ error: 'Invalid product image format or size' });
+  }
   const client = await pool.connect();
   try {
     const { name, sku, barcode, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier, image_url, active } =
@@ -241,7 +261,7 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
     await client.query('BEGIN');
 
     const current = await client.query('SELECT * FROM products WHERE id = $1 AND store_id = $2 FOR UPDATE', [
-      req.params.id,
+      id,
       req.user.store_id,
     ]);
     if (!current.rows[0]) {
@@ -317,7 +337,7 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
         newSupplier,
         newImage,
         newActive,
-        req.params.id,
+        id,
         req.user.store_id,
       ]
     );
@@ -352,9 +372,11 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
 
 // DELETE /api/products/:id — soft delete, so historical sale lines keep resolving.
 router.delete('/:id', requireAuth, requireAdmin, async (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid product ID' });
   const { rows } = await pool.query(
     `UPDATE products SET active = false, updated_at = now() WHERE id = $1 AND store_id = $2 RETURNING id`,
-    [req.params.id, req.user.store_id]
+    [id, req.user.store_id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'Product not found' });
   res.json({ ok: true });
@@ -362,6 +384,8 @@ router.delete('/:id', requireAuth, requireAdmin, async (req, res) => {
 
 // POST /api/products/:id/restock
 router.post('/:id/restock', requireAuth, requireManager, async (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid product ID' });
   const { quantity, note } = req.body;
   const qty = Math.abs(Number(quantity) || 0);
   if (!qty) return res.status(400).json({ error: 'Quantity required' });
@@ -370,7 +394,7 @@ router.post('/:id/restock', requireAuth, requireManager, async (req, res) => {
   try {
     await client.query('BEGIN');
     const product = await applyStockMovement(client, {
-      productId: req.params.id,
+      productId: id,
       storeId: req.user.store_id,
       type: 'restock',
       quantity: qty,
@@ -388,4 +412,4 @@ router.post('/:id/restock', requireAuth, requireManager, async (req, res) => {
   }
 });
 
-module.exports = router;
+module.exports = wrapRouter(router);

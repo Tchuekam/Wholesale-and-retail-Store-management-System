@@ -207,8 +207,12 @@ export default function SetupWizard() {
           setError(pinErrorMessage(saved.reason as PinRejection));
           return;
         }
-        // Mirror it onto the account so the same PIN also signs the owner in.
-        await api.post('/auth/pin', { pin: adminPin.trim() }).catch(() => {});
+        // Mirror it onto the account so the same PIN also signs the owner in,
+        // and store the rotated bearer token issued after the credential change.
+        const pinRes = await api
+          .post<{ ok?: boolean; token?: string }>('/auth/pin', { pin: adminPin.trim() })
+          .catch(() => null);
+        if (pinRes?.token) setToken(pinRes.token);
       } finally {
         setLoading(false);
       }

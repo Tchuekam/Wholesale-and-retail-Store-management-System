@@ -93,8 +93,10 @@ function KpiCard({ icon: Icon, label, value, sub, color = 'emerald' }: {
 }
 
 export default function PrivateCommandCenterApp() {
-  const [hubUrl, setHubUrl] = useState(() => localStorage.getItem('magida_hub_url') || 'http://localhost:4000');
-  const [token, setToken] = useState(() => localStorage.getItem('magida_admin_token') || '');
+  const [hubUrl, setHubUrl] = useState(() => (localStorage.getItem('magida_hub_url') || 'http://localhost:4000').replace(/\/+$/, ''));
+  const [token, setToken] = useState(() => sessionStorage.getItem('magida_admin_token') || '');
+  const [draftHubUrl, setDraftHubUrl] = useState(hubUrl);
+  const [draftToken, setDraftToken] = useState(token);
   const [activeTab, setActiveTab] = useState<Tab>('overview');
   const [fleet, setFleet] = useState<DeviceRecord[]>([]);
   const [downloadStats, setDownloadStats] = useState<DownloadStats | null>(null);
@@ -103,46 +105,93 @@ export default function PrivateCommandCenterApp() {
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const saveSettings = (newHub: string, newToken: string) => {
-    setHubUrl(newHub);
-    setToken(newToken);
-    localStorage.setItem('magida_hub_url', newHub);
-    localStorage.setItem('magida_admin_token', newToken);
-  };
-
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (targetHub = hubUrl, targetToken = token) => {
+    const cleanHub = targetHub.trim().replace(/\/+$/, '');
+    if (!cleanHub || !/^https?:\/\//i.test(cleanHub)) {
+      setAuthError('URL Hub invalide (utilisez http:// ou https://).');
+      return;
+    }
     setLoading(true);
     setAuthError(null);
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
+      if (targetToken) {
+        headers['Authorization'] = `Bearer ${targetToken}`;
       }
 
       const [fleetRes, dlRes, errRes] = await Promise.allSettled([
-        fetch(`${hubUrl}/api/telemetry/fleet`, { headers }).then((r) => r.ok ? r.json() : Promise.reject(r.status)),
-        fetch(`${hubUrl}/api/downloads/stats?days=30`, { headers }).then((r) => r.ok ? r.json() : Promise.reject(r.status)),
-        fetch(`${hubUrl}/api/telemetry/errors/summary?days=7`, { headers }).then((r) => r.ok ? r.json() : Promise.reject(r.status)),
+        fetch(`${cleanHub}/api/telemetry/fleet`, { headers }).then((r) => (r.ok ? r.json() : Promise.reject(r.status))),
+        fetch(`${cleanHub}/api/downloads/stats?days=30`, { headers }).then((r) => (r.ok ? r.json() : Promise.reject(r.status))),
+        fetch(`${cleanHub}/api/telemetry/errors/summary?days=7`, { headers }).then((r) => (r.ok ? r.json() : Promise.reject(r.status))),
       ]);
 
-      if (fleetRes.status === 'fulfilled') setFleet(fleetRes.value.fleet || []);
-      else if (fleetRes.reason === 401) setAuthError('Token administrateur requis ou expiré.');
+      let denied = false;
+      let unreachable = true;
+      if (fleetRes.status === 'fulfilled') {
+        setFleet(Array.isArray(fleetRes.value?.fleet) ? fleetRes.value.fleet : []);
+        unreachable = false;
+      } else if (fleetRes.reason === 401 || fleetRes.reason === 403) {
+        denied = true;
+        unreachable = false;
+      }
 
-      if (dlRes.status === 'fulfilled') setDownloadStats(dlRes.value);
-      if (errRes.status === 'fulfilled') setErrorSummary(errRes.value);
+      if (dlRes.status === 'fulfilled') {
+        setDownloadStats(dlRes.value);
+        unreachable = false;
+      } else if (dlRes.reason === 401 || dlRes.reason === 403) {
+        denied = true;
+        unreachable = false;
+      }
+
+      if (errRes.status === 'fulfilled') {
+        setErrorSummary(errRes.value);
+        unreachable = false;
+      } else if (errRes.reason === 401 || errRes.reason === 403) {
+        denied = true;
+        unreachable = false;
+      }
+
+      if (denied) {
+        setAuthError('Token administrateur requis, invalide ou expiré.');
+      } else if (unreachable) {
+        setAuthError('Impossible de joindre le serveur Hub.');
+      }
 
       setLastRefresh(new Date());
-    } catch (err: any) {
+    } catch {
       setAuthError('Impossible de joindre le serveur Hub.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   }, [hubUrl, token]);
 
+  const handleSaveAndTest = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanHub = draftHubUrl.trim().replace(/\/+$/, '');
+    const cleanToken = draftToken.trim();
+    setHubUrl(cleanHub);
+    setToken(cleanToken);
+    localStorage.setItem('magida_hub_url', cleanHub);
+    if (cleanToken) sessionStorage.setItem('magida_admin_token', cleanToken);
+    else sessionStorage.removeItem('magida_admin_token');
+    void loadData(cleanHub, cleanToken);
+  };
+
+  const handleClearToken = () => {
+    setToken('');
+    setDraftToken('');
+    sessionStorage.removeItem('magida_admin_token');
+    setFleet([]);
+    setDownloadStats(null);
+    setErrorSummary(null);
+    setAuthError('Session effacée.');
+  };
+
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    if (token) void loadData();
+  }, []);
 
   const onlineCount = fleet.filter((d) => d.status === 'online').length;
   const recentCount = fleet.filter((d) => d.status === 'recent').length;
@@ -184,7 +233,7 @@ export default function PrivateCommandCenterApp() {
           </div>
         </div>
         <button
-          onClick={loadData}
+          onClick={() => void loadData()}
           disabled={loading}
           className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sm font-medium text-slate-200 transition-all shadow-sm disabled:opacity-50"
         >
@@ -316,65 +365,83 @@ export default function PrivateCommandCenterApp() {
       )}
 
       {/* Downloads */}
-      {activeTab === 'downloads' && downloadStats && (
-        <div className="space-y-6">
-          <div className="grid md:grid-cols-2 gap-4">
-            <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800">
-              <h3 className="text-sm font-bold text-white mb-3">Téléchargements par version</h3>
-              <div className="space-y-2">
-                {downloadStats.by_version.map((row) => (
-                  <div key={row.version} className="flex items-center justify-between text-sm py-1 border-b border-slate-800/50">
-                    <span className="font-mono text-slate-300">v{row.version}</span>
-                    <span className="font-bold text-white">{row.count}</span>
-                  </div>
-                ))}
+      {activeTab === 'downloads' && (
+        downloadStats ? (
+          <div className="space-y-6">
+            <div className="grid md:grid-cols-2 gap-4">
+              <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800">
+                <h3 className="text-sm font-bold text-white mb-3">Téléchargements par version</h3>
+                <div className="space-y-2">
+                  {downloadStats.by_version.map((row) => (
+                    <div key={row.version} className="flex items-center justify-between text-sm py-1 border-b border-slate-800/50">
+                      <span className="font-mono text-slate-300">v{row.version}</span>
+                      <span className="font-bold text-white">{row.count}</span>
+                    </div>
+                  ))}
+                  {downloadStats.by_version.length === 0 && (
+                    <p className="text-xs text-slate-500">Aucun téléchargement enregistré sur cette période.</p>
+                  )}
+                </div>
               </div>
-            </div>
-            <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800">
-              <h3 className="text-sm font-bold text-white mb-3">Par plateforme</h3>
-              <div className="space-y-2">
-                {downloadStats.by_platform.map((row) => (
-                  <div key={row.platform} className="flex items-center justify-between text-sm py-1 border-b border-slate-800/50">
-                    <span className="text-slate-300 capitalize">{row.platform}</span>
-                    <span className="font-bold text-emerald-400">{row.count}</span>
-                  </div>
-                ))}
+              <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800">
+                <h3 className="text-sm font-bold text-white mb-3">Par plateforme</h3>
+                <div className="space-y-2">
+                  {downloadStats.by_platform.map((row) => (
+                    <div key={row.platform} className="flex items-center justify-between text-sm py-1 border-b border-slate-800/50">
+                      <span className="text-slate-300 capitalize">{row.platform}</span>
+                      <span className="font-bold text-emerald-400">{row.count}</span>
+                    </div>
+                  ))}
+                  {downloadStats.by_platform.length === 0 && (
+                    <p className="text-xs text-slate-500">Aucune donnée de plateforme disponible.</p>
+                  )}
+                </div>
               </div>
             </div>
           </div>
-        </div>
+        ) : (
+          <div className="p-8 rounded-2xl bg-slate-900 border border-slate-800 text-center text-sm text-slate-400">
+            Configurez votre token administrateur pour consulter les statistiques de téléchargement.
+          </div>
+        )
       )}
 
       {/* Errors */}
-      {activeTab === 'errors' && errorSummary && (
-        <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
-          <h3 className="text-sm font-bold text-white">Erreurs remontées par la flotte (7j)</h3>
-          <div className="space-y-3">
-            {errorSummary.top_errors.map((err) => (
-              <div key={err.fingerprint} className="p-4 rounded-xl bg-slate-800/40 border border-slate-700/50 flex justify-between gap-4">
-                <div>
-                  <div className="text-xs font-mono text-rose-400">{err.error_type}</div>
-                  <div className="text-sm text-slate-200 mt-0.5">{err.error_message}</div>
-                  <div className="text-xs text-slate-500 mt-1">Dernière: {timeAgo(err.last_seen)}</div>
+      {activeTab === 'errors' && (
+        errorSummary ? (
+          <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
+            <h3 className="text-sm font-bold text-white">Erreurs remontées par la flotte (7j)</h3>
+            <div className="space-y-3">
+              {errorSummary.top_errors.map((err) => (
+                <div key={err.fingerprint} className="p-4 rounded-xl bg-slate-800/40 border border-slate-700/50 flex justify-between gap-4">
+                  <div>
+                    <div className="text-xs font-mono text-rose-400">{err.error_type}</div>
+                    <div className="text-sm text-slate-200 mt-0.5">{err.error_message}</div>
+                    <div className="text-xs text-slate-500 mt-1">Dernière: {timeAgo(err.last_seen)}</div>
+                  </div>
+                  <div className="shrink-0 px-2.5 py-1 rounded-full bg-rose-500/20 text-rose-300 font-bold text-xs self-start">
+                    ×{err.occurrences}
+                  </div>
                 </div>
-                <div className="shrink-0 px-2.5 py-1 rounded-full bg-rose-500/20 text-rose-300 font-bold text-xs self-start">
-                  ×{err.occurrences}
+              ))}
+              {errorSummary.top_errors.length === 0 && (
+                <div className="py-8 text-center text-slate-500 text-sm">
+                  <CheckCircle2 size={24} className="mx-auto mb-2 text-emerald-500" />
+                  Aucune erreur enregistrée
                 </div>
-              </div>
-            ))}
-            {errorSummary.top_errors.length === 0 && (
-              <div className="py-8 text-center text-slate-500 text-sm">
-                <CheckCircle2 size={24} className="mx-auto mb-2 text-emerald-500" />
-                Aucune erreur enregistrée
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="p-8 rounded-2xl bg-slate-900 border border-slate-800 text-center text-sm text-slate-400">
+            Configurez votre token administrateur pour consulter le journal d'erreurs de la flotte.
+          </div>
+        )
       )}
 
       {/* Settings / Connection */}
       {activeTab === 'settings' && (
-        <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 max-w-xl mx-auto space-y-5">
+        <form onSubmit={handleSaveAndTest} className="p-6 rounded-2xl bg-slate-900 border border-slate-800 max-w-xl mx-auto space-y-5">
           <h2 className="text-base font-bold text-white flex items-center gap-2">
             <Server size={18} className="text-emerald-400" />
             Paramètres de Connexion Hub
@@ -383,8 +450,8 @@ export default function PrivateCommandCenterApp() {
             <div>
               <label className="block text-xs font-medium text-slate-400 mb-1">URL du Serveur Hub (Backend)</label>
               <input
-                value={hubUrl}
-                onChange={(e) => saveSettings(e.target.value, token)}
+                value={draftHubUrl}
+                onChange={(e) => setDraftHubUrl(e.target.value)}
                 placeholder="https://api.magida.com ou http://localhost:4000"
                 className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white font-mono"
               />
@@ -393,21 +460,33 @@ export default function PrivateCommandCenterApp() {
               <label className="block text-xs font-medium text-slate-400 mb-1">Token Administrateur (JWT)</label>
               <input
                 type="password"
-                value={token}
-                onChange={(e) => saveSettings(hubUrl, e.target.value)}
+                value={draftToken}
+                onChange={(e) => setDraftToken(e.target.value)}
                 placeholder="Collez votre token admin..."
                 className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white font-mono"
               />
-              <p className="text-xs text-slate-500 mt-1">Requis pour accéder aux statistiques de téléchargement et à la flotte.</p>
+              <p className="text-xs text-slate-500 mt-1">Stocké en mémoire de session (effacé à la fermeture de l'onglet).</p>
             </div>
-            <button
-              onClick={loadData}
-              className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm transition-all"
-            >
-              Tester la Connexion & Enregistrer
-            </button>
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                disabled={loading}
+                className="flex-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm transition-all disabled:opacity-50"
+              >
+                Tester la Connexion & Enregistrer
+              </button>
+              {token && (
+                <button
+                  type="button"
+                  onClick={handleClearToken}
+                  className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-rose-950/60 border border-slate-700 text-rose-300 font-semibold text-xs transition-all"
+                >
+                  Effacer
+                </button>
+              )}
+            </div>
           </div>
-        </div>
+        </form>
       )}
     </div>
   );

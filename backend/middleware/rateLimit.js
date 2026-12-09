@@ -1,40 +1,65 @@
 /**
  * In-memory sliding window rate-limiter middleware (zero extra npm dependencies).
- * Protects auth endpoints against brute-force password guessing, PIN enumeration, and pairing attacks.
+ * Protects auth, pairing, and public telemetry endpoints against brute-force
+ * password guessing, PIN enumeration, pairing sweeps, and DB flooding.
  */
+
+const MAX_STORE_ENTRIES = 50_000;
+
+function extractClientIp(req) {
+  const forwarded = req.headers?.['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  if (Array.isArray(forwarded) && forwarded[0]) {
+    return String(forwarded[0]).split(',')[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || 'unknown-ip';
+}
 
 function createRateLimiter(options) {
   const { windowMs, max, message = 'Too many requests. Please try again later.' } = options;
-  /** @type {Record<string, { count: number, resetTime: number }>} */
-  const store = {};
+  /** @type {Map<string, { count: number, resetTime: number }>} */
+  const store = new Map();
 
   const sweep = setInterval(() => {
     const now = Date.now();
-    for (const ip in store) {
-      if (store[ip].resetTime < now) {
-        delete store[ip];
+    for (const [ip, entry] of store.entries()) {
+      if (entry.resetTime < now) {
+        store.delete(ip);
       }
     }
-  }, 10 * 60 * 1000);
+  }, 5 * 60 * 1000);
   if (typeof sweep.unref === 'function') sweep.unref();
 
   return (req, res, next) => {
-    const ip = req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown-ip';
+    const ip = extractClientIp(req);
     const now = Date.now();
 
-    if (!store[ip] || store[ip].resetTime < now) {
-      store[ip] = {
+    const current = store.get(ip);
+    if (!current || current.resetTime < now) {
+      // Bound memory even under spoofed-IP floods
+      if (store.size >= MAX_STORE_ENTRIES) {
+        for (const [k, v] of store.entries()) {
+          if (v.resetTime < now) store.delete(k);
+        }
+        if (store.size >= MAX_STORE_ENTRIES) {
+          const oldestKey = store.keys().next().value;
+          if (oldestKey !== undefined) store.delete(oldestKey);
+        }
+      }
+      store.set(ip, {
         count: 1,
         resetTime: now + windowMs,
-      };
+      });
       return next();
     }
 
-    store[ip].count += 1;
+    current.count += 1;
 
-    if (store[ip].count > max) {
-      const retryAfterSeconds = Math.ceil((store[ip].resetTime - now) / 1000);
-      res.setHeader('Retry-After', retryAfterSeconds);
+    if (current.count > max) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((current.resetTime - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
       return res.status(429).json({ error: message, retryAfterSeconds });
     }
 
@@ -42,11 +67,25 @@ function createRateLimiter(options) {
   };
 }
 
-/** Rate limiter for password and PIN login: 10 attempts per 15 minutes per IP */
+/** Rate limiter for password and PIN login: 15 attempts per 15 minutes per IP */
 const loginRateLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
   max: 15,
   message: 'Too many sign-in attempts. Please try again in 15 minutes.',
+});
+
+/** Rate limiter for guest-session bootstrap: 15 attempts per 15 minutes per IP */
+const guestSessionRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  message: 'Too many guest session requests. Please try again shortly.',
+});
+
+/** Rate limiter for password/PIN changes & account claim: 10 attempts per 15 minutes per IP */
+const passwordChangeRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: 'Too many security update attempts. Please try again later.',
 });
 
 /**
@@ -70,9 +109,27 @@ const pairingRateLimiter = createRateLimiter({
   message: 'Too many device pairing attempts. Please try again in 5 minutes.',
 });
 
+/** Rate limiter for creating pairing QR sessions: 30 per 5 minutes per IP */
+const pairingStartRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  max: 30,
+  message: 'Too many pairing QR code requests. Please wait a moment.',
+});
+
+/** Rate limiter for public telemetry ingestion: 120 events per 5 minutes per IP */
+const telemetryRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  max: 120,
+  message: 'Telemetry rate limit exceeded.',
+});
+
 module.exports = {
   createRateLimiter,
   loginRateLimiter,
+  guestSessionRateLimiter,
+  passwordChangeRateLimiter,
   sellerEntryRateLimiter,
   pairingRateLimiter,
+  pairingStartRateLimiter,
+  telemetryRateLimiter,
 };

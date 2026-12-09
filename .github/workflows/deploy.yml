@@ -8,8 +8,23 @@ on:
 
 jobs:
   validate-and-build:
-    name: Lint, Test & Production Build
+    name: Audit, Test & Production Build
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: magida
+          POSTGRES_PASSWORD: magida_ci_password
+          POSTGRES_DB: magida_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     steps:
       - name: Checkout Repository
@@ -18,25 +33,46 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
-          cache-dependency-path: 'frontend/package-lock.json'
+          cache-dependency-path: |
+            frontend/package-lock.json
+            backend/package-lock.json
 
       - name: Install Dependencies
         run: |
-          cd frontend
-          npm ci
+          cd frontend && npm ci
+          cd ../backend && npm ci
+
+      - name: Production Dependency Security Audit
+        run: |
+          cd backend && npm audit --omit=dev --audit-level=high
+          cd ../frontend && npm audit --omit=dev --audit-level=high
 
       - name: Validate TypeScript & Build Web Production Bundle
         run: |
           cd frontend
           npm run build:prod
 
-      - name: Regression Suites
+      - name: Frontend, QR Decoding, Distribution & Unit Regression Suites
         run: |
           node test-auth-onboarding-regression.mjs
+          node test-qr-comprehensive.mjs
+          node test-frontend-auth-hardening.mjs
+          node test-production-distribution.mjs
           node test-null-collection-regression.mjs
           node test-offline-architecture.mjs
+          node backend/test-ai-fallback.mjs
+          node backend/test-insights.mjs
+          node backend/test-intelligence.mjs
+
+      - name: Backend & PostgreSQL 16 Production Audit Suite
+        env:
+          DATABASE_URL: postgresql://magida:magida_ci_password@127.0.0.1:5432/magida_test
+          JWT_SECRET: ci-test-secret-0123456789abcdef0123456789abcdef
+        run: |
+          cd backend
+          node test-auth-qr-production-audit.mjs
 
       - name: Verify Backend Version Helpers
         run: |
