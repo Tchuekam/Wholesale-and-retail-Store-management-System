@@ -37,16 +37,60 @@ function uploadZipToNetlify(siteId, zipPath) {
   return deploy;
 }
 
+/**
+ * Stage the signed Android APK + latest.json directly inside frontend/dist/downloads/
+ * so Netlify serves `/downloads/MAGIDA-latest.apk` directly from its own CDN
+ * without committing multi-MB binary APKs into git.
+ */
+export function stageApkForWebPOS(distDir = path.join(ROOT_DIR, 'frontend', 'dist')) {
+  const targetDir = path.join(distDir, 'downloads');
+  const sourceCandidates = [
+    path.join(ROOT_DIR, 'frontend', 'public', 'downloads'),
+    ...GIANT_CANDIDATES.filter(Boolean).map((dir) => path.join(dir, 'static', 'downloads', 'magida')),
+  ];
+
+  const sourceDir = sourceCandidates.find(
+    (dir) => fs.existsSync(path.join(dir, 'MAGIDA-latest.apk')),
+  );
+
+  if (!sourceDir) {
+    console.log('ℹ️  No local MAGIDA-latest.apk found to stage; Netlify will proxy /downloads/* fallback.');
+    return false;
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  const apkSrc = path.join(sourceDir, 'MAGIDA-latest.apk');
+  const apkDst = path.join(targetDir, 'MAGIDA-latest.apk');
+  fs.copyFileSync(apkSrc, apkDst);
+
+  const manifestSrc = path.join(sourceDir, 'latest.json');
+  const manifestDst = path.join(targetDir, 'latest.json');
+  if (fs.existsSync(manifestSrc)) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestSrc, 'utf8'));
+      manifest.url = '/downloads/MAGIDA-latest.apk';
+      fs.writeFileSync(manifestDst, JSON.stringify(manifest, null, 2));
+    } catch {
+      fs.copyFileSync(manifestSrc, manifestDst);
+    }
+  }
+
+  const sizeMb = (fs.statSync(apkDst).size / (1024 * 1024)).toFixed(2);
+  console.log(`📱 Staged signed Android APK (${sizeMb} MB) -> ${apkDst}`);
+  return true;
+}
+
 export async function deployWebPOS() {
   const DIST_DIR = path.join(ROOT_DIR, 'frontend', 'dist');
   const ZIP_PATH = path.join(ROOT_DIR, 'netlify-deploy.zip');
-  const SITE_ID = 'f20d31e2-ae64-438b-b6a5-963cee35e150'; // magida-pos
+  const SITE_ID = process.env.NETLIFY_SITE_ID || 'f20d31e2-ae64-438b-b6a5-963cee35e150'; // magida-pos
 
   console.log('\n🚀 Deploying Web POS (magida-pos) to Netlify...');
   if (!fs.existsSync(DIST_DIR)) {
     throw new Error('frontend/dist not found! Run npm run build first.');
   }
 
+  stageApkForWebPOS(DIST_DIR);
   createZip(DIST_DIR, ZIP_PATH);
 
   try {
@@ -128,10 +172,14 @@ export async function deployDownloadsPortal() {
 
 // Standalone execution
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
-  deployWebPOS().catch((err) => {
-    console.error('❌ Deploy failed:', err);
-    process.exit(1);
-  });
+  if (process.argv.includes('--stage-only')) {
+    stageApkForWebPOS();
+  } else {
+    deployWebPOS().catch((err) => {
+      console.error('❌ Deploy failed:', err);
+      process.exit(1);
+    });
+  }
 }
 
 

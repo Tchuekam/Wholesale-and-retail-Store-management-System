@@ -24,7 +24,9 @@ import { MaintenanceScreen } from './components/MaintenanceScreen';
 
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { UpdateBanner } from './components/UpdateBanner';
+import { InstallAppBanner } from './components/InstallAppBanner';
 import { AdminPinRoute } from './components/AdminPinGate';
+import { initPwaInstall } from './lib/pwaInstall';
 
 import Login from './pages/Login';
 import Welcome from './pages/Welcome';
@@ -33,6 +35,7 @@ import POSLayout from './pages/pos/POSLayout';
 
 // Route-level code splitting keeps cold-start bundle light on budget Android devices
 const SetupWizard = lazy(() => import('./pages/SetupWizard'));
+const DownloadApp = lazy(() => import('./pages/DownloadApp'));
 const Dashboard = lazy(() => import('./pages/admin/Dashboard'));
 const Products = lazy(() => import('./pages/admin/Products'));
 const Inventory = lazy(() => import('./pages/admin/Inventory'));
@@ -79,6 +82,8 @@ function SessionEffects() {
 
   // One-time platform initialization
   useEffect(() => {
+    // Capture browser PWA install event early so Install buttons work immediately
+    initPwaInstall();
     // Order matters: identity → config → telemetry → session → errors → perf
     initRemoteConfig();
     initTelemetry().catch(() => {});
@@ -177,6 +182,7 @@ export default function App() {
                     <Route path="/welcome" element={<Welcome />} />
                     <Route path="/login" element={<Login />} />
                     <Route path="/setup" element={<SetupWizard />} />
+                    <Route path="/download" element={<DownloadApp />} />
 
                     {/* Admin + manager routes */}
                     <Route
@@ -248,7 +254,8 @@ export default function App() {
                   </Routes>
                   </Suspense>
                 </MaintenanceGate>
-                {/* Outside Routes: update banner shows on any screen */}
+                {/* Outside Routes: install & update prompts show cleanly when applicable */}
+                <InstallAppBanner />
                 <UpdateBanner />
               </BrowserRouter>
             </AuthProvider>

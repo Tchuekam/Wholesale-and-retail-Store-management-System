@@ -717,4 +717,23 @@ export const pcm: Record<keyof typeof en, string> = {
   'setup.pinStepDesc': 'Create Admin PIN. E dey protect settings, staff, backup and security — nothing else go ask for am.',
   'setup.storeCreated': 'Shop don create',
   'setup.skipPin': 'Leave am for now — I go do am later',
+
+  // --- App download & PWA installation ---
+  'download.title': 'Install MAGIDA',
+  'download.subtitle': 'Put MAGIDA direct for your phone or computer make e open full-screen and work without network — no browser bar.',
+  'download.installWebApp': 'Install App Now',
+  'download.installReadyHint': 'E go sit for your home screen or desktop as full-screen app.',
+  'download.installedBadge': 'App don install',
+  'download.installedDesc': 'MAGIDA don already install for dis phone or computer.',
+  'download.iosTitle': 'Install for iPhone / iPad',
+  'download.iosStep1': 'Touch di Share button for bottom of Safari',
+  'download.iosStep2': 'Scroll down touch "Add to Home Screen", then touch Add',
+  'download.browserMenuHint': 'Open your browser menu (⋮) then pick "Install app" or "Add to Home screen".',
+  'download.androidApkTitle': 'Android Installer (.apk)',
+  'download.androidApkDesc': 'Direct Android file for offline phones and shop tills (Android {min}+).',
+  'download.downloadApk': 'Download Android APK',
+  'download.openWebApp': 'Continue for Browser',
+  'download.bannerTitle': 'Install MAGIDA App',
+  'download.bannerDesc': 'Full-screen till — e dey work without network',
+  'download.linkLabel': 'Install or Download App',
 };

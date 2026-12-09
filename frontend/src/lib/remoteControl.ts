@@ -29,7 +29,7 @@ const DEFAULT_CONFIG: AppControlConfig = {
   allow_offline_days: 30,
   paywall_title: 'Upgrade to Magida Pro',
   paywall_message: 'Keep selling seamlessly with unlimited cloud sync and advanced intelligence.',
-  paywall_url: 'https://magida-pos.netlify.app',
+  paywall_url: 'https://tchuekam.com',
   features: {
     ai_copilot: true,
     multi_till_sync: true,

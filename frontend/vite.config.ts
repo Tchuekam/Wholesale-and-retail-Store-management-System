@@ -29,12 +29,14 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.svg', 'apple-touch-icon.png'],
       manifest: {
+        id: '/',
         name: 'MAGIDA',
         short_name: 'MAGIDA',
         description: 'MAGIDA — offline-first supermarket management & point of sale',
         theme_color: '#1B4332',
         background_color: '#FAF9F6',
         display: 'standalone',
+        display_override: ['standalone', 'minimal-ui'],
         orientation: 'portrait-primary',
         start_url: '/',
         scope: '/',
@@ -55,6 +57,8 @@ export default defineConfig({
         // App shell + static assets, so a cold start with no connection still boots.
         globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
         navigateFallback: '/index.html',
+        // Never intercept API calls or direct APK/manifest downloads with the SPA shell.
+        navigateFallbackDenylist: [/^\/api\//, /^\/downloads\//],
         // A large product catalog can push the bundle past the default 2 MB cap.
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         cleanupOutdatedCaches: true,
@@ -66,6 +70,11 @@ export default defineConfig({
             // via Dexie and sync.ts — a cached /api reply would silently lie about
             // stock levels.
             urlPattern: /\/api\//,
+            handler: 'NetworkOnly',
+          },
+          {
+            // Direct Android APK downloads and release manifests must bypass SW caching.
+            urlPattern: /\/downloads\//,
             handler: 'NetworkOnly',
           },
           {

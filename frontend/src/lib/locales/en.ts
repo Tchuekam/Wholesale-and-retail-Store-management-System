@@ -771,4 +771,23 @@ export const en = {
   'setup.pinStepDesc': 'Create an Admin PIN. It protects settings, staff, backups and security — nothing else asks for it.',
   'setup.storeCreated': 'Store created',
   'setup.skipPin': 'Skip for now — I will set it later',
+
+  // --- App download & PWA installation ---
+  'download.title': 'Install MAGIDA',
+  'download.subtitle': 'Install MAGIDA directly on your phone or computer for full-screen, offline-first operation — no browser bar, no app store required.',
+  'download.installWebApp': 'Install App Now',
+  'download.installReadyHint': 'Installs as a full-screen standalone app on your home screen or desktop.',
+  'download.installedBadge': 'App Installed',
+  'download.installedDesc': 'MAGIDA is already running as an installed app on this device.',
+  'download.iosTitle': 'Install on iPhone / iPad',
+  'download.iosStep1': 'Tap the Share button at the bottom of Safari',
+  'download.iosStep2': 'Scroll down and tap "Add to Home Screen", then tap Add',
+  'download.browserMenuHint': 'Open your browser menu (⋮) and choose "Install app" or "Add to Home screen".',
+  'download.androidApkTitle': 'Android Installer (.apk)',
+  'download.androidApkDesc': 'Direct Android package for offline phones and cash registers (Android {min}+).',
+  'download.downloadApk': 'Download Android APK',
+  'download.openWebApp': 'Continue in Browser',
+  'download.bannerTitle': 'Install MAGIDA App',
+  'download.bannerDesc': 'Full-screen offline till — works without internet',
+  'download.linkLabel': 'Install or Download App',
 } as const;

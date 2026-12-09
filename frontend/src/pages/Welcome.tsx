@@ -5,6 +5,7 @@ import { useAuth } from '../lib/auth';
 import { homeFor } from '../components/ProtectedRoute';
 import { CanvasField } from '../components/ui/Surface';
 import { LanguageToggle } from '../components/LanguageCard';
+import { InstallAppLink } from '../components/InstallAppBanner';
 import { useT } from '../lib/i18n';
 
 /**
@@ -83,6 +84,10 @@ export default function Welcome() {
           >
             {t('welcome.haveAccount')}
           </button>
+
+          <div className="mt-2 text-center">
+            <InstallAppLink />
+          </div>
         </div>
       </div>
     </CanvasField>

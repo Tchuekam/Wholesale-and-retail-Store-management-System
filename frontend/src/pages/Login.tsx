@@ -26,6 +26,7 @@ import { PinPad } from '../components/PinPad';
 import { QRScannerModal } from '../components/QRScannerModal';
 import { EmergencyCredentialsModal } from '../components/EmergencyCredentialsModal';
 import { LanguageToggle } from '../components/LanguageCard';
+import { InstallAppLink } from '../components/InstallAppBanner';
 import { CanvasField } from '../components/ui/Surface';
 
 export default function Login() {
@@ -512,8 +513,9 @@ export default function Login() {
           </form>
         )}
 
-        {/* Discreet Diagnostics Link */}
-        <div className="text-center mt-5 pt-3 border-t border-stone-200/60 dark:border-stone-800">
+        {/* Discreet Download & Diagnostics Links */}
+        <div className="text-center mt-5 pt-3 border-t border-stone-200/60 dark:border-stone-800 flex flex-col items-center gap-2">
+          <InstallAppLink />
           <button
             type="button"
             onClick={() => setShowAdvanced(!showAdvanced)}

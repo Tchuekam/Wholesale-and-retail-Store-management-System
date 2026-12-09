@@ -93,9 +93,15 @@ check('frontend/dist contains index.html, PWA sw.js, manifest.webmanifest with v
   const manifestPath = path.join(dist, 'manifest.webmanifest');
   assert.ok(fs.existsSync(manifestPath), 'dist/manifest.webmanifest missing');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.strictEqual(manifest.display, 'standalone', 'PWA manifest must launch in standalone mode (no browser URL bar)');
+  assert.strictEqual(manifest.id, '/', 'PWA manifest must declare stable id "/"');
+  assert.strictEqual(manifest.start_url, '/', 'PWA manifest start_url must be "/"');
   const shortcutUrls = (manifest.shortcuts || []).map((s) => s.url);
   assert.ok(shortcutUrls.includes('/pos/my-sales'), 'Manifest shortcut must point to /pos/my-sales');
   assert.ok(!shortcutUrls.includes('/pos/sales'), 'Stale /pos/sales shortcut must not exist');
+
+  const swJs = fs.readFileSync(path.join(dist, 'sw.js'), 'utf8');
+  assert.match(swJs, /downloads/, 'Service Worker must exclude /downloads/ from SPA navigateFallback');
 });
 
 check('frontend/dist JS chunks are properly code-split (no single JS bundle > 500 kB)', () => {
@@ -129,12 +135,56 @@ check('AndroidManifest disables ADB allowBackup while retaining LAN POS & camera
 check('Hosting headers (_headers & netlify.toml) enforce security headers and camera=(self)', () => {
   const headers = fs.readFileSync(path.join(ROOT, 'frontend/public/_headers'), 'utf8');
   const netlify = fs.readFileSync(path.join(ROOT, 'netlify.toml'), 'utf8');
+  assert.ok(
+    netlify.startsWith('"$schema" = "https://open-api.netlify.com/netlify.schema.json"'),
+    'netlify.toml must start with the official Netlify JSON schema reference',
+  );
   for (const [name, content] of [['_headers', headers], ['netlify.toml', netlify]]) {
     assert.match(content, /X-Content-Type-Options/, `${name} missing X-Content-Type-Options`);
     assert.match(content, /X-Frame-Options/, `${name} missing X-Frame-Options`);
     assert.match(content, /Referrer-Policy/, `${name} missing Referrer-Policy`);
     assert.match(content, /camera=\(self\)/, `${name} must allow camera=(self) for QR scanning`);
+    assert.match(content, /application\/vnd\.android\.package-archive/, `${name} must set APK MIME type for /downloads/*.apk`);
   }
+});
+
+check('Download routes (/downloads/MAGIDA-latest.apk) precede SPA catch-all & zero .netlify.app branding leaks in frontend/src', () => {
+  const redirects = fs.readFileSync(path.join(ROOT, 'frontend/public/_redirects'), 'utf8');
+  const netlify = fs.readFileSync(path.join(ROOT, 'netlify.toml'), 'utf8');
+  const apkRedirectIdx = redirects.search(/^\/downloads\/MAGIDA-latest\.apk\s+/m);
+  const spaRedirectIdx = redirects.search(/^\/\*\s+\/index\.html\s+200/m);
+  assert.ok(
+    apkRedirectIdx !== -1 && spaRedirectIdx !== -1 && apkRedirectIdx < spaRedirectIdx,
+    '_redirects must route /downloads/MAGIDA-latest.apk BEFORE /* /index.html 200 catch-all',
+  );
+  assert.ok(
+    netlify.indexOf('/downloads/MAGIDA-latest.apk') !== -1 &&
+      netlify.indexOf('/downloads/MAGIDA-latest.apk') < netlify.indexOf('from = "/*"'),
+    'netlify.toml must route /downloads/MAGIDA-latest.apk BEFORE /* catch-all',
+  );
+
+  const appTsx = fs.readFileSync(path.join(ROOT, 'frontend/src/App.tsx'), 'utf8');
+  assert.match(appTsx, /path="\/download"/, 'App.tsx must register /download route');
+  assert.match(appTsx, /InstallAppBanner/, 'App.tsx must mount InstallAppBanner');
+  const pwaInstall = fs.readFileSync(path.join(ROOT, 'frontend/src/lib/pwaInstall.ts'), 'utf8');
+  assert.match(pwaInstall, /beforeinstallprompt/, 'pwaInstall.ts must capture beforeinstallprompt');
+  assert.match(pwaInstall, /\/downloads\/MAGIDA-latest\.apk/, 'pwaInstall.ts must expose same-origin APK path');
+
+  const srcDir = path.join(ROOT, 'frontend/src');
+  const leaks = [];
+  (function walk(d) {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (/\.(ts|tsx)$/.test(e.name)) {
+        const txt = fs.readFileSync(p, 'utf8');
+        if (/\.netlify\.app/i.test(txt)) {
+          leaks.push(path.relative(srcDir, p));
+        }
+      }
+    }
+  })(srcDir);
+  assert.deepStrictEqual(leaks, [], `Hardcoded .netlify.app URLs must not appear in frontend/src: ${leaks.join(', ')}`);
 });
 
 check('CI workflow runs real PostgreSQL 16 tests, QR decoding, and production dependency audits', () => {

@@ -1,1 +1,9 @@
+# Direct Android APK & release metadata via the same web origin.
+# Non-forced 200 rules serve local staged /downloads/* assets first when present,
+# and transparently proxy to the signed release archive otherwise.
+/downloads/MAGIDA-latest.apk   https://tchuekam.com/downloads/magida/MAGIDA-latest.apk   200
+/downloads/latest.json         https://tchuekam.com/downloads/magida/latest.json         200
+/downloads/*                   https://tchuekam.com/downloads/magida/:splat              200
+
+# SPA client-side routing catch-all (must remain last)
 /*    /index.html   200

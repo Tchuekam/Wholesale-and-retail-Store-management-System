@@ -773,4 +773,23 @@ export const fr: Record<keyof typeof en, string> = {
   'setup.pinStepDesc': 'Créez un code PIN administrateur. Il protège les réglages, le personnel, les sauvegardes et la sécurité — rien d’autre ne le demande.',
   'setup.storeCreated': 'Boutique créée',
   'setup.skipPin': 'Passer pour l’instant — je le ferai plus tard',
+
+  // --- App download & PWA installation ---
+  'download.title': 'Installer MAGIDA',
+  'download.subtitle': 'Installez MAGIDA directement sur votre téléphone ou ordinateur en mode plein écran et 100 % hors ligne — sans barre de navigateur.',
+  'download.installWebApp': 'Installer l’application',
+  'download.installReadyHint': 'S’installe en plein écran sur votre écran d’accueil ou votre bureau.',
+  'download.installedBadge': 'Application installée',
+  'download.installedDesc': 'MAGIDA fonctionne déjà en tant qu’application installée sur cet appareil.',
+  'download.iosTitle': 'Installer sur iPhone / iPad',
+  'download.iosStep1': 'Touchez le bouton Partager en bas de Safari',
+  'download.iosStep2': 'Faites défiler et touchez « Sur l’écran d’accueil », puis Ajouter',
+  'download.browserMenuHint': 'Ouvrez le menu du navigateur (⋮) puis choisissez « Installer l’application » ou « Ajouter à l’écran d’accueil ».',
+  'download.androidApkTitle': 'Installeur Android (.apk)',
+  'download.androidApkDesc': 'Fichier Android direct pour téléphones et caisses hors ligne (Android {min}+).',
+  'download.downloadApk': 'Télécharger l’APK Android',
+  'download.openWebApp': 'Continuer dans le navigateur',
+  'download.bannerTitle': 'Installer l’app MAGIDA',
+  'download.bannerDesc': 'Caisse plein écran hors ligne — fonctionne sans internet',
+  'download.linkLabel': 'Installer ou télécharger l’app',
 };
