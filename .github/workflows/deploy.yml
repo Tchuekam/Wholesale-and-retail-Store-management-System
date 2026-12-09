@@ -38,21 +38,24 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             backend/package-lock.json
+            private-command-center/package-lock.json
 
       - name: Install Dependencies
         run: |
           cd frontend && npm ci
           cd ../backend && npm ci
+          cd ../private-command-center && npm ci
 
       - name: Production Dependency Security Audit
         run: |
           cd backend && npm audit --omit=dev --audit-level=high
           cd ../frontend && npm audit --omit=dev --audit-level=high
+          cd ../private-command-center && npm audit --omit=dev --audit-level=high
 
-      - name: Validate TypeScript & Build Web Production Bundle
+      - name: Validate TypeScript & Build Production Bundles
         run: |
-          cd frontend
-          npm run build:prod
+          cd frontend && npm run build:prod
+          cd ../private-command-center && npm run build
 
       - name: Frontend, QR Decoding, Distribution & Unit Regression Suites
         run: |
