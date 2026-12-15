@@ -6,8 +6,9 @@ let cachedCommit = null;
 
 function getCommitSha() {
   if (cachedCommit) return cachedCommit;
-  if (process.env.GIT_COMMIT) {
-    cachedCommit = process.env.GIT_COMMIT.trim();
+  const envSha = (process.env.GIT_COMMIT || process.env.RAILWAY_GIT_COMMIT_SHA || '').trim();
+  if (envSha) {
+    cachedCommit = envSha.slice(0, 12);
     return cachedCommit;
   }
   try {
@@ -27,16 +28,21 @@ function getCommitSha() {
 }
 
 function getAppVersion() {
-  try {
-    const pkgPath = path.resolve(__dirname, '../../frontend/package.json');
-    if (fs.existsSync(pkgPath)) {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-      return pkg.version || '1.1.0';
+  const candidates = [
+    path.resolve(__dirname, '../../frontend/package.json'),
+    path.resolve(__dirname, '../package.json'),
+  ];
+  for (const pkgPath of candidates) {
+    try {
+      if (fs.existsSync(pkgPath)) {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (pkg.version) return pkg.version;
+      }
+    } catch {
+      // try next candidate
     }
-  } catch {
-    // fallback
   }
-  return '1.1.0';
+  return '1.5.0';
 }
 
 function getVersionCode(versionStr) {
