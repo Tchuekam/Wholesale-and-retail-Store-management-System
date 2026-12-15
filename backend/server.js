@@ -23,6 +23,7 @@ const expenseRoutes = require('./routes/expenses');
 const downloadsRoutes = require('./routes/downloads');
 const telemetryRoutes = require('./routes/telemetry');
 const visionRoutes = require('./routes/vision');
+const commandCenterRoutes = require('./routes/commandCenter');
 
 const pool = require('./db');
 const { getCommitSha, getAppVersion, getVersionCode, BUILD_TIME } = require('./lib/version');
@@ -83,6 +84,8 @@ app.use(
       'Content-Type',
       'Authorization',
       'x-device-id',
+      'x-install-id',
+      'x-command-center-key',
       'X-Idempotency-Key',
       'X-Requested-With',
       'Accept',
@@ -189,6 +192,35 @@ app.use('/api/expenses', expenseRoutes);
 app.use('/api/downloads', downloadsRoutes);
 app.use('/api/telemetry', telemetryRoutes);
 app.use('/api/vision', visionRoutes);
+app.use('/api/command-center', commandCenterRoutes);
+
+// Serve the built Super-Admin Private Command Center at /command-center when present
+const commandCenterDir = process.env.COMMAND_CENTER_DIR
+  ? path.resolve(process.env.COMMAND_CENTER_DIR)
+  : path.resolve(__dirname, '../private-command-center/dist');
+
+if (process.env.SERVE_COMMAND_CENTER !== 'false' && fs.existsSync(path.join(commandCenterDir, 'index.html'))) {
+  const NO_CACHE_CC = new Set(['index.html']);
+  app.use(
+    '/command-center',
+    express.static(commandCenterDir, {
+      index: 'index.html',
+      setHeaders: (res, filePath) => {
+        const base = path.basename(filePath);
+        if (NO_CACHE_CC.has(base)) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+      },
+    })
+  );
+  app.get('/command-center/*', (req, res) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.sendFile(path.join(commandCenterDir, 'index.html'));
+  });
+  console.log(`Serving Command Center from ${commandCenterDir} at /command-center`);
+}
 
 // Serve the built frontend ourselves when it is sitting next to us.
 //

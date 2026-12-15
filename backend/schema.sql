@@ -650,3 +650,146 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_movements_store_local_id
 ALTER TABLE sales ADD COLUMN IF NOT EXISTS payment_reference TEXT;
 ALTER TABLE sales ADD COLUMN IF NOT EXISTS payment_verified BOOLEAN NOT NULL DEFAULT true;
 
+-- =============================================================================
+-- PLATFORM COMMAND CENTER & FLEET OBSERVABILITY
+-- =============================================================================
+
+-- Store lifecycle & commercial plan metadata for Super-Admin control
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS suspended_reason TEXT;
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS plan TEXT NOT NULL DEFAULT 'free';
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS notes TEXT;
+
+ALTER TABLE stores DROP CONSTRAINT IF EXISTS stores_status_check;
+ALTER TABLE stores ADD CONSTRAINT stores_status_check CHECK (status IN ('active', 'suspended'));
+
+-- Real-time Web & Mobile client installation sessions (covers every user/app
+-- instance across desktop_web, mobile_web, and android_native — not only paired tills)
+CREATE TABLE IF NOT EXISTS client_sessions (
+  id SERIAL PRIMARY KEY,
+  install_id TEXT UNIQUE NOT NULL,
+  device_id TEXT,
+  session_id TEXT,
+  store_id INTEGER REFERENCES stores(id) ON DELETE SET NULL,
+  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  user_name TEXT,
+  user_role TEXT,
+  platform TEXT NOT NULL DEFAULT 'desktop_web',
+  app_version TEXT,
+  commit_hash TEXT,
+  current_screen TEXT,
+  language TEXT,
+  timezone TEXT,
+  screen_resolution TEXT,
+  user_agent TEXT,
+  ip_address TEXT,
+  online BOOLEAN NOT NULL DEFAULT true,
+  pending_sync_count INTEGER NOT NULL DEFAULT 0,
+  error_count_24h INTEGER NOT NULL DEFAULT 0,
+  health_score INTEGER NOT NULL DEFAULT 100,
+  blocked BOOLEAN NOT NULL DEFAULT false,
+  blocked_reason TEXT,
+  first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_client_sessions_last_seen ON client_sessions(last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_sessions_store ON client_sessions(store_id, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_sessions_platform ON client_sessions(platform, last_seen_at DESC);
+
+-- Global platform configuration (maintenance mode, feature kill-switches, OTA, monetization)
+CREATE TABLE IF NOT EXISTS platform_config (
+  key TEXT PRIMARY KEY,
+  value JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_by TEXT
+);
+
+INSERT INTO platform_config (key, value, updated_by)
+VALUES
+  (
+    'remote_config',
+    '{
+      "maintenance_mode": false,
+      "maintenance_message": "MAGIDA est en maintenance. Vos données locales sont en sécurité.",
+      "maintenance_start": null,
+      "maintenance_end": null,
+      "maintenance_allowed_roles": ["admin"],
+      "force_update_min_version": null,
+      "web_bundle_channel": "production",
+      "disable_copilot": false,
+      "disable_loyalty": false,
+      "sync_interval_ms": 30000,
+      "api_timeout_ms": 15000,
+      "max_offline_days": 30,
+      "heartbeat_interval_ms": 60000,
+      "allow_new_registrations": true
+    }'::jsonb,
+    'system'
+  ),
+  (
+    'app_control',
+    '{
+      "mode": "free",
+      "allow_offline_days": 30,
+      "paywall_title": "Upgrade to Magida Pro",
+      "paywall_message": "Keep selling seamlessly with unlimited cloud sync and advanced intelligence.",
+      "paywall_url": "https://tchuekam.com",
+      "features": {
+        "ai_copilot": true,
+        "multi_till_sync": true,
+        "cloud_backup": true,
+        "unlimited_products": true,
+        "unlimited_sales": true,
+        "visual_counter": true,
+        "loyalty": true
+      }
+    }'::jsonb,
+    'system'
+  )
+ON CONFLICT (key) DO NOTHING;
+
+-- In-app platform broadcasts pushed natively to Web & Mobile clients
+CREATE TABLE IF NOT EXISTS platform_broadcasts (
+  id SERIAL PRIMARY KEY,
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  badge TEXT NOT NULL DEFAULT 'Announcement',
+  type TEXT NOT NULL DEFAULT 'banner',
+  target_platform TEXT NOT NULL DEFAULT 'all',
+  target_store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  cta_label TEXT,
+  cta_url TEXT,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  start_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT (now() + interval '30 days'),
+  impressions_count INTEGER NOT NULL DEFAULT 0,
+  clicks_count INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE platform_broadcasts DROP CONSTRAINT IF EXISTS platform_broadcasts_type_check;
+ALTER TABLE platform_broadcasts ADD CONSTRAINT platform_broadcasts_type_check
+  CHECK (type IN ('banner', 'modal', 'ticker'));
+
+ALTER TABLE platform_broadcasts DROP CONSTRAINT IF EXISTS platform_broadcasts_platform_check;
+ALTER TABLE platform_broadcasts ADD CONSTRAINT platform_broadcasts_platform_check
+  CHECK (target_platform IN ('all', 'web', 'mobile'));
+
+CREATE INDEX IF NOT EXISTS idx_platform_broadcasts_active ON platform_broadcasts(is_active, expires_at DESC);
+
+-- Super-admin action audit trail
+CREATE TABLE IF NOT EXISTS platform_audit_logs (
+  id SERIAL PRIMARY KEY,
+  actor_email TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT,
+  target_id TEXT,
+  details JSONB,
+  ip_address TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_platform_audit_created ON platform_audit_logs(created_at DESC);
+

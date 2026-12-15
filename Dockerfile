@@ -9,12 +9,23 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build:prod
 
-# Stage 2: Production Node.js Express Hub serving /api/* + built frontend/dist
+# Stage 2: Build Super-Admin Private Command Center bundle
+FROM node:22-alpine AS command-center-builder
+WORKDIR /app/private-command-center
+
+COPY private-command-center/package.json private-command-center/package-lock.json ./
+RUN npm ci
+
+COPY private-command-center/ ./
+RUN npm run build
+
+# Stage 3: Production Node.js Express Hub serving /api/* + frontend/dist + /command-center
 FROM node:22-alpine AS runtime
 WORKDIR /app/backend
 
 ENV NODE_ENV=production
 ENV SERVE_STATIC=true
+ENV SERVE_COMMAND_CENTER=true
 ENV TRUST_PROXY=1
 ENV DISABLE_HUB_DISCOVERY=true
 ENV PORT=4000
@@ -24,6 +35,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY backend/ ./
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
+COPY --from=command-center-builder /app/private-command-center/dist /app/private-command-center/dist
 
 EXPOSE 4000
 

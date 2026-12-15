@@ -15,6 +15,8 @@
 import { track } from '../telemetry';
 import { MagidaEvent } from './events';
 import { CLOUD_TELEMETRY_DISABLED, SUPABASE_URL, SUPABASE_ANON_KEY, fetchCloud } from '../cloudConfig';
+import { getApiBase } from '../serverUrl';
+import { getIdentityContext } from '../identity';
 
 export interface RemoteConfig {
   // Sync & connectivity
@@ -158,10 +160,50 @@ export function getRemoteConfig(): RemoteConfig {
   return _config;
 }
 
-/** Fetch fresh config from Supabase. Falls back gracefully. */
-export async function syncRemoteConfig(): Promise<void> {
+/** Validate and apply a remote config payload received from backend heartbeat or config endpoint. */
+export function applyRemoteConfig(raw: any): RemoteConfig {
+  if (!raw || typeof raw !== 'object') return _config;
+  const validated = validate(raw);
+  _config = validated;
+  _lastFetchAt = Date.now();
+  try {
+    localStorage.setItem(CACHE_KEY, JSON.stringify({
+      config: validated,
+      cached_at: new Date().toISOString(),
+    }));
+  } catch {}
+  return validated;
+}
+
+/** Fetch fresh config from Magida Hub backend (or optional Supabase fallback). */
+export async function syncRemoteConfig(force = false): Promise<void> {
   // Use cache if still fresh
-  if (Date.now() - _lastFetchAt < CACHE_TTL_MS) return;
+  if (!force && Date.now() - _lastFetchAt < CACHE_TTL_MS) return;
+
+  try {
+    const ctx = getIdentityContext();
+    const params = new URLSearchParams({ platform: ctx.platform });
+    if (ctx.store_id) params.set('store_id', ctx.store_id);
+    if (ctx.install_id) params.set('install_id', ctx.install_id);
+
+    const res = await fetchCloud(`${getApiBase()}/telemetry/config?${params.toString()}`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.remote_config && typeof data.remote_config === 'object') {
+        const validated = applyRemoteConfig(data.remote_config);
+        if (validated.maintenance_mode) {
+          await track(MagidaEvent.MAINTENANCE_SHOWN, {
+            message: validated.maintenance_message,
+            end: validated.maintenance_end,
+          }).catch(() => {});
+        }
+        return;
+      }
+    }
+  } catch {}
 
   if (!CLOUD_TELEMETRY_DISABLED && (typeof navigator === 'undefined' || navigator.onLine)) {
     try {
@@ -182,17 +224,7 @@ export async function syncRemoteConfig(): Promise<void> {
           raw[row.config_key] = row.config_value;
         }
 
-        const validated = validate(raw);
-        _config = validated;
-        _lastFetchAt = Date.now();
-
-        // Persist for offline boot
-        try {
-          localStorage.setItem(CACHE_KEY, JSON.stringify({
-            config: validated,
-            cached_at: new Date().toISOString(),
-          }));
-        } catch {}
+        const validated = applyRemoteConfig(raw);
 
         // Fire maintenance mode event if active
         if (validated.maintenance_mode) {

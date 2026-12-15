@@ -28,6 +28,7 @@ import { getIdentityContext, getInstallId, getFirstSeenAt } from './identity';
 import type { MagidaEventName } from './analytics/events';
 import { MagidaEvent } from './analytics/events';
 import { CLOUD_TELEMETRY_DISABLED, POSTHOG_API_KEY, POSTHOG_HOST, fetchCloud } from './cloudConfig';
+import { getApiBase } from './serverUrl';
 
 const TELEMETRY_INSTALL_TRACKED_KEY = 'telemetry_install_tracked';
 const MAX_QUEUE_SIZE = 500; // configurable via remote config later
@@ -154,11 +155,32 @@ export async function trackError(
 
     await track(eventName, sanitized);
 
+    // Mirror sanitized error metadata natively to the Magida Hub backend
+    const errorId = `err_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const identity = getIdentityContext();
+    fetchCloud(`${getApiBase()}/telemetry/errors`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        error_id: errorId,
+        install_id: identity.install_id,
+        device_id: identity.device_id,
+        session_id: identity.session_id,
+        store_id: identity.store_id,
+        app_version: identity.app_version,
+        platform: identity.platform,
+        screen: payload.screen ?? null,
+        error_type: payload.error_type,
+        message: payload.message || '',
+        fingerprint,
+      }),
+    }).catch(() => { });
+
     // Mirror to local Dexie for fleet-level error analysis
     try {
       await db.errorEvents.put({
-        id: `err_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        session_id: getIdentityContext().session_id,
+        id: errorId,
+        session_id: identity.session_id,
         install_id: getInstallId(),
         error_type: payload.error_type,
         message: payload.message || '',
@@ -320,20 +342,20 @@ export async function initTelemetry(): Promise<void> {
 
     // Flush any pending offline events
     window.addEventListener('online', () => {
-      flushTelemetryQueue().catch(() => {});
+      flushTelemetryQueue().catch(() => { });
     });
 
     // Background flush every 5 minutes
     setInterval(() => {
-      flushTelemetryQueue().catch(() => {});
+      flushTelemetryQueue().catch(() => { });
     }, FLUSH_INTERVAL_MS);
 
     // Track visibility changes
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
-        track(MagidaEvent.APP_BACKGROUNDED, {}).catch(() => {});
+        track(MagidaEvent.APP_BACKGROUNDED, {}).catch(() => { });
       } else if (document.visibilityState === 'visible') {
-        track(MagidaEvent.APP_FOREGROUNDED, {}).catch(() => {});
+        track(MagidaEvent.APP_FOREGROUNDED, {}).catch(() => { });
       }
     });
   } catch {

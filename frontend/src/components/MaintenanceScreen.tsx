@@ -1,14 +1,23 @@
 import React from 'react';
-import { AlertTriangle, Clock, RefreshCw, Wrench } from 'lucide-react';
+import { AlertTriangle, Ban, Clock, RefreshCw, ShieldAlert, Store, Wrench } from 'lucide-react';
 
 interface Props {
+  mode?: 'maintenance' | 'suspended' | 'blocked';
   message?: string;
+  reason?: string | null;
   endAt?: string | null;
   isAdmin?: boolean;
   onAdminOverride?: () => void;
 }
 
-export function MaintenanceScreen({ message, endAt, isAdmin = false, onAdminOverride }: Props) {
+export function MaintenanceScreen({
+  mode = 'maintenance',
+  message,
+  reason,
+  endAt,
+  isAdmin = false,
+  onAdminOverride,
+}: Props) {
   const [timeLeft, setTimeLeft] = React.useState('');
 
   React.useEffect(() => {
@@ -36,78 +45,107 @@ export function MaintenanceScreen({ message, endAt, isAdmin = false, onAdminOver
     return () => clearInterval(id);
   }, [endAt]);
 
+  const isSuspended = mode === 'suspended';
+  const isBlocked = mode === 'blocked';
+
+  const title = isBlocked
+    ? 'Appareil bloqué par l\'administrateur'
+    : isSuspended
+      ? 'Accès au magasin suspendu'
+      : 'Maintenance en cours';
+
+  const bodyText =
+    reason ||
+    message ||
+    (isBlocked
+      ? 'Cet appareil ou navigateur a été désactivé par l\'administrateur de la plateforme Magida.'
+      : isSuspended
+        ? 'Ce magasin a été temporairement suspendu par l\'administrateur de la plateforme. Contactez le support pour réactiver l\'accès.'
+        : 'MAGIDA est en cours de mise à jour. Vos données locales sont en sécurité et seront disponibles dès que la maintenance sera terminée.');
+
+  const Icon = isBlocked ? Ban : isSuspended ? ShieldAlert : Wrench;
+
   return (
-    <div className="min-h-screen flex items-center justify-center p-6 bg-slate-950 text-white">
-      <div className="max-w-lg w-full">
-        {/* Animated glow orb */}
-        <div className="flex justify-center mb-8">
-          <div className="relative">
-            <div className="w-24 h-24 rounded-full bg-amber-500/10 flex items-center justify-center animate-pulse">
-              <div className="w-16 h-16 rounded-full bg-amber-500/20 flex items-center justify-center">
-                <Wrench size={32} className="text-amber-400" />
-              </div>
-            </div>
-            <div className="absolute -inset-4 rounded-full bg-amber-500/5 animate-ping" />
+    <div className="min-h-screen flex items-center justify-center p-6 bg-canvas dark:bg-stone-950 text-ink-900 dark:text-ink-50">
+      <div className="max-w-md w-full card p-7 sm:p-8 space-y-6 animate-pop-in">
+        {/* Icon emblem */}
+        <div className="flex justify-center">
+          <div
+            className={`w-16 h-16 rounded-3xl flex items-center justify-center border ${
+              isBlocked || isSuspended
+                ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 border-rose-200/70 dark:border-rose-800/50'
+                : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 border-amber-200/70 dark:border-amber-800/50'
+            }`}
+          >
+            <Icon size={28} strokeWidth={2.1} />
           </div>
         </div>
 
-        <div className="text-center space-y-4">
-          <h1 className="text-2xl font-extrabold text-white tracking-tight">
-            Maintenance en cours
+        <div className="text-center space-y-2">
+          <h1 className="font-display font-bold text-2xl tracking-tight text-ink-900 dark:text-ink-50">
+            {title}
           </h1>
 
-          <p className="text-slate-400 text-sm leading-relaxed max-w-md mx-auto">
-            {message || 'MAGIDA est en cours de mise à jour. Vos données sont en sécurité et seront disponibles dès que la maintenance sera terminée.'}
+          <p className="text-stone-500 dark:text-stone-400 text-sm leading-relaxed">
+            {bodyText}
           </p>
 
-          {timeLeft && (
-            <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-300 text-sm font-medium">
-              <Clock size={14} />
+          {timeLeft && !isBlocked && !isSuspended && (
+            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-amber-50 dark:bg-amber-950/50 border border-amber-200/70 dark:border-amber-800/40 text-amber-700 dark:text-amber-300 text-xs font-semibold mt-2">
+              <Clock size={13} />
               {timeLeft}
             </div>
           )}
         </div>
 
         {/* Status indicators */}
-        <div className="mt-8 p-4 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">
-          <div className="flex items-center gap-3 text-sm">
-            <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            <span className="text-slate-400">Données locales <span className="text-emerald-400 font-medium">sécurisées</span></span>
+        <div className="inset-well space-y-2.5 text-xs">
+          <div className="flex items-center gap-2.5">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+            <span className="text-stone-600 dark:text-stone-300">
+              Données locales <span className="font-semibold text-emerald-700 dark:text-emerald-400">sécurisées</span>
+            </span>
           </div>
-          <div className="flex items-center gap-3 text-sm">
-            <div className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-            <span className="text-slate-400">Serveur <span className="text-amber-400 font-medium">en maintenance</span></span>
-          </div>
-          <div className="flex items-center gap-3 text-sm">
-            <div className="w-2 h-2 rounded-full bg-slate-500" />
-            <span className="text-slate-400">Synchronisation <span className="text-slate-500">suspendue</span></span>
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                isBlocked || isSuspended ? 'bg-rose-500' : 'bg-amber-500'
+              }`}
+            />
+            <span className="text-stone-600 dark:text-stone-300">
+              Accès serveur{' '}
+              <span
+                className={`font-semibold ${
+                  isBlocked || isSuspended
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                }`}
+              >
+                {isBlocked ? 'bloqué' : isSuspended ? 'suspendu' : 'en maintenance'}
+              </span>
+            </span>
           </div>
         </div>
 
         {/* Actions */}
-        <div className="mt-6 flex flex-col gap-3">
-          <button
-            onClick={() => window.location.reload()}
-            className="w-full py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm font-medium text-slate-300 flex items-center justify-center gap-2 transition-all"
-          >
+        <div className="flex flex-col gap-2.5">
+          <button onClick={() => window.location.reload()} className="btn-primary w-full">
             <RefreshCw size={14} />
-            Vérifier si la maintenance est terminée
+            Vérifier le statut
           </button>
 
-          {isAdmin && onAdminOverride && (
-            <button
-              onClick={onAdminOverride}
-              className="w-full py-3 rounded-2xl bg-royal-600/20 hover:bg-royal-600/30 border border-royal-600/30 text-sm font-medium text-royal-300 flex items-center justify-center gap-2 transition-all"
-            >
+          {!isBlocked && !isSuspended && isAdmin && onAdminOverride && (
+            <button onClick={onAdminOverride} className="btn-ghost w-full">
               <AlertTriangle size={14} />
-              Continuer en tant qu'administrateur
+              Continuer en tant qu&apos;administrateur
             </button>
           )}
         </div>
 
-        <p className="text-center text-xs text-slate-600 mt-6">
-          MAGIDA — Système de caisse intelligent
-        </p>
+        <div className="flex items-center justify-center gap-1.5 text-[11px] text-stone-400 pt-1">
+          <Store size={12} />
+          <span>MAGIDA — Store Management Platform</span>
+        </div>
       </div>
     </div>
   );

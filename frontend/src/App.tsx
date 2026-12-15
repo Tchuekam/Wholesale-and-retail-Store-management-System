@@ -10,7 +10,7 @@ import { startAutoSync, stopAutoSync } from './lib/sync';
 import { startConnectionMonitoring } from './lib/connectionState';
 import { setCurrency, setLocale } from './lib/format';
 import { initTelemetry, track } from './lib/telemetry';
-import { syncRemoteControl } from './lib/remoteControl';
+import { syncRemoteControl, sendNativeHeartbeat, getClientBlockState } from './lib/remoteControl';
 import { syncBroadcastCampaigns } from './lib/broadcasts';
 import { startSession, updateSessionContext } from './lib/sessionTracker';
 import { initErrorTracker } from './lib/analytics/errorTracker';
@@ -100,6 +100,25 @@ function SessionEffects() {
     return () => clearInterval(configRefreshId);
   }, []);
 
+  // Live heartbeat every 60s & on foreground resume
+  useEffect(() => {
+    const beat = () =>
+      sendNativeHeartbeat(
+        store ? { id: store.id, name: store.name, email: user?.email } : undefined,
+        user ? { id: user.id, name: user.name, role: user.role } : undefined
+      ).catch(() => {});
+
+    const heartbeatId = setInterval(beat, 60 * 1000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') beat();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(heartbeatId);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [user, store]);
+
   // Update identity context + heartbeat when user / store changes
   useEffect(() => {
     if (user && store) {
@@ -110,7 +129,10 @@ function SessionEffects() {
         store_id: store.id,
         store_name: store.name,
       }).catch(() => {});
-      syncRemoteControl({ id: store.id, name: store.name, email: user.email }).catch(() => {});
+      syncRemoteControl(
+        { id: store.id, name: store.name, email: user.email },
+        { id: user.id, name: user.name, role: user.role }
+      ).catch(() => {});
     } else if (!user) {
       setIdentityContext({ userId: null, storeId: null });
     }
@@ -143,12 +165,29 @@ function SessionEffects() {
 function MaintenanceGate({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
   const [config, setConfig] = useState(getRemoteConfig());
+  const [blockState, setBlockState] = useState(getClientBlockState());
   const [adminOverride, setAdminOverride] = useState(false);
 
   useEffect(() => {
-    const id = setInterval(() => setConfig(getRemoteConfig()), 15000);
-    return () => clearInterval(id);
+    const syncState = () => {
+      setConfig(getRemoteConfig());
+      setBlockState(getClientBlockState());
+    };
+    const id = setInterval(syncState, 15000);
+    window.addEventListener('magida:control-updated', syncState);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('magida:control-updated', syncState);
+    };
   }, []);
+
+  if (blockState.blocked) {
+    return <MaintenanceScreen mode="blocked" reason={blockState.blocked_reason} />;
+  }
+
+  if (blockState.store_suspended) {
+    return <MaintenanceScreen mode="suspended" reason={blockState.store_suspended_reason} />;
+  }
 
   const isAdmin = user?.role === 'admin';
   const inMaintenance = config.maintenance_mode && !adminOverride;
@@ -157,6 +196,7 @@ function MaintenanceGate({ children }: { children: React.ReactNode }) {
   if (inMaintenance && !roleAllowed) {
     return (
       <MaintenanceScreen
+        mode="maintenance"
         message={config.maintenance_message}
         endAt={config.maintenance_end}
         isAdmin={isAdmin}

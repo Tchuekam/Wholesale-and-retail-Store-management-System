@@ -6,6 +6,7 @@
 // resolved per request from the address saved on the device. See lib/serverUrl.ts.
 import { getApiBase } from './serverUrl';
 import { getDeviceToken } from './devicePairing';
+import { getInstallId } from './identity';
 
 /** Requests must fail fast — a till waiting on a hung socket looks broken. */
 const DEFAULT_TIMEOUT = 15_000;
@@ -126,6 +127,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   const { timeout = DEFAULT_TIMEOUT, noRetry, ...init } = options;
   const token = getToken();
   const deviceId = getHeaderDeviceId();
+  const installId = getInstallId();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   const _startMs = Date.now();
@@ -139,6 +141,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(deviceId ? { 'x-device-id': deviceId } : {}),
+        ...(installId ? { 'x-install-id': installId } : {}),
         ...(init.headers || {}),
       },
     });

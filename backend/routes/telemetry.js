@@ -1,20 +1,128 @@
 /**
- * MAGIDA — Backend Telemetry Routes
+ * MAGIDA — Backend Telemetry & Remote Control Routes
  *
  * Routes:
- *   POST /api/telemetry/errors   — receive error reports from devices (rate-limited)
- *   POST /api/telemetry/heartbeat — device heartbeat (rate-limited)
- *   GET  /api/telemetry/fleet    — admin: store device fleet overview
- *   GET  /api/telemetry/errors/summary — admin: store error statistics
+ *   POST /api/telemetry/errors              — receive error reports from devices (rate-limited)
+ *   POST /api/telemetry/heartbeat           — Web/Mobile/Till live heartbeat + control delivery
+ *   GET  /api/telemetry/config              — fetch remote config, app control & active broadcasts
+ *   POST /api/telemetry/broadcasts/:id/event — record broadcast impression or click
+ *   GET  /api/telemetry/fleet               — admin: store device fleet overview
+ *   GET  /api/telemetry/errors/summary      — admin: store error statistics
  */
 
 const express = require('express');
 const pool = require('../db');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { telemetryRateLimiter } = require('../middleware/rateLimit');
-const { wrapRouter } = require('../middleware/asyncHandler');
+const { wrapRouter, parsePositiveInt } = require('../middleware/asyncHandler');
 
 const router = express.Router();
+
+const DEFAULT_REMOTE_CONFIG = {
+  maintenance_mode: false,
+  maintenance_message: 'MAGIDA est en maintenance. Vos données locales sont en sécurité.',
+  maintenance_start: null,
+  maintenance_end: null,
+  maintenance_allowed_roles: ['admin'],
+  force_update_min_version: null,
+  web_bundle_channel: 'production',
+  disable_copilot: false,
+  disable_loyalty: false,
+  sync_interval_ms: 30000,
+  api_timeout_ms: 15000,
+  max_offline_days: 30,
+  heartbeat_interval_ms: 60000,
+  allow_new_registrations: true,
+};
+
+const DEFAULT_APP_CONTROL = {
+  mode: 'free',
+  allow_offline_days: 30,
+  paywall_title: 'Upgrade to Magida Pro',
+  paywall_message: 'Keep selling seamlessly with unlimited cloud sync and advanced intelligence.',
+  paywall_url: 'https://tchuekam.com',
+  features: {
+    ai_copilot: true,
+    multi_till_sync: true,
+    cloud_backup: true,
+    unlimited_products: true,
+    unlimited_sales: true,
+    visual_counter: true,
+    loyalty: true,
+  },
+};
+
+function normalizePlatform(raw) {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'android_native' || val === 'mobile_web' || val === 'desktop_web') return val;
+  if (val === 'android' || val === 'mobile') return 'android_native';
+  return 'desktop_web';
+}
+
+function getPlatformBucket(platform) {
+  return normalizePlatform(platform) === 'android_native' ? 'mobile' : 'web';
+}
+
+function getClientIp(req) {
+  return (
+    req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
+    req.headers['x-real-ip'] ||
+    req.ip ||
+    req.socket?.remoteAddress ||
+    null
+  );
+}
+
+async function loadPlatformControls({ storeId = null, platform = 'desktop_web' } = {}) {
+  let remoteConfig = { ...DEFAULT_REMOTE_CONFIG };
+  let appControl = { ...DEFAULT_APP_CONTROL, features: { ...DEFAULT_APP_CONTROL.features } };
+  let broadcasts = [];
+
+  try {
+    const cfgRes = await pool.query(
+      `SELECT key, value FROM platform_config WHERE key IN ('remote_config', 'app_control')`
+    );
+    for (const row of cfgRes.rows) {
+      if (row.key === 'remote_config' && row.value && typeof row.value === 'object') {
+        remoteConfig = { ...DEFAULT_REMOTE_CONFIG, ...row.value };
+      } else if (row.key === 'app_control' && row.value && typeof row.value === 'object') {
+        appControl = {
+          ...DEFAULT_APP_CONTROL,
+          ...row.value,
+          features: { ...DEFAULT_APP_CONTROL.features, ...(row.value.features || {}) },
+        };
+      }
+    }
+  } catch (err) {
+    if (err?.code !== '42P01') {
+      console.error('[telemetry] Failed to load platform_config:', err.message);
+    }
+  }
+
+  try {
+    const bucket = getPlatformBucket(platform);
+    const bcRes = await pool.query(
+      `SELECT id, title, message, badge, type, target_platform, target_store_id,
+              cta_label, cta_url, start_at, expires_at
+       FROM platform_broadcasts
+       WHERE is_active = true
+         AND start_at <= now()
+         AND expires_at >= now()
+         AND (target_platform = 'all' OR target_platform = $1)
+         AND (target_store_id IS NULL OR ($2::int IS NOT NULL AND target_store_id = $2::int))
+       ORDER BY created_at DESC
+       LIMIT 10`,
+      [bucket, storeId]
+    );
+    broadcasts = bcRes.rows;
+  } catch (err) {
+    if (err?.code !== '42P01') {
+      console.error('[telemetry] Failed to load platform_broadcasts:', err.message);
+    }
+  }
+
+  return { remote_config: remoteConfig, app_control: appControl, broadcasts };
+}
 
 // POST /api/telemetry/errors — receive device error reports
 router.post('/errors', telemetryRateLimiter, async (req, res) => {
@@ -75,35 +183,242 @@ router.post('/errors', telemetryRateLimiter, async (req, res) => {
   res.json({ ok: true });
 });
 
-// POST /api/telemetry/heartbeat — device heartbeat with health metrics
+// POST /api/telemetry/heartbeat — Web, Mobile APK & Till heartbeat with live control delivery
 router.post('/heartbeat', telemetryRateLimiter, async (req, res) => {
-  const { install_id, device_id, app_version } = req.body;
+  const {
+    install_id,
+    device_id,
+    session_id,
+    store_id,
+    user_id,
+    user_name,
+    user_role,
+    platform,
+    app_version,
+    commit_hash,
+    screen,
+    language,
+    timezone,
+    screen_resolution,
+    online,
+    pending_sync_count,
+    error_count_24h,
+    health_score,
+  } = req.body || {};
 
   if (!install_id) {
     return res.status(400).json({ error: 'install_id required' });
   }
 
-  if (device_id) {
+  const cleanInstallId = String(install_id).trim().slice(0, 128);
+  const parsedStoreId = parsePositiveInt(store_id);
+  const parsedUserId = parsePositiveInt(user_id);
+  const cleanPlatform = normalizePlatform(platform);
+  const cleanDeviceId = device_id ? String(device_id).trim().slice(0, 128) : null;
+  const cleanAppVersion = app_version ? String(app_version).trim().slice(0, 30) : null;
+  const clientIp = getClientIp(req);
+  const userAgent = req.headers['user-agent'] ? String(req.headers['user-agent']).slice(0, 500) : null;
+
+  const parsedPending = Number.isFinite(Number(pending_sync_count))
+    ? Math.max(0, Math.min(100000, Math.round(Number(pending_sync_count))))
+    : 0;
+  const parsedErrors = Number.isFinite(Number(error_count_24h))
+    ? Math.max(0, Math.min(100000, Math.round(Number(error_count_24h))))
+    : 0;
+  const parsedHealth = Number.isFinite(Number(health_score))
+    ? Math.max(0, Math.min(100, Math.round(Number(health_score))))
+    : 100;
+
+  if (cleanDeviceId) {
     await pool
       .query(
         `UPDATE devices
          SET last_seen_at = now(),
              app_version = COALESCE($1, app_version),
-             install_id = COALESCE($2, install_id)
-         WHERE device_id = $3 AND status = 'active'`,
-        [
-          app_version ? String(app_version).slice(0, 20) : null,
-          String(install_id).slice(0, 64),
-          String(device_id).slice(0, 128),
-        ]
+             install_id = COALESCE($2, install_id),
+             ip_address = COALESCE($3, ip_address)
+         WHERE device_id = $4 AND status = 'active'`,
+        [cleanAppVersion, cleanInstallId, clientIp ? String(clientIp).slice(0, 80) : null, cleanDeviceId]
       )
       .catch(() => {});
   }
 
+  let blocked = false;
+  let blockedReason = null;
+  let effectiveStoreId = parsedStoreId;
+
+  try {
+    const upsertRes = await pool.query(
+      `INSERT INTO client_sessions (
+         install_id, device_id, session_id, store_id, user_id, user_name, user_role,
+         platform, app_version, commit_hash, current_screen, language, timezone,
+         screen_resolution, user_agent, ip_address, online, pending_sync_count,
+         error_count_24h, health_score, first_seen_at, last_seen_at
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,now(),now())
+       ON CONFLICT (install_id) DO UPDATE SET
+         device_id = COALESCE(EXCLUDED.device_id, client_sessions.device_id),
+         session_id = COALESCE(EXCLUDED.session_id, client_sessions.session_id),
+         store_id = COALESCE(EXCLUDED.store_id, client_sessions.store_id),
+         user_id = COALESCE(EXCLUDED.user_id, client_sessions.user_id),
+         user_name = COALESCE(EXCLUDED.user_name, client_sessions.user_name),
+         user_role = COALESCE(EXCLUDED.user_role, client_sessions.user_role),
+         platform = EXCLUDED.platform,
+         app_version = COALESCE(EXCLUDED.app_version, client_sessions.app_version),
+         commit_hash = COALESCE(EXCLUDED.commit_hash, client_sessions.commit_hash),
+         current_screen = COALESCE(EXCLUDED.current_screen, client_sessions.current_screen),
+         language = COALESCE(EXCLUDED.language, client_sessions.language),
+         timezone = COALESCE(EXCLUDED.timezone, client_sessions.timezone),
+         screen_resolution = COALESCE(EXCLUDED.screen_resolution, client_sessions.screen_resolution),
+         user_agent = COALESCE(EXCLUDED.user_agent, client_sessions.user_agent),
+         ip_address = COALESCE(EXCLUDED.ip_address, client_sessions.ip_address),
+         online = EXCLUDED.online,
+         pending_sync_count = EXCLUDED.pending_sync_count,
+         error_count_24h = EXCLUDED.error_count_24h,
+         health_score = EXCLUDED.health_score,
+         last_seen_at = now()
+       RETURNING blocked, blocked_reason, store_id`,
+      [
+        cleanInstallId,
+        cleanDeviceId,
+        session_id ? String(session_id).slice(0, 128) : null,
+        parsedStoreId,
+        parsedUserId,
+        user_name ? String(user_name).slice(0, 120) : null,
+        user_role ? String(user_role).slice(0, 40) : null,
+        cleanPlatform,
+        cleanAppVersion,
+        commit_hash ? String(commit_hash).slice(0, 40) : null,
+        screen ? String(screen).slice(0, 100) : null,
+        language ? String(language).slice(0, 20) : null,
+        timezone ? String(timezone).slice(0, 60) : null,
+        screen_resolution ? String(screen_resolution).slice(0, 40) : null,
+        userAgent,
+        clientIp ? String(clientIp).slice(0, 80) : null,
+        online !== false,
+        parsedPending,
+        parsedErrors,
+        parsedHealth,
+      ]
+    );
+
+    if (upsertRes.rows[0]) {
+      blocked = Boolean(upsertRes.rows[0].blocked);
+      blockedReason = upsertRes.rows[0].blocked_reason || null;
+      if (!effectiveStoreId && upsertRes.rows[0].store_id) {
+        effectiveStoreId = upsertRes.rows[0].store_id;
+      }
+    }
+  } catch (err) {
+    // Graceful compatibility if DB has not migrated client_sessions yet
+    if (err?.code !== '42P01') {
+      console.error('[telemetry] Heartbeat upsert error:', err.message);
+    }
+  }
+
+  let storeSuspended = false;
+  let storeSuspendedReason = null;
+  if (effectiveStoreId) {
+    try {
+      const storeRes = await pool.query('SELECT status, suspended_reason FROM stores WHERE id = $1 LIMIT 1', [
+        effectiveStoreId,
+      ]);
+      if (storeRes.rows[0]?.status === 'suspended') {
+        storeSuspended = true;
+        storeSuspendedReason = storeRes.rows[0].suspended_reason || null;
+      }
+    } catch (err) {
+      if (err?.code !== '42703') {
+        console.error('[telemetry] Store suspension lookup error:', err.message);
+      }
+    }
+  }
+
+  const controls = await loadPlatformControls({ storeId: effectiveStoreId, platform: cleanPlatform });
+
   res.json({
     ok: true,
     server_time: new Date().toISOString(),
+    control: {
+      blocked,
+      blocked_reason: blockedReason,
+      store_suspended: storeSuspended,
+      store_suspended_reason: storeSuspendedReason,
+      ...controls,
+    },
   });
+});
+
+// GET /api/telemetry/config — fetch remote config, app control & broadcasts natively
+router.get('/config', telemetryRateLimiter, async (req, res) => {
+  const storeId = parsePositiveInt(req.query.store_id);
+  const platform = normalizePlatform(req.query.platform);
+  const installId = typeof req.query.install_id === 'string' ? req.query.install_id.trim().slice(0, 128) : null;
+
+  let clientBlocked = false;
+  let clientBlockedReason = null;
+  if (installId) {
+    try {
+      const cRes = await pool.query(
+        'SELECT blocked, blocked_reason FROM client_sessions WHERE install_id = $1 LIMIT 1',
+        [installId]
+      );
+      if (cRes.rows[0]?.blocked) {
+        clientBlocked = true;
+        clientBlockedReason = cRes.rows[0].blocked_reason || null;
+      }
+    } catch (err) {
+      if (err?.code !== '42P01') {
+        console.error('[telemetry] Client block check error:', err.message);
+      }
+    }
+  }
+
+  let storeSuspended = false;
+  let storeSuspendedReason = null;
+  if (storeId) {
+    try {
+      const sRes = await pool.query('SELECT status, suspended_reason FROM stores WHERE id = $1 LIMIT 1', [storeId]);
+      if (sRes.rows[0]?.status === 'suspended') {
+        storeSuspended = true;
+        storeSuspendedReason = sRes.rows[0].suspended_reason || null;
+      }
+    } catch (err) {
+      if (err?.code !== '42703') {
+        console.error('[telemetry] Store status check error:', err.message);
+      }
+    }
+  }
+
+  const controls = await loadPlatformControls({ storeId, platform });
+
+  res.json({
+    ...controls,
+    client_blocked: clientBlocked,
+    client_blocked_reason: clientBlockedReason,
+    store_suspended: storeSuspended,
+    store_suspended_reason: storeSuspendedReason,
+    server_time: new Date().toISOString(),
+  });
+});
+
+// POST /api/telemetry/broadcasts/:id/event — record impression or click on a broadcast
+router.post('/broadcasts/:id/event', telemetryRateLimiter, async (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid broadcast ID' });
+
+  const type = req.body?.type === 'click' ? 'click' : 'impression';
+  const column = type === 'click' ? 'clicks_count' : 'impressions_count';
+
+  try {
+    await pool.query(`UPDATE platform_broadcasts SET ${column} = ${column} + 1 WHERE id = $1`, [id]);
+  } catch (err) {
+    if (err?.code !== '42P01') {
+      console.error('[telemetry] Broadcast metric error:', err.message);
+    }
+  }
+
+  res.json({ ok: true });
 });
 
 // GET /api/telemetry/fleet — admin: store-scoped device fleet overview

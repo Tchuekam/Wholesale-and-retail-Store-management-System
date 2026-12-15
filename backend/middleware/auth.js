@@ -92,9 +92,35 @@ function signUserToken(payload, { tokenVersion = 1, expiresIn = '30d' } = {}) {
 }
 
 /**
+ * Check whether a store has been suspended by the platform owner.
+ * Gracefully skips if the `status` column does not exist yet on an unmigrated DB.
+ */
+async function checkStoreActive(db, storeId) {
+  if (!storeId) return { ok: true };
+  try {
+    const res = await db.query('SELECT status, suspended_reason FROM stores WHERE id = $1 LIMIT 1', [storeId]);
+    const store = res.rows[0];
+    if (store && store.status === 'suspended') {
+      return {
+        ok: false,
+        status: 403,
+        error: store.suspended_reason
+          ? `Store access suspended: ${store.suspended_reason}`
+          : 'Store access has been suspended by platform administrator',
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    // 42703 = undefined_column (pre-migration legacy DB)
+    if (err?.code === '42703') return { ok: true };
+    throw err;
+  }
+}
+
+/**
  * Verify a bearer token against cryptographic signature AND authoritative
  * database state (revocation list, token_version, active status, live role,
- * and paired device token hash).
+ * paired device token hash, and store suspension status).
  */
 async function verifyAccessToken(token, db = pool) {
   let payload;
@@ -131,6 +157,8 @@ async function verifyAccessToken(token, db = pool) {
           return { ok: false, status: 401, error: 'Device token has been superseded. Please re-pair.' };
         }
       }
+      const storeCheck = await checkStoreActive(db, dev.store_id);
+      if (!storeCheck.ok) return storeCheck;
       return {
         ok: true,
         device: payload,
@@ -175,6 +203,9 @@ async function verifyAccessToken(token, db = pool) {
     if (payload.tv !== undefined && Number(payload.tv) !== Number(dbUser.token_version)) {
       return { ok: false, status: 401, error: 'Session has been revoked. Please sign in again.' };
     }
+
+    const storeCheck = await checkStoreActive(db, dbUser.store_id);
+    if (!storeCheck.ok) return storeCheck;
 
     // Hydrate req.user from authoritative DB state so role downgrades or
     // discount-limit changes take effect immediately on the next request.
@@ -233,6 +264,28 @@ async function requireAuth(req, res, next) {
     } catch (devErr) {
       console.error('[auth] Header device check error:', devErr);
       return res.status(500).json({ error: 'Security verification failed' });
+    }
+  }
+
+  // Check Web/Mobile install_id header if supplied (fail-closed if blocked by platform owner)
+  const installId = req.headers['x-install-id'];
+  if (typeof installId === 'string' && installId.trim()) {
+    try {
+      const c = await pool.query('SELECT blocked, blocked_reason FROM client_sessions WHERE install_id = $1 LIMIT 1', [
+        installId.trim().slice(0, 128),
+      ]);
+      if (c.rows[0] && c.rows[0].blocked === true) {
+        return res.status(403).json({
+          error: c.rows[0].blocked_reason || 'This device has been blocked by platform administrator',
+          code: 'CLIENT_BLOCKED',
+        });
+      }
+    } catch (clientErr) {
+      // 42P01 = undefined_table (pre-migration legacy DB)
+      if (clientErr?.code !== '42P01') {
+        console.error('[auth] Install check error:', clientErr);
+        return res.status(500).json({ error: 'Security verification failed' });
+      }
     }
   }
 
