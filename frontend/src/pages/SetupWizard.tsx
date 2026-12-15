@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { api, setToken, shouldFallBackOffline } from '../lib/api';
 import { useAuth, type AuthUser, type StoreProfile } from '../lib/auth';
-import { setupOfflineStoreAndUsers } from '../lib/offlineAuth';
+import { setupOfflineStoreAndUsers, rememberCredential } from '../lib/offlineAuth';
 import { setAdminPin, validatePin, type PinRejection } from '../lib/adminPin';
 import { CanvasField } from '../components/ui/Surface';
 import { LanguageToggle } from '../components/LanguageCard';
@@ -213,6 +213,27 @@ export default function SetupWizard() {
           .post<{ ok?: boolean; token?: string }>('/auth/pin', { pin: adminPin.trim() })
           .catch(() => null);
         if (pinRes?.token) setToken(pinRes.token);
+
+        // Cache offline PIN verifier immediately so the owner cannot be locked
+        // out even if setup completes offline or closes before step 3.
+        const resolvedEmail = ownerEmail.trim().toLowerCase() || 'admin@store.local';
+        const resolvedToken = pinRes?.token || localStorage.getItem('auth_token') || '';
+        await rememberCredential(
+          resolvedEmail,
+          adminPin.trim(),
+          resolvedToken,
+          {
+            id: 1,
+            store_id: 1,
+            role: 'admin',
+            name: ownerName.trim() || 'Store Owner',
+            email: resolvedEmail,
+            max_discount_percent: 100,
+            has_pin: true,
+            has_password: false,
+          },
+          true
+        ).catch(() => {});
       } finally {
         setLoading(false);
       }

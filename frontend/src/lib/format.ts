@@ -82,6 +82,23 @@ export function formatFullDateTime(iso: string): string {
 }
 
 /**
+ * Calendar date `YYYY-MM-DD` in local wall-clock time (NEVER UTC `.toISOString().slice(0, 10)`),
+ * preventing midnight boundary shifts in Africa/Douala (UTC+1) and other non-UTC zones.
+ */
+export function localIsoDate(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function daysAgoLocalIso(days: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() - days);
+  return localIsoDate(d);
+}
+
+/**
  * Parse a calendar date without letting the timezone move it.
  * `new Date('2026-06-01')` is UTC midnight, which renders as 31 May anywhere
  * behind UTC — wrong for a value that was never a moment in time to begin with.

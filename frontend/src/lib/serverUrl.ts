@@ -136,13 +136,17 @@ export function needsServerUrl(): boolean {
   return isNativeApp() && !getSavedServerUrl() && !BUILD_DEFAULT;
 }
 
-/** Does a server actually answer at this address? Used by "Test connection". */
+/** Does a real Magida Hub actually answer at this address? Used by "Test connection". */
 export async function testServerUrl(base: string, timeoutMs = 8000): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${base}/health`, { method: 'GET', signal: controller.signal, cache: 'no-store' });
-    return res.ok;
+    if (!res.ok) return false;
+    const ct = res.headers.get('content-type') || '';
+    if (!/\bapplication\/json\b/i.test(ct)) return false;
+    const body = await res.json().catch(() => null);
+    return Boolean(body && body.ok === true);
   } catch {
     return false;
   } finally {

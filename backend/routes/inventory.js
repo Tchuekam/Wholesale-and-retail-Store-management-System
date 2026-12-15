@@ -56,7 +56,11 @@ router.get('/movements', requireAuth, requireManager, async (req, res) => {
 
 // POST /api/inventory/adjust — damage, loss, returns and manual corrections
 router.post('/adjust', requireAuth, requireManager, async (req, res) => {
-  const { product_id, type, quantity, note } = req.body;
+  const { product_id, type, quantity, note, local_id } = req.body;
+  const idempotencyKey =
+    (typeof local_id === 'string' && local_id.trim()) ||
+    (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) ||
+    null;
   const parsedProductId = parsePositiveInt(product_id);
   if (!parsedProductId) return res.status(400).json({ error: 'Valid product required' });
   if (!ADJUSTMENT_TYPES.includes(type)) {
@@ -79,6 +83,7 @@ router.post('/adjust', requireAuth, requireManager, async (req, res) => {
       quantity: delta,
       note: note ? String(note).trim() : null,
       userId: req.user.id,
+      localId: idempotencyKey,
     });
     await client.query('COMMIT');
     res.json(product);

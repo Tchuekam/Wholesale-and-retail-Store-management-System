@@ -14,6 +14,7 @@
 
 import { track } from '../telemetry';
 import { MagidaEvent } from './events';
+import { CLOUD_TELEMETRY_DISABLED, SUPABASE_URL, SUPABASE_ANON_KEY, fetchCloud } from '../cloudConfig';
 
 export interface RemoteConfig {
   // Sync & connectivity
@@ -162,14 +163,15 @@ export async function syncRemoteConfig(): Promise<void> {
   // Use cache if still fresh
   if (Date.now() - _lastFetchAt < CACHE_TTL_MS) return;
 
-  try {
-    const res = await fetch('https://fzoiiusuqvjhwivstbyb.supabase.co/rest/v1/remote_configs?select=config_key,config_value', {
-      method: 'GET',
-      headers: {
-        apikey: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6b2lpdXN1cXZqaHdpdnN0YnliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDUxOTA0OTgsImV4cCI6MjA2MDc2NjQ5OH0.Xg6qzJPFfgENTBfnMi1K9wJOTHvCKcP88KMq5rfH6sQ',
-        Authorization: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6b2lpdXN1cXZqaHdpdnN0YnliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDUxOTA0OTgsImV4cCI6MjA2MDc2NjQ5OH0.Xg6qzJPFfgENTBfnMi1K9wJOTHvCKcP88KMq5rfH6sQ',
-      },
-    });
+  if (!CLOUD_TELEMETRY_DISABLED && (typeof navigator === 'undefined' || navigator.onLine)) {
+    try {
+      const res = await fetchCloud(`${SUPABASE_URL}/rest/v1/remote_configs?select=config_key,config_value`, {
+        method: 'GET',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        },
+      });
 
     if (res.ok) {
       const data = await res.json();
@@ -203,7 +205,8 @@ export async function syncRemoteConfig(): Promise<void> {
         return;
       }
     }
-  } catch {}
+    } catch {}
+  }
 
   // Fallback: try localStorage cache
   try {

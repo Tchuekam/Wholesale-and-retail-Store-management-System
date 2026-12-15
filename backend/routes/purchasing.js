@@ -73,34 +73,39 @@ router.put('/suppliers/:id', requireAuth, requireManager, async (req, res) => {
   const name = text(req.body?.name, 120);
   if (hasName && !name) return res.status(400).json({ error: 'Supplier name cannot be empty' });
 
-  const { rows } = await pool.query(
-    `UPDATE suppliers SET
-       name = CASE WHEN $1::boolean THEN $2 ELSE name END,
-       phone = CASE WHEN $3::boolean THEN $4 ELSE phone END,
-       email = CASE WHEN $5::boolean THEN $6 ELSE email END,
-       address = CASE WHEN $7::boolean THEN $8 ELSE address END,
-       notes = CASE WHEN $9::boolean THEN $10 ELSE notes END,
-       lead_time_days = CASE WHEN $11::boolean THEN $12 ELSE lead_time_days END
-     WHERE id = $13 AND store_id = $14 RETURNING *`,
-    [
-      hasName,
-      name,
-      hasPhone,
-      text(req.body?.phone, 40),
-      hasEmail,
-      text(req.body?.email, 120),
-      hasAddress,
-      text(req.body?.address, 240),
-      hasNotes,
-      text(req.body?.notes, 500),
-      hasLeadTime,
-      Math.max(0, Math.min(num(req.body?.lead_time_days, 3), 365)),
-      supId,
-      req.user.store_id,
-    ]
-  );
-  if (!rows[0]) return res.status(404).json({ error: 'Supplier not found' });
-  res.json(rows[0]);
+  try {
+    const { rows } = await pool.query(
+      `UPDATE suppliers SET
+         name = CASE WHEN $1::boolean THEN $2 ELSE name END,
+         phone = CASE WHEN $3::boolean THEN $4 ELSE phone END,
+         email = CASE WHEN $5::boolean THEN $6 ELSE email END,
+         address = CASE WHEN $7::boolean THEN $8 ELSE address END,
+         notes = CASE WHEN $9::boolean THEN $10 ELSE notes END,
+         lead_time_days = CASE WHEN $11::boolean THEN $12 ELSE lead_time_days END
+       WHERE id = $13 AND store_id = $14 RETURNING *`,
+      [
+        hasName,
+        name,
+        hasPhone,
+        text(req.body?.phone, 40),
+        hasEmail,
+        text(req.body?.email, 120),
+        hasAddress,
+        text(req.body?.address, 240),
+        hasNotes,
+        text(req.body?.notes, 500),
+        hasLeadTime,
+        Math.max(0, Math.min(num(req.body?.lead_time_days, 3), 365)),
+        supId,
+        req.user.store_id,
+      ]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'Supplier not found' });
+    res.json(rows[0]);
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ error: 'A supplier with that name already exists' });
+    throw err;
+  }
 });
 
 /** Soft delete: purchase history must keep pointing at a supplier that existed. */
@@ -198,7 +203,7 @@ router.get('/analysis', requireAuth, requireManager, async (req, res) => {
 // ===========================================================================
 
 router.get('/orders', requireAuth, requireManager, async (req, res) => {
-  const limit = Math.min(num(req.query.limit, 50), 200);
+  const limit = Math.max(1, Math.min(Math.floor(num(req.query.limit, 50)), 200));
   const filters = ['po.store_id = $1'];
   const params = [req.user.store_id];
   if (req.query.status) {
@@ -418,6 +423,9 @@ router.post('/orders/:id/receive', requireAuth, requireManager, async (req, res)
         `UPDATE purchase_order_items SET quantity_received = quantity_received + $1 WHERE id = $2`,
         [receiving, item.id]
       );
+      // Track updated quantity_received in memory so duplicate item_id rows in
+      // a single receive request can never over-receive beyond quantity_ordered.
+      item.quantity_received = Number(item.quantity_received) + receiving;
       applied.push({ item_id: item.id, received: receiving });
     }
 

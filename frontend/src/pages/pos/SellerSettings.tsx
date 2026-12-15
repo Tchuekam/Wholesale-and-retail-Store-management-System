@@ -37,6 +37,7 @@ export default function SellerSettings() {
   const [uploadingProductId, setUploadingProductId] = useState<number | null>(null);
 
   async function handleSaveAvatar(newUrl: string | null) {
+    const previousAvatar = avatarUrl;
     setAvatarUrl(newUrl);
     setSavingAvatar(true);
     try {
@@ -44,6 +45,7 @@ export default function SellerSettings() {
       await refreshStore();
       toast.success('Photo de profil mise à jour avec succès!');
     } catch (err: any) {
+      setAvatarUrl(previousAvatar);
       toast.error(err.message || 'Erreur lors de la mise à jour de la photo.');
     } finally {
       setSavingAvatar(false);
@@ -110,10 +112,9 @@ export default function SellerSettings() {
     if (!dataUrl) return;
     setUploadingProductId(product.id);
     try {
-      // Update local IndexedDB product
-      await db.products.update(product.id, { image_url: dataUrl });
-      // Sync with server if online
+      // Persist to server first so a 403/400/offline failure never leaves Dexie out of sync
       await api.patch(`/products/${product.id}/image`, { image_url: dataUrl });
+      await db.products.update(product.id, { image_url: dataUrl });
       toast.success(`Photo ajoutée pour ${product.name}!`);
     } catch (err: any) {
       toast.error(err.message || 'Erreur lors de l\'ajout de la photo.');

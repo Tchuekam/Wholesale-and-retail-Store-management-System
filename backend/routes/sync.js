@@ -51,18 +51,19 @@ const CUSTOMER_PHONE_MAX = 40;
  * Runs inside the caller's transaction. Never throws: a customer profile is a
  * nicety, and money that changed hands must be recorded even if this fails.
  */
-async function linkCustomer(client, { storeId, saleId, name, phone, total, store }) {
+async function linkCustomer(client, { storeId, saleId, name, phone, total, store, saleCreatedAt }) {
   if (!phone) return null;
+  const purchaseTime = saleCreatedAt || new Date().toISOString();
   try {
     // ON CONFLICT makes this safe against two tills syncing the same new
     // customer at the same moment.
     const upsert = await client.query(
       `INSERT INTO customers (store_id, name, phone, first_purchase_at, last_purchase_at)
-       VALUES ($1,$2,$3,now(),now())
+       VALUES ($1,$2,$3,$4::timestamptz,$4::timestamptz)
        ON CONFLICT (store_id, phone) WHERE phone IS NOT NULL AND phone <> ''
        DO UPDATE SET name = COALESCE(EXCLUDED.name, customers.name)
        RETURNING id`,
-      [storeId, name, phone]
+      [storeId, name, phone, purchaseTime]
     );
     const customerId = upsert.rows[0].id;
 
@@ -70,10 +71,10 @@ async function linkCustomer(client, { storeId, saleId, name, phone, total, store
       `UPDATE customers
        SET total_spent = total_spent + $1,
            visit_count = visit_count + 1,
-           last_purchase_at = GREATEST(COALESCE(last_purchase_at, now()), now()),
-           first_purchase_at = COALESCE(first_purchase_at, now())
-       WHERE id = $2`,
-      [total, customerId]
+           last_purchase_at = GREATEST(COALESCE(last_purchase_at, $2::timestamptz), $2::timestamptz),
+           first_purchase_at = LEAST(COALESCE(first_purchase_at, $2::timestamptz), $2::timestamptz)
+       WHERE id = $3`,
+      [total, purchaseTime, customerId]
     );
     await client.query('UPDATE sales SET customer_id = $1 WHERE id = $2', [customerId, saleId]);
 
@@ -140,7 +141,7 @@ router.post('/sales', requireAuth, async (req, res) => {
     for (const sale of sales) {
       try {
         if (!sale?.local_id) {
-          results.push({ local_id: sale?.local_id ?? null, status: 'error', error: 'Missing local_id' });
+          results.push({ local_id: sale?.local_id ?? null, status: 'error', permanent: true, error: 'Missing local_id' });
           continue;
         }
 
@@ -164,7 +165,7 @@ router.post('/sales', requireAuth, async (req, res) => {
         const rawItems = (sale.items || []).filter((i) => i && i.product_name);
         if (rawItems.length === 0) {
           await client.query('ROLLBACK');
-          results.push({ local_id: sale.local_id, status: 'error', error: 'Sale has no items' });
+          results.push({ local_id: sale.local_id, status: 'error', permanent: true, error: 'Sale has no items' });
           continue;
         }
 
@@ -175,7 +176,8 @@ router.post('/sales', requireAuth, async (req, res) => {
           if (qty <= 0) continue;
           const uPrice = clampMoney(raw.unit_price, 0);
           const cPrice = clampMoney(raw.cost_price, 0);
-          const sub = clampMoney(raw.subtotal, uPrice * qty);
+          const computedSub = Math.round(uPrice * qty * 100) / 100;
+          const sub = uPrice > 0 ? clampMoney(computedSub, 0) : clampMoney(raw.subtotal, 0);
           items.push({
             ...raw,
             quantity: qty,
@@ -187,7 +189,7 @@ router.post('/sales', requireAuth, async (req, res) => {
 
         if (items.length === 0) {
           await client.query('ROLLBACK');
-          results.push({ local_id: sale.local_id, status: 'error', error: 'All items had 0 quantity' });
+          results.push({ local_id: sale.local_id, status: 'error', permanent: true, error: 'All items had 0 quantity' });
           continue;
         }
 
@@ -222,23 +224,32 @@ router.post('/sales', requireAuth, async (req, res) => {
           });
         }
 
-        const lineTotal = items.reduce((sum, i) => sum + i.subtotal, 0);
-        const subtotal = clampMoney(sale.subtotal, lineTotal);
+        const lineTotal = Math.round(items.reduce((sum, i) => sum + i.subtotal, 0) * 100) / 100;
+        const subtotal = lineTotal > 0 ? clampMoney(lineTotal, 0) : clampMoney(sale.subtotal, 0);
         
         // Calculate max authorized discount based on seller permissions
         const maxAuthorizedDiscount = (subtotal * maxAllowedDiscountPct) / 100;
         const requestedDiscount = clampMoney(sale.discount, 0);
         // Cap discount so unauthorized client manipulation cannot bypass permissions
         const discount = Math.min(requestedDiscount, maxAuthorizedDiscount, subtotal);
-        const total = Math.max(0, subtotal - discount);
+        const total = Math.max(0, Math.round((subtotal - discount) * 100) / 100);
         const amountPaid = clampMoney(sale.amount_paid, total);
         const paymentMethod = VALID_PAYMENT_METHODS.includes(sale.payment_method) ? sale.payment_method : 'cash';
+        const paymentReference = text(sale.payment_reference, 120);
+        const paymentVerified = sale.payment_verified === undefined ? true : Boolean(sale.payment_verified);
+
+        // Validate created_at upfront so a malformed client timestamp cannot trigger PG 22007 rollback
+        const parsedCreatedAt = sale.created_at ? new Date(sale.created_at) : new Date();
+        const createdAtIso = Number.isFinite(parsedCreatedAt.getTime())
+          ? parsedCreatedAt.toISOString()
+          : new Date().toISOString();
 
         const saleInsert = await client.query(
           `INSERT INTO sales
              (local_id, store_id, seller_id, subtotal, discount, total, payment_method,
-              amount_paid, status, created_at, receipt_number, device_id, customer_name, customer_phone, synced_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'completed',$9,$10,$11,$12,$13, now())
+              amount_paid, payment_reference, payment_verified, status, created_at,
+              receipt_number, device_id, customer_name, customer_phone, synced_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'completed',$11,$12,$13,$14,$15, now())
            RETURNING id, receipt_number`,
           [
             sale.local_id,
@@ -249,7 +260,9 @@ router.post('/sales', requireAuth, async (req, res) => {
             total,
             paymentMethod,
             amountPaid,
-            sale.created_at || new Date().toISOString(),
+            paymentReference,
+            paymentVerified,
+            createdAtIso,
             sale.receipt_number || null,
             sale.device_id || null,
             text(sale.customer_name, CUSTOMER_NAME_MAX),
@@ -312,6 +325,7 @@ router.post('/sales', requireAuth, async (req, res) => {
           phone: text(sale.customer_phone, CUSTOMER_PHONE_MAX),
           total,
           store: storeSettings,
+          saleCreatedAt: createdAtIso,
         });
 
         await client.query('COMMIT');

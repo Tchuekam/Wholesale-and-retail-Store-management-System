@@ -11,6 +11,7 @@ import {
   FileCheck,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { localIsoDate } from '../../lib/format';
 import { useToast } from '../../components/ui/Toast';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
 
@@ -29,17 +30,22 @@ export default function BackupRestore() {
   const confirm = useConfirm();
 
   const [status, setStatus] = useState<BackupStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
 
   const fetchStatus = async () => {
     setLoading(true);
+    setStatusError(null);
     try {
       const data = await api.get<BackupStatus>('/backup/status');
       setStatus(data);
     } catch (err: any) {
-      toast.error(err?.message || 'Could not load backup status');
+      const msg = err?.message || 'Could not load backup status';
+      setStatus(null);
+      setStatusError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -56,7 +62,7 @@ export default function BackupRestore() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `magida-backup-${data.store_name?.replace(/[^a-z0-9]/gi, '_') || 'store'}-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `magida-backup-${data.store_name?.replace(/[^a-z0-9]/gi, '_') || 'store'}-${localIsoDate()}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -129,10 +135,31 @@ export default function BackupRestore() {
 
         <div className="card p-5 rounded-2xl">
           <span className="text-xs font-semibold text-ink-400">Protection Status</span>
-          <div className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-bold text-base mt-1">
-            <ShieldCheck size={18} />
-            <span>Ready for Export</span>
-          </div>
+          {loading ? (
+            <div className="flex items-center gap-1.5 text-ink-400 font-bold text-base mt-1">
+              <Loader2 size={16} className="animate-spin" />
+              <span>Checking Hub…</span>
+            </div>
+          ) : statusError ? (
+            <div className="flex items-center justify-between gap-2 mt-1">
+              <div className="flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-bold text-sm">
+                <AlertTriangle size={16} />
+                <span>Hub Unreachable</span>
+              </div>
+              <button
+                type="button"
+                onClick={fetchStatus}
+                className="text-xs font-semibold text-royal-600 hover:underline flex items-center gap-1"
+              >
+                <RefreshCw size={12} /> Retry
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-bold text-base mt-1">
+              <ShieldCheck size={18} />
+              <span>Ready for Export</span>
+            </div>
+          )}
         </div>
       </div>
 

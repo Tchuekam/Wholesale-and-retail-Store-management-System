@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Search, X, ReceiptText, ChevronRight, Filter, ChevronLeft } from 'lucide-react';
 import { api } from '../../lib/api';
-import { formatMoney, formatDateTime, formatTime, formatDate, paymentLabel } from '../../lib/format';
+import { formatMoney, formatDateTime, formatTime, formatDate, paymentLabel, localIsoDate, daysAgoLocalIso } from '../../lib/format';
 import { ReceiptModal } from '../../components/Receipt';
 import { SkeletonList } from '../../components/ui/Skeleton';
 import { BlockingSpinner } from '../../components/ui/ConfirmDialog';
@@ -39,10 +39,10 @@ interface Staff {
 const PAGE_SIZE = 25;
 
 function todayISO() {
-  return new Date().toISOString().slice(0, 10);
+  return localIsoDate();
 }
 function daysAgoISO(days: number) {
-  return new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+  return daysAgoLocalIso(days);
 }
 
 export default function SalesHistory() {
@@ -162,7 +162,7 @@ export default function SalesHistory() {
               setQuery(e.target.value);
               setOffset(0);
             }}
-            placeholder="Search receipt number…"
+            placeholder="Search receipt, customer name or phone…"
             className="input pl-9 pr-9"
           />
           {query && (
@@ -219,8 +219,10 @@ export default function SalesHistory() {
           >
             <option value="">All payments</option>
             <option value="cash">Cash</option>
-            <option value="momo">Mobile Money</option>
+            <option value="momo">MTN MoMo</option>
+            <option value="om">Orange Money</option>
             <option value="card">Card</option>
+            <option value="credit">Credit</option>
             <option value="other">Other</option>
           </select>
         </div>

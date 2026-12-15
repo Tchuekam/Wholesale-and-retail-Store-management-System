@@ -4,20 +4,31 @@ import {
   TrendingUp, Receipt, AlertTriangle, RefreshCw, WifiOff, Wallet, Boxes,
   ShoppingBag, ChevronRight, ArrowUpRight, Clock, Sparkles, User, ArrowRight
 } from 'lucide-react';
-import { api } from '../../lib/api';
-import { getOfflineDashboardMetrics } from '../../lib/offlineData';
+import { api, shouldFallBackOffline } from '../../lib/api';
+import { getOfflineDashboardMetrics, getUnsyncedTodaySales } from '../../lib/offlineData';
 import { formatMoney, formatNumber, formatTime, paymentLabel, getLocale } from '../../lib/format';
 import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
 import { MagidaBrain } from '../../components/MagidaBrain';
 import { PromoBanner } from '../../components/PromoBanner';
 import { useT } from '../../lib/i18n';
 
+interface HourlyBucket {
+  slot: number;
+  label: string;
+  revenue: number;
+  sales_count: number;
+}
+
 interface DashboardData {
   today_revenue: number;
   today_sales_count: number;
   today_discount: number;
+  today_gross_profit?: number;
+  today_net_profit?: number;
   today_profit: number;
+  today_expenses?: number;
   today_units_sold: number;
+  hourly_sales?: HourlyBucket[];
   inventory_cost_value: number;
   inventory_retail_value: number;
   product_count: number;
@@ -26,7 +37,8 @@ interface DashboardData {
   by_seller_today: { seller_name: string; sales_count: string; revenue: string }[];
   payment_methods_today: { payment_method: string; sales_count: string; revenue: string }[];
   recent_sales: {
-    id: number;
+    id: number | string;
+    local_id?: string;
     receipt_number: string | null;
     total: string;
     payment_method: string;
@@ -40,6 +52,8 @@ export default function Dashboard() {
   const t = useT();
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [unsyncedMergedCount, setUnsyncedMergedCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -47,42 +61,140 @@ export default function Dashboard() {
     if (isRefresh) setRefreshing(true);
     setError(null);
     try {
-      const res = await api.get<DashboardData>('/reports/dashboard', { timeout: 4000 });
+      const res = await api.get<DashboardData>('/reports/dashboard', { timeout: 6000 });
+      const recentList = Array.isArray(res?.recent_sales) ? res.recent_sales : [];
+      const knownLocalIds = new Set(recentList.map((s) => s.local_id).filter((id): id is string => Boolean(id)));
+      const unsyncedToday = await getUnsyncedTodaySales(knownLocalIds);
+
+      // Merge any unsynced local sales recorded on this device today so totals are
+      // immediately accurate before background sync completes.
+      let extraRevenue = 0;
+      let extraDiscount = 0;
+      let extraCost = 0;
+      let extraUnits = 0;
+      const paymentsMap = new Map<string, { sales_count: number; revenue: number }>();
+      for (const p of Array.isArray(res?.payment_methods_today) ? res.payment_methods_today : []) {
+        paymentsMap.set(p.payment_method, {
+          sales_count: Number(p.sales_count) || 0,
+          revenue: Number(p.revenue) || 0,
+        });
+      }
+      const hourlyMap = new Map<number, HourlyBucket>();
+      for (const h of Array.isArray(res?.hourly_sales) ? res.hourly_sales : []) {
+        hourlyMap.set(h.slot, { ...h });
+      }
+      if (hourlyMap.size === 0) {
+        for (let slot = 0; slot < 12; slot++) {
+          hourlyMap.set(slot, { slot, label: `${String(slot * 2).padStart(2, '0')}h`, revenue: 0, sales_count: 0 });
+        }
+      }
+
+      const mergedRecent = [...recentList];
+      for (const sale of unsyncedToday) {
+        const saleTotal = Number(sale.total) || 0;
+        extraRevenue += saleTotal;
+        extraDiscount += Number(sale.discount) || 0;
+        const method = sale.payment_method || 'cash';
+        const pm = paymentsMap.get(method) || { sales_count: 0, revenue: 0 };
+        pm.sales_count += 1;
+        pm.revenue += saleTotal;
+        paymentsMap.set(method, pm);
+
+        const dt = new Date(sale.created_at);
+        if (Number.isFinite(dt.getTime())) {
+          const slot = Math.max(0, Math.min(11, Math.floor(dt.getHours() / 2)));
+          const bucket = hourlyMap.get(slot);
+          if (bucket) {
+            bucket.revenue += saleTotal;
+            bucket.sales_count += 1;
+          }
+        }
+        for (const item of sale.items || []) {
+          const qty = Number(item.quantity) || 0;
+          extraUnits += qty;
+          extraCost += (Number(item.cost_price) || 0) * qty;
+        }
+        mergedRecent.unshift({
+          id: sale.local_id,
+          local_id: sale.local_id,
+          receipt_number: sale.receipt_number || 'Pending',
+          total: String(sale.total),
+          payment_method: sale.payment_method,
+          created_at: sale.created_at,
+          seller_name: sale.seller_name || 'Seller',
+          item_count: String(sale.items?.length || 1),
+        });
+      }
+
+      const baseNet = res.today_net_profit ?? res.today_profit;
+      const mergedNet = baseNet + (extraRevenue - extraCost);
+
+      setOfflineMode(false);
+      setUnsyncedMergedCount(unsyncedToday.length);
       setData({
         ...res,
+        today_revenue: (Number(res.today_revenue) || 0) + extraRevenue,
+        today_sales_count: (Number(res.today_sales_count) || 0) + unsyncedToday.length,
+        today_discount: (Number(res.today_discount) || 0) + extraDiscount,
+        today_net_profit: mergedNet,
+        today_profit: Math.max(0, mergedNet),
+        today_units_sold: (Number(res.today_units_sold) || 0) + extraUnits,
+        hourly_sales: Array.from(hourlyMap.values()).sort((a, b) => a.slot - b.slot),
         low_stock: Array.isArray(res?.low_stock) ? res.low_stock : [],
         top_products_today: Array.isArray(res?.top_products_today) ? res.top_products_today : [],
-        recent_sales: Array.isArray(res?.recent_sales) ? res.recent_sales : [],
+        recent_sales: mergedRecent.slice(0, 10),
         by_seller_today: Array.isArray(res?.by_seller_today) ? res.by_seller_today : [],
-        payment_methods_today: Array.isArray(res?.payment_methods_today) ? res.payment_methods_today : [],
+        payment_methods_today: Array.from(paymentsMap.entries())
+          .map(([payment_method, info]) => ({
+            payment_method,
+            sales_count: String(info.sales_count),
+            revenue: String(info.revenue),
+          }))
+          .sort((a, b) => Number(b.revenue) - Number(a.revenue)),
       });
-    } catch {
-      // Offline fallback: calculate live metrics directly from local Dexie database
+    } catch (apiErr: any) {
+      // Only fall back to local device IndexedDB when the Hub is genuinely offline/unreachable.
+      // Auth (401/403) or backend 5xx errors must surface clearly instead of masking Hub data with 0 FCFA.
+      if (!shouldFallBackOffline(apiErr)) {
+        setOfflineMode(false);
+        setError(apiErr?.message || 'Could not load the dashboard');
+        return;
+      }
+
       try {
         const off = await getOfflineDashboardMetrics();
+        setOfflineMode(true);
+        setUnsyncedMergedCount(off.pendingSyncCount);
         setData({
           today_revenue: off.todaySalesTotal,
           today_sales_count: off.todaySalesCount,
-          today_discount: 0,
+          today_discount: off.todayDiscountTotal,
+          today_gross_profit: off.todayGrossProfit,
+          today_net_profit: off.todayNetProfit,
           today_profit: off.todayProfit,
-          today_units_sold: (off.topSellingProducts || []).reduce((acc, p) => acc + (p?.quantity || 0), 0),
-          inventory_cost_value: 0,
-          inventory_retail_value: 0,
+          today_expenses: off.todayExpensesTotal,
+          today_units_sold: off.todayUnitsSold,
+          hourly_sales: off.hourlySales,
+          inventory_cost_value: off.inventoryCostValue,
+          inventory_retail_value: off.inventoryRetailValue,
           product_count: off.totalProductsCount,
-          low_stock: [],
+          low_stock: off.lowStockProducts,
           top_products_today: (off.topSellingProducts || []).map((p) => ({
             product_name: p.name,
             units_sold: String(p.quantity),
             revenue: String(p.revenue),
           })),
-          by_seller_today: [],
-          payment_methods_today: Object.entries(off.salesByPayment || {}).map(([method, rev]) => ({
-            payment_method: method,
-            sales_count: '1',
-            revenue: String(rev),
-          })),
+          by_seller_today: off.bySellerToday,
+          payment_methods_today: Object.entries(off.salesByPayment || {})
+            .map(([method, info]) => ({
+              payment_method: method,
+              sales_count: String(info.count),
+              revenue: String(info.revenue),
+            }))
+            .sort((a, b) => Number(b.revenue) - Number(a.revenue)),
           recent_sales: (off.recentSales || []).map((s) => ({
             id: s.local_id,
+            local_id: s.local_id,
             receipt_number: s.receipt_number || 'Receipt',
             total: String(s.total),
             payment_method: s.payment_method,
@@ -153,13 +265,44 @@ export default function Dashboard() {
 
   if (!data) return null;
 
-  const margin = data.today_revenue > 0 ? (data.today_profit / data.today_revenue) * 100 : 0;
+  const netProfit = data.today_net_profit ?? data.today_profit;
+  const margin = data.today_revenue > 0 ? (netProfit / data.today_revenue) * 100 : 0;
 
-  // Visual simulation of hourly sales bars (tactile micro-visualization inspired by reference)
-  const sparkBars = [35, 60, 45, 80, 95, 70, 50, 85, 100, 65, 40, 75];
+  // Real two-hour revenue activity bars from PostgreSQL / local Dexie sales (zero mock data)
+  const hourlyBuckets: HourlyBucket[] =
+    Array.isArray(data.hourly_sales) && data.hourly_sales.length === 12
+      ? data.hourly_sales
+      : Array.from({ length: 12 }, (_, slot) => ({
+          slot,
+          label: `${String(slot * 2).padStart(2, '0')}h`,
+          revenue: 0,
+          sales_count: 0,
+        }));
+  const maxSlotRev = Math.max(0, ...hourlyBuckets.map((b) => Number(b.revenue) || 0));
+  const peakSlotIdx = maxSlotRev > 0 ? hourlyBuckets.findIndex((b) => Number(b.revenue) === maxSlotRev) : -1;
 
   return (
     <div className="space-y-6 max-w-6xl">
+      {/* Offline / local-merge status notice so totals are never misleading */}
+      {offlineMode && (
+        <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/50 flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2 min-w-0">
+            <WifiOff size={15} className="shrink-0 text-amber-600" />
+            <span className="font-medium">
+              {t('sync.offline')} — showing local device sales only. Reconnect to Store Hub for store-wide totals.
+            </span>
+          </div>
+          <button onClick={() => load(true)} className="shrink-0 font-bold underline">
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
+      {!offlineMode && unsyncedMergedCount > 0 && (
+        <div className="px-3.5 py-2.5 rounded-2xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200/70 dark:border-sky-800/50 flex items-center gap-2 text-xs text-sky-900 dark:text-sky-200 font-medium">
+          <Clock size={14} className="shrink-0 text-sky-600" />
+          <span>Includes {unsyncedMergedCount} local sale(s) waiting to sync to Store Hub.</span>
+        </div>
+      )}
       {/* 1. Header with Calm Spacing */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
@@ -198,7 +341,8 @@ export default function Dashboard() {
                 {formatMoney(data.today_revenue)}
               </div>
               <div className="text-xs text-stone-400 font-medium mt-1">
-                {formatMoney(data.today_profit)} estimated net profit · {data.today_sales_count} transactions
+                {formatMoney(netProfit)} net profit
+                {data.today_expenses ? ` (after ${formatMoney(data.today_expenses)} expenses)` : ''} · {data.today_sales_count} transactions
               </div>
             </div>
             <div className="pt-1 flex items-center gap-2">
@@ -219,18 +363,27 @@ export default function Dashboard() {
               <span className="text-stone-700 dark:text-stone-200">{formatNumber(data.today_units_sold)} items sold</span>
             </div>
             <div className="flex items-end justify-between gap-1.5 h-16 pt-2">
-              {sparkBars.map((height, idx) => (
-                <div key={idx} className="flex-1 flex flex-col justify-end items-center h-full group">
+              {hourlyBuckets.map((bucket, idx) => {
+                const pct = maxSlotRev > 0 ? Math.max(bucket.revenue > 0 ? 12 : 4, Math.round((bucket.revenue / maxSlotRev) * 100)) : 6;
+                return (
                   <div
-                    style={{ height: `${height}%` }}
-                    className={`w-full rounded-sm transition-all duration-300 ${
-                      idx === 8
-                        ? 'bg-stone-900 dark:bg-stone-100'
-                        : 'bg-stone-300/80 dark:bg-stone-700 group-hover:bg-stone-400'
-                    }`}
-                  />
-                </div>
-              ))}
+                    key={bucket.slot}
+                    title={`${bucket.label}: ${formatMoney(bucket.revenue)} (${bucket.sales_count})`}
+                    className="flex-1 flex flex-col justify-end items-center h-full group"
+                  >
+                    <div
+                      style={{ height: `${pct}%` }}
+                      className={`w-full rounded-sm transition-all duration-300 ${
+                        idx === peakSlotIdx && maxSlotRev > 0
+                          ? 'bg-stone-900 dark:bg-stone-100'
+                          : bucket.revenue > 0
+                          ? 'bg-stone-400/90 dark:bg-stone-500 group-hover:bg-stone-600'
+                          : 'bg-stone-200/70 dark:bg-stone-800'
+                      }`}
+                    />
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>

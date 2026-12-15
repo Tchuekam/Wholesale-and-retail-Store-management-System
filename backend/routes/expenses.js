@@ -18,10 +18,12 @@ const text = (v, max) => {
 };
 const num = (v, fallback = 0) => (Number.isFinite(Number(v)) ? Number(v) : fallback);
 
+const MAX_MONEY = 999999999.99;
+
 // GET /api/expenses?from=&to=&limit=&offset=
 router.get('/', requireAuth, requireManager, async (req, res) => {
   try {
-    const limit = Math.min(num(req.query.limit, 50), 200);
+    const limit = Math.max(1, Math.min(num(req.query.limit, 50), 200));
     const offset = Math.max(0, num(req.query.offset, 0));
 
     const filters = ['e.store_id = $1'];
@@ -77,12 +79,18 @@ router.post('/', requireAuth, async (req, res) => {
   try {
     const { local_id, category, amount, description, created_at } = req.body;
     const expenseCategory = text(category, 60) || 'General';
-    const expenseAmount = Math.max(0, num(amount, 0));
+    const rawAmount = num(amount, 0);
+    const expenseAmount = Math.max(0, Math.min(rawAmount, MAX_MONEY));
     if (expenseAmount <= 0) {
       return res.status(400).json({ error: 'Expense amount must be greater than 0' });
     }
 
-    const localId = local_id || crypto.randomUUID();
+    const parsedCreatedAt = created_at ? new Date(created_at) : new Date();
+    const createdAtIso = Number.isFinite(parsedCreatedAt.getTime())
+      ? parsedCreatedAt.toISOString()
+      : new Date().toISOString();
+
+    const localId = text(local_id, 128) || crypto.randomUUID();
 
     const { rows } = await pool.query(
       `INSERT INTO expenses (local_id, store_id, category, amount, description, seller_id, created_at, synced_at)
@@ -100,7 +108,7 @@ router.post('/', requireAuth, async (req, res) => {
         expenseAmount,
         text(description, 300),
         req.user.id || null,
-        created_at || new Date().toISOString(),
+        createdAtIso,
       ]
     );
 

@@ -53,10 +53,11 @@ export interface OutboxItem {
   entity_type: 'product' | 'inventory' | 'customer' | 'expense' | 'category' | 'store';
   action: 'create' | 'update' | 'delete';
   payload: Record<string, any>;
-  status: 'pending' | 'synced';
+  status: 'pending' | 'synced' | 'error';
   created_at: string;
   attempts: number;
   last_error?: string | null;
+  next_retry_at?: string | null;
 }
 
 export interface QueuedSaleItem {
@@ -85,11 +86,14 @@ export interface QueuedSale {
   total: number;
   payment_method: PaymentMethod;
   amount_paid: number;
+  payment_reference?: string | null;
+  payment_verified?: boolean;
   created_at: string;
-  status: 'pending' | 'synced';
-  /** How many push attempts have failed. Never stops a sale from being retried. */
+  status: 'pending' | 'synced' | 'error';
+  /** How many push attempts have failed. Permanent/maxed errors transition to 'error' for user retry. */
   attempts: number;
   last_error?: string | null;
+  next_retry_at?: string | null;
   synced_at?: string;
   server_id?: number;
 }

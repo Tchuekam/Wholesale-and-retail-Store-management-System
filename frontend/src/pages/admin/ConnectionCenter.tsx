@@ -18,6 +18,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { subscribeSyncStatus, runSync, retryFailedSyncItems, type SyncStatus } from '../../lib/sync';
 import { useAuth } from '../../lib/auth';
 import { useT } from '../../lib/i18n';
 import { PairingModal } from '../../components/PairingModal';
@@ -43,14 +44,19 @@ export default function ConnectionCenter() {
 
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [hubError, setHubError] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [pairingOpen, setPairingOpen] = useState(false);
   const [editingDevice, setEditingDevice] = useState<DeviceItem | null>(null);
   const [editName, setEditName] = useState('');
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [discoveryInfo, setDiscoveryInfo] = useState<any>(null);
 
+  useEffect(() => subscribeSyncStatus(setSyncStatus), []);
+
   const fetchDevices = async () => {
     setLoading(true);
+    setHubError(null);
     try {
       const [devList, disc] = await Promise.all([
         api.get<DeviceItem[]>('/devices'),
@@ -59,6 +65,7 @@ export default function ConnectionCenter() {
       setDevices(Array.isArray(devList) ? devList : []);
       setDiscoveryInfo(disc);
     } catch (err: any) {
+      setHubError(err?.message || 'Could not reach Store Hub');
       toast.error(err?.message || 'Could not load devices');
     } finally {
       setLoading(false);
@@ -112,13 +119,18 @@ export default function ConnectionCenter() {
     }
   };
 
-  const formatLastSeen = (iso: string) => {
-    const ms = Date.now() - new Date(iso).getTime();
+  const formatLastSeen = (iso: string | null | undefined) => {
+    if (!iso) return 'Never seen';
+    const ts = new Date(iso).getTime();
+    if (!Number.isFinite(ts)) return 'Unknown';
+    const ms = Date.now() - ts;
     if (ms < 60000) return 'Active now';
     if (ms < 3600000) return `${Math.floor(ms / 60000)}m ago`;
     if (ms < 86400000) return `${Math.floor(ms / 3600000)}h ago`;
     return new Date(iso).toLocaleDateString();
   };
+
+  const hubOnline = !hubError && (syncStatus?.online ?? true);
 
   return (
     <div className="space-y-6 animate-fade-in max-w-5xl">
@@ -126,14 +138,20 @@ export default function ConnectionCenter() {
       <div className="glass-panel p-6 rounded-3xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2 mb-1">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-            <span className="text-xs font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-              Store Hub Active
+            <span className={`w-2.5 h-2.5 rounded-full ${hubOnline ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'}`} />
+            <span
+              className={`text-xs font-semibold uppercase tracking-wider ${
+                hubOnline ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {hubOnline ? 'Store Hub Active' : 'Store Hub Offline'}
             </span>
           </div>
           <h1 className="text-2xl font-bold text-ink-900 dark:text-ink-50">{store?.name || 'Magida Store'}</h1>
           <p className="text-xs text-ink-500 mt-1">
-            Local retail network is operating. Connected devices can sync and process sales.
+            {hubError
+              ? hubError
+              : 'Local retail network is operating. Connected devices can sync and process sales.'}
           </p>
         </div>
 
@@ -153,6 +171,38 @@ export default function ConnectionCenter() {
           </button>
         </div>
       </div>
+
+      {/* Sync Queue Health Banner when items are pending, retrying, or failed */}
+      {syncStatus && (syncStatus.pendingCount > 0 || syncStatus.failedCount > 0 || syncStatus.authRequired) && (
+        <div className="card p-4 rounded-2xl border-amber-300/60 bg-amber-50/70 dark:bg-amber-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle size={18} className="text-amber-600 shrink-0 mt-0.5" />
+            <div className="text-xs space-y-0.5">
+              <div className="font-bold text-ink-900 dark:text-ink-50">
+                Local Sync Queue: {syncStatus.pendingCount} pending · {syncStatus.failedCount} failed
+              </div>
+              {syncStatus.lastError && <p className="text-ink-600 dark:text-ink-300">{syncStatus.lastError}</p>}
+            </div>
+          </div>
+          <div className="flex gap-2 shrink-0">
+            {syncStatus.failedCount > 0 ? (
+              <button
+                onClick={() => retryFailedSyncItems()}
+                className="btn-primary !py-2 !px-3.5 text-xs"
+              >
+                <RefreshCw size={13} /> Retry Failed
+              </button>
+            ) : (
+              <button
+                onClick={() => runSync({ force: true })}
+                className="btn-secondary !py-2 !px-3.5 text-xs"
+              >
+                <RefreshCw size={13} /> Sync Now
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Network Overview Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

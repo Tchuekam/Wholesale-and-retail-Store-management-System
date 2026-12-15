@@ -27,9 +27,7 @@ import { db, getMeta, setMeta } from '../db/dexie';
 import { getIdentityContext, getInstallId, getFirstSeenAt } from './identity';
 import type { MagidaEventName } from './analytics/events';
 import { MagidaEvent } from './analytics/events';
-
-const POSTHOG_API_KEY = 'phc_oknm4hV8NtVZRMxEZJNfBEEzzbyce9kcr9Ku87YszRBu';
-const POSTHOG_HOST = 'https://us.i.posthog.com';
+import { CLOUD_TELEMETRY_DISABLED, POSTHOG_API_KEY, POSTHOG_HOST, fetchCloud } from './cloudConfig';
 
 const TELEMETRY_INSTALL_TRACKED_KEY = 'telemetry_install_tracked';
 const MAX_QUEUE_SIZE = 500; // configurable via remote config later
@@ -82,6 +80,7 @@ export async function track(
   eventName: MagidaEventName,
   customProps: Record<string, any> = {}
 ): Promise<void> {
+  if (CLOUD_TELEMETRY_DISABLED) return;
   try {
     const identity = getIdentityContext();
     const props = sanitizeProps({
@@ -95,7 +94,7 @@ export async function track(
     }
 
     try {
-      const res = await fetch(`${POSTHOG_HOST}/capture/`, {
+      const res = await fetchCloud(`${POSTHOG_HOST}/capture/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -238,7 +237,7 @@ async function queueEvent(event: string, properties: Record<string, any>): Promi
 // ─── Flush offline queue ─────────────────────────────────────────────────────
 
 export async function flushTelemetryQueue(): Promise<number> {
-  if (!navigator.onLine) return 0;
+  if (CLOUD_TELEMETRY_DISABLED || !navigator.onLine) return 0;
 
   try {
     // Drop events older than TTL
@@ -266,7 +265,7 @@ export async function flushTelemetryQueue(): Promise<number> {
       timestamp: item.created_at,
     }));
 
-    const res = await fetch(`${POSTHOG_HOST}/batch/`, {
+    const res = await fetchCloud(`${POSTHOG_HOST}/batch/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

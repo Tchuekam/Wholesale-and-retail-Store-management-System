@@ -19,8 +19,8 @@ export interface ConnectionInfo {
 }
 
 let currentState: ConnectionInfo = {
-  state: navigator.onLine ? 'CONNECTING' : 'OFFLINE',
-  isOnline: navigator.onLine,
+  state: 'CONNECTING',
+  isOnline: typeof navigator !== 'undefined' ? navigator.onLine : false,
   hubReachable: false,
   lastConnectedAt: null,
   retryAttempt: 0,
@@ -108,9 +108,12 @@ function scheduleReconnect() {
   const jitter = Math.random() * 800;
   const delay = Math.round(baseDelay + jitter);
 
-  setConnectionState({ retryAttempt: attempt, state: 'RECONNECTING' });
+  // Preserve OFFLINE / LOCAL_HUB_OFFLINE during backoff wait; only show
+  // RECONNECTING while the active probe executes.
+  setConnectionState({ retryAttempt: attempt });
 
   reconnectTimer = setTimeout(async () => {
+    setConnectionState({ state: 'RECONNECTING' });
     await checkConnection();
   }, delay);
 }
@@ -124,7 +127,9 @@ export function startConnectionMonitoring() {
   };
 
   const handleOffline = () => {
-    setConnectionState({ isOnline: false, state: 'OFFLINE', hubReachable: false });
+    // Browser reports no internet, but a LAN-only Store Hub may still be reachable.
+    setConnectionState({ isOnline: false });
+    checkConnection();
   };
 
   const handleVisibility = () => {

@@ -364,10 +364,10 @@ async function runSuite() {
   // ---------------------------------------------------------------------------
   console.log('\n[STAGE 6/8] Backend CORS & Private Network Access (PNA) Contract Test...');
 
-  // Start real Express server instance
+  // Start real Express server instance on an OS-assigned free loopback port
   const backendApp = (await import('./server.js')).default;
-  const backendPort = 49152 + Math.floor(Math.random() * 1000);
-  
+  let backendPort = 0;
+
   let expressServer;
   await new Promise((resolve) => {
     expressServer = http.createServer(async (req, res) => {
@@ -402,7 +402,10 @@ async function runSuite() {
       res.end();
     });
 
-    expressServer.listen(backendPort, '127.0.0.1', () => resolve());
+    expressServer.listen(0, '127.0.0.1', () => {
+      backendPort = expressServer.address().port;
+      resolve();
+    });
   });
 
   // Test PNA Preflight Request

@@ -143,8 +143,21 @@ router.get('/:id', requireAuth, async (req, res) => {
 router.post('/', requireAuth, requireManager, async (req, res) => {
   const client = await pool.connect();
   try {
-    const { name, sku, barcode, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier, image_url } =
-      req.body;
+    const {
+      local_id,
+      name,
+      sku,
+      barcode,
+      category_id,
+      price,
+      min_price,
+      cost,
+      stock_quantity,
+      unit,
+      low_stock_threshold,
+      supplier,
+      image_url,
+    } = req.body;
     const cleanedName = cleanText(name);
     if (!cleanedName || price == null || price === '') {
       return res.status(400).json({ error: 'Name and price are required' });
@@ -153,11 +166,28 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
       return res.status(400).json({ error: 'Invalid product image format or size' });
     }
 
+    const clientLocalId =
+      cleanText(local_id) ||
+      cleanText(req.headers['x-idempotency-key']) ||
+      null;
+
     const openingStock = Math.max(0, Number(stock_quantity) || 0);
     const sellPrice = clampMoney(price, 0);
     const floor = min_price == null || min_price === '' ? sellPrice : Math.min(clampMoney(min_price, sellPrice), sellPrice);
 
     await client.query('BEGIN');
+
+    // Idempotency guard for offline outbox retries
+    if (clientLocalId) {
+      const existing = await client.query(
+        'SELECT * FROM products WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+        [req.user.store_id, clientLocalId]
+      );
+      if (existing.rows[0]) {
+        await client.query('COMMIT');
+        return res.status(200).json(existing.rows[0]);
+      }
+    }
 
     // Tenant isolation: verify category belongs to this store
     let verifiedCategoryId = null;
@@ -176,7 +206,7 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
        RETURNING *`,
       [
-        crypto.randomUUID(),
+        clientLocalId || crypto.randomUUID(),
         req.user.store_id,
         cleanedName,
         cleanText(sku) || null,
@@ -206,7 +236,17 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
     res.status(201).json(product);
   } catch (err) {
     await client.query('ROLLBACK');
-    if (err.code === '23505') return res.status(409).json({ error: 'That SKU is already used by another product' });
+    if (err.code === '23505') {
+      const retryLocalId = cleanText(req.body?.local_id) || cleanText(req.headers['x-idempotency-key']);
+      if (retryLocalId) {
+        const existing = await pool.query(
+          'SELECT * FROM products WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+          [req.user.store_id, retryLocalId]
+        );
+        if (existing.rows[0]) return res.status(200).json(existing.rows[0]);
+      }
+      return res.status(409).json({ error: 'That SKU is already used by another product' });
+    }
     console.error('Create product error:', err);
     res.status(500).json({ error: 'Server error' });
   } finally {

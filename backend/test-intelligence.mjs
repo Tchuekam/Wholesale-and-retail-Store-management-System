@@ -251,20 +251,44 @@ const up = await fetch(`${API}/health`, { signal: AbortSignal.timeout(3000) })
 if (!up) {
   console.log('\n── INTEGRATION: skipped (Hub not reachable on ' + API + ') ──');
 } else {
+  // Provision real DB-backed test seller & second-store admin so live DB auth
+  // verification tests true RBAC (403) and true cross-tenant isolation (404).
+  const intPool = require('./db');
+  const intStamp = Date.now();
+  const sellerRow = await intPool.query(
+    `INSERT INTO users (store_id, name, email, password_hash, role, active)
+     VALUES (1, 'Int Test Seller', $1, 'test-hash', 'seller', true)
+     RETURNING id`,
+    [`int-seller-${intStamp}@test.local`]
+  );
+  const intSellerId = sellerRow.rows[0].id;
+  const otherStoreRow = await intPool.query(
+    `INSERT INTO stores (name, currency, setup_completed) VALUES ($1, 'XAF', true) RETURNING id`,
+    [`Int Other Store ${intStamp}`]
+  );
+  const intOtherStoreId = otherStoreRow.rows[0].id;
+  const otherAdminRow = await intPool.query(
+    `INSERT INTO users (store_id, name, email, password_hash, role, active)
+     VALUES ($1, 'Other Store Admin', $2, 'test-hash', 'admin', true)
+     RETURNING id`,
+    [intOtherStoreId, `int-other-admin-${intStamp}@test.local`]
+  );
+  const intOtherAdminId = otherAdminRow.rows[0].id;
+
   console.log('\n── INTEGRATION: AUTHORIZATION ──');
 
   await testAsync('a seller cannot reach the copilot', async () => {
-    const r = await call('/copilot/ask', { method: 'POST', body: { question: 'revenue today' }, auth: token({ role: 'seller', id: 99 }) });
+    const r = await call('/copilot/ask', { method: 'POST', body: { question: 'revenue today' }, auth: token({ role: 'seller', id: intSellerId }) });
     assert.strictEqual(r.status, 403);
   });
 
   await testAsync('a seller cannot read purchasing suggestions', async () => {
-    const r = await call('/purchasing/suggestions', { auth: token({ role: 'seller', id: 99 }) });
+    const r = await call('/purchasing/suggestions', { auth: token({ role: 'seller', id: intSellerId }) });
     assert.strictEqual(r.status, 403);
   });
 
   await testAsync('a seller cannot list customers', async () => {
-    const r = await call('/customers', { auth: token({ role: 'seller', id: 99 }) });
+    const r = await call('/customers', { auth: token({ role: 'seller', id: intSellerId }) });
     assert.strictEqual(r.status, 403);
   });
 
@@ -412,7 +436,7 @@ if (!up) {
   });
 
   await testAsync('another store cannot see this store\'s purchase order', async () => {
-    const r = await call(`/purchasing/orders/${poId}`, { auth: token({ store_id: 99999 }) });
+    const r = await call(`/purchasing/orders/${poId}`, { auth: token({ id: intOtherAdminId, store_id: intOtherStoreId }) });
     assert.strictEqual(r.status, 404);
   });
 
@@ -489,14 +513,13 @@ if (!up) {
   });
 
   await testAsync('another store cannot read this customer', async () => {
-    const r = await call(`/customers/${customerId}`, { auth: token({ store_id: 99999 }) });
+    const r = await call(`/customers/${customerId}`, { auth: token({ id: intOtherAdminId, store_id: intOtherStoreId }) });
     assert.strictEqual(r.status, 404);
   });
 
   console.log('\n── CLEANUP ──');
   await testAsync('test rows removed', async () => {
-    const pool = require('./db');
-    const c = await pool.connect();
+    const c = await intPool.connect();
     try {
       await c.query('BEGIN');
       await c.query('DELETE FROM loyalty_events WHERE customer_id = $1', [customerId]);
@@ -508,13 +531,15 @@ if (!up) {
       await c.query('DELETE FROM purchase_order_items WHERE purchase_order_id = $1', [poId]);
       await c.query('DELETE FROM purchase_orders WHERE id = $1', [poId]);
       await c.query('DELETE FROM suppliers WHERE id = $1', [supplierId]);
+      await c.query('DELETE FROM users WHERE id IN ($1, $2)', [intSellerId, intOtherAdminId]);
+      await c.query('DELETE FROM stores WHERE id = $1', [intOtherStoreId]);
       await c.query('COMMIT');
     } catch (err) {
       await c.query('ROLLBACK');
       throw err;
     } finally {
       c.release();
-      await pool.end();
+      await intPool.end();
     }
   });
 }

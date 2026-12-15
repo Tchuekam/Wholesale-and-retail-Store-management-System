@@ -23,7 +23,9 @@ import {
   AlertCircle,
   ExternalLink,
 } from 'lucide-react';
-import { api, setToken } from '../../lib/api';
+import { api, setToken, shouldFallBackOffline } from '../../lib/api';
+import { queueOutboxAction } from '../../lib/offlineData';
+import { setJsonMeta, META } from '../../db/dexie';
 import { readSession, writeSession } from '../../lib/session';
 import { rememberCredential } from '../../lib/offlineAuth';
 import { useAuth, type StoreProfile } from '../../lib/auth';
@@ -864,26 +866,36 @@ function StoreForm({
       toast.error(t('settings.nameRequired'));
       return;
     }
+    const payload = {
+      name: form.name.trim(),
+      address: form.address.trim() || null,
+      phone: form.phone.trim() || null,
+      email: form.email.trim() || null,
+      currency: form.currency,
+      receipt_footer: form.receipt_footer.trim() || null,
+      momo_number: form.momo_number.trim() || null,
+      om_number: form.om_number.trim() || null,
+      logo_url: form.logo_url.trim() || null,
+    };
     setSaving(true);
     try {
-      await api.put('/auth/store', {
-        name: form.name.trim(),
-        address: form.address.trim() || null,
-        phone: form.phone.trim() || null,
-        email: form.email.trim() || null,
-        currency: form.currency,
-        receipt_footer: form.receipt_footer.trim() || null,
-        momo_number: form.momo_number.trim() || null,
-        om_number: form.om_number.trim() || null,
-        logo_url: form.logo_url.trim() || null,
-      });
+      try {
+        await api.put('/auth/store', payload);
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
+        // Persist store profile locally & queue for Hub sync on reconnect
+        const nextStore = { ...(store || { id: 1 }), ...payload };
+        localStorage.setItem('auth_store', JSON.stringify(nextStore));
+        await setJsonMeta(META.storeProfile, nextStore);
+        await queueOutboxAction('store', 'update', payload);
+      }
       // Currency is formatted everywhere from this one value.
       setCurrency(form.currency);
       await onSaved();
       setDirty(false);
       toast.success(t('settings.storeSaved'));
     } catch (err: any) {
-      toast.error(err.message || t('settings.storeSaved'));
+      toast.error(err?.message || t('common.retry'));
     } finally {
       setSaving(false);
     }

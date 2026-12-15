@@ -636,3 +636,17 @@ ALTER TABLE devices ADD COLUMN IF NOT EXISTS app_version TEXT;
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS install_id TEXT;
 
+-- Idempotency keys for offline outbox retries (products, customers, stock_movements)
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS local_id TEXT;
+ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS local_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_products_store_local_id
+  ON products(store_id, local_id) WHERE local_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_store_local_id
+  ON customers(store_id, local_id) WHERE local_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_movements_store_local_id
+  ON stock_movements(store_id, local_id) WHERE local_id IS NOT NULL;
+
+-- Mobile money / manual payment verification metadata on sales
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS payment_reference TEXT;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS payment_verified BOOLEAN NOT NULL DEFAULT true;
+

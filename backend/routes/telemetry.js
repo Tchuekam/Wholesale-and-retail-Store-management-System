@@ -140,14 +140,14 @@ router.get('/errors/summary', requireAuth, requireAdmin, async (req, res) => {
   const [total, byType, byVersion, topErrors] = await Promise.all([
     pool.query(
       `SELECT COUNT(*) FROM error_reports
-       WHERE (store_id = $1 OR store_id IS NULL)
+       WHERE store_id = $1
          AND created_at > now() - ($2::int * interval '1 day')`,
       [storeId, days]
     ),
     pool.query(
       `SELECT error_type, COUNT(*) as count
        FROM error_reports
-       WHERE (store_id = $1 OR store_id IS NULL)
+       WHERE store_id = $1
          AND created_at > now() - ($2::int * interval '1 day')
        GROUP BY error_type ORDER BY count DESC`,
       [storeId, days]
@@ -155,7 +155,7 @@ router.get('/errors/summary', requireAuth, requireAdmin, async (req, res) => {
     pool.query(
       `SELECT app_version, COUNT(*) as count
        FROM error_reports
-       WHERE (store_id = $1 OR store_id IS NULL)
+       WHERE store_id = $1
          AND created_at > now() - ($2::int * interval '1 day')
        GROUP BY app_version ORDER BY count DESC LIMIT 10`,
       [storeId, days]
@@ -164,7 +164,7 @@ router.get('/errors/summary', requireAuth, requireAdmin, async (req, res) => {
       `SELECT fingerprint, error_type, error_message, COUNT(*) as occurrences,
               MAX(created_at) as last_seen
        FROM error_reports
-       WHERE (store_id = $1 OR store_id IS NULL)
+       WHERE store_id = $1
          AND created_at > now() - ($2::int * interval '1 day')
        GROUP BY fingerprint, error_type, error_message
        ORDER BY occurrences DESC

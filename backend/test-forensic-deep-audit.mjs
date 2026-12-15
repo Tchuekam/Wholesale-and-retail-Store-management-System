@@ -86,7 +86,7 @@ async function runTests() {
   let adminUser;
   let storeId;
   try {
-    const uRes = await client.query("SELECT * FROM users WHERE role = 'admin' LIMIT 1");
+    const uRes = await client.query("SELECT * FROM users WHERE role = 'admin' AND active = true ORDER BY id DESC LIMIT 1");
     if (!uRes.rows[0]) throw new Error('No admin user found in DB');
     adminUser = uRes.rows[0];
     storeId = adminUser.store_id || 1;

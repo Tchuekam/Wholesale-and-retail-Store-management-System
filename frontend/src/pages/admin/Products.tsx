@@ -2,12 +2,13 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Plus, Pencil, PackagePlus, Search, X, Trash2, Loader2, PackageX, Filter, RotateCcw,
 } from 'lucide-react';
-import { api } from '../../lib/api';
+import { api, shouldFallBackOffline } from '../../lib/api';
 import {
   getOfflineProducts,
   getOfflineCategories,
   saveOfflineProduct,
   deleteOfflineProduct,
+  adjustOfflineStock,
 } from '../../lib/offlineData';
 import { formatMoney, formatNumber } from '../../lib/format';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
@@ -118,7 +119,8 @@ export default function Products() {
     try {
       try {
         await api.del(`/products/${p.id}`, { timeout: 4000 });
-      } catch {
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
         await deleteOfflineProduct(p.id);
       }
       toast.success(t('products.removed', { name: p.name }));
@@ -132,7 +134,8 @@ export default function Products() {
     try {
       try {
         await api.put(`/products/${p.id}`, { ...p, active: true }, { timeout: 4000 });
-      } catch {
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
         await saveOfflineProduct({ ...p, active: true });
       }
       toast.success(t('products.restored', { name: p.name }));
@@ -527,7 +530,8 @@ function ProductModal({
       try {
         if (product) await api.put(`/products/${product.id}`, payload, { timeout: 4000 });
         else await api.post('/products', payload, { timeout: 4000 });
-      } catch {
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
         await saveOfflineProduct({
           ...payload,
           id: product?.id,
@@ -723,7 +727,12 @@ function RestockModal({
     setSaving(true);
     setError(null);
     try {
-      await api.post(`/products/${product.id}/restock`, { quantity: Number(qty), note: note.trim() || undefined });
+      try {
+        await api.post(`/products/${product.id}/restock`, { quantity: Number(qty), note: note.trim() || undefined });
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
+        await adjustOfflineStock(product.id, Number(qty), note.trim() || 'Restock delivery');
+      }
       onDone(Number(qty));
     } catch (err: any) {
       setError(err.message || 'Could not record the delivery');

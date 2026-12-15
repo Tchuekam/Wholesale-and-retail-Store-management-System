@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Boxes, AlertTriangle, PackageX, History, Plus, Minus, X, Loader2, Search, ArrowDownUp,
 } from 'lucide-react';
-import { api } from '../../lib/api';
+import { api, shouldFallBackOffline } from '../../lib/api';
 import { getOfflineProducts, adjustOfflineStock } from '../../lib/offlineData';
 import { formatMoney, formatNumber, formatDateTime } from '../../lib/format';
 import { useToast } from '../../components/ui/Toast';
@@ -108,7 +108,7 @@ export default function Inventory() {
           total_units: totalUnits,
           cost_value: costValue,
           retail_value: retailValue,
-          potential_margin: retailValue > 0 ? ((retailValue - costValue) / retailValue) * 100 : 0,
+          potential_margin: retailValue - costValue,
           low_stock: lowStock,
           out_of_stock: outOfStock,
         });
@@ -545,7 +545,8 @@ function AdjustModal({
           },
           { timeout: 4000 }
         );
-      } catch {
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
         await adjustOfflineStock(product.id, delta, `${option.label}: ${note.trim() || 'Manual adjustment'}`);
       }
       onDone(option.label);

@@ -15,6 +15,7 @@
 import { getInstallId, getIdentityContext, APP_VERSION } from '../identity';
 import { track } from '../telemetry';
 import { MagidaEvent } from './events';
+import { CLOUD_TELEMETRY_DISABLED, SUPABASE_URL, SUPABASE_ANON_KEY, fetchCloud } from '../cloudConfig';
 
 export interface FeatureFlag {
   flag_key: string;
@@ -207,15 +208,16 @@ async function getFlags(): Promise<Map<string, FeatureFlag>> {
     return _flagsCache;
   }
 
-  // Try fetching from Supabase REST
-  try {
-    const res = await fetch('https://fzoiiusuqvjhwivstbyb.supabase.co/rest/v1/feature_flags?select=*', {
-      method: 'GET',
-      headers: {
-        apikey: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6b2lpdXN1cXZqaHdpdnN0YnliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDUxOTA0OTgsImV4cCI6MjA2MDc2NjQ5OH0.Xg6qzJPFfgENTBfnMi1K9wJOTHvCKcP88KMq5rfH6sQ',
-        Authorization: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6b2lpdXN1cXZqaHdpdnN0YnliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDUxOTA0OTgsImV4cCI6MjA2MDc2NjQ5OH0.Xg6qzJPFfgENTBfnMi1K9wJOTHvCKcP88KMq5rfH6sQ',
-      },
-    });
+  // Try fetching from Supabase REST (with timeout & air-gap bypass)
+  if (!CLOUD_TELEMETRY_DISABLED && (typeof navigator === 'undefined' || navigator.onLine)) {
+    try {
+      const res = await fetchCloud(`${SUPABASE_URL}/rest/v1/feature_flags?select=*`, {
+        method: 'GET',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        },
+      });
 
     if (res.ok) {
       const data = await res.json();
@@ -238,7 +240,8 @@ async function getFlags(): Promise<Map<string, FeatureFlag>> {
         return map;
       }
     }
-  } catch {}
+    } catch {}
+  }
 
   // Fallback to localStorage cache
   try {

@@ -123,19 +123,34 @@ function revokeServerToken(token: string | null) {
 }
 
 /** Decode the `exp` claim of a standard JWT without relying on external libs. */
-function isJwtExpired(token: string | null): boolean {
-  if (!token || token.startsWith('offline_jwt_')) return false;
+function decodeJwtExpMs(token: string | null): number | null {
+  if (!token || token.startsWith('offline_jwt_')) return null;
   const parts = token.split('.');
-  if (parts.length !== 3) return false;
+  if (parts.length !== 3) return null;
   try {
     const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
     const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
     const payload = JSON.parse(atob(padded));
     if (typeof payload?.exp === 'number') {
-      return payload.exp * 1000 <= Date.now();
+      return payload.exp * 1000;
     }
   } catch {}
-  return false;
+  return null;
+}
+
+function isJwtExpired(token: string | null): boolean {
+  const expMs = decodeJwtExpMs(token);
+  return expMs !== null && expMs <= Date.now();
+}
+
+function shouldProactivelyRefresh(token: string | null, role?: Role): boolean {
+  const expMs = decodeJwtExpMs(token);
+  if (expMs === null) return false;
+  const remaining = expMs - Date.now();
+  if (remaining <= 0) return false;
+  // Seller tokens last 12h: rotate when < 4h remain. Admin/manager tokens last 30d: rotate when < 5d remain.
+  const thresholdMs = role === 'seller' ? 4 * 60 * 60 * 1000 : 5 * 24 * 60 * 60 * 1000;
+  return remaining < thresholdMs;
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -250,15 +265,87 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setToken(res.token);
         if (res.user) persist({ ...res.user, is_guest: true }, res.store ?? store ?? DEFAULT_STORE, { kind: 'guest' });
         return true;
-      } catch {
-        // No hub right now. The app runs from its local database regardless, and
-        // the reconnect listener below will try again — which is the part that
-        // was missing.
+      } catch (err) {
+        // If the Hub explicitly rejected guest access with 403 (store has already
+        // been claimed by an owner), terminate the invalid guest session cleanly
+        // instead of leaving the user stuck on broken 401/403 screens.
+        if (err instanceof ApiError && err.status === 403 && epoch === sessionEpoch.current) {
+          setToken(null);
+          clearSession();
+          lockAdmin();
+          setUser(null);
+          setOfflineSession(false);
+          setEntryScreen('/login');
+        }
         return false;
       }
     },
     [persist, store]
   );
+
+  /**
+   * Proactively rotate a valid staff/admin JWT before expiry via `/auth/refresh`
+   * so cashiers and managers are never signed out mid-shift.
+   */
+  const refreshAccountToken = useCallback(
+    async (opts?: { force?: boolean }): Promise<boolean> => {
+      const current = readSession();
+      if (!current || current.kind !== 'account' || current.offline) return false;
+      const token = localStorage.getItem('auth_token');
+      if (!token || token.startsWith('offline_jwt_') || isJwtExpired(token)) return false;
+      if (!opts?.force && !shouldProactivelyRefresh(token, current.user.role)) return true;
+
+      const epoch = sessionEpoch.current;
+      try {
+        const res = await api.post<{ token: string; user: AuthUser; store: StoreProfile | null }>(
+          '/auth/refresh',
+          {},
+          { timeout: 8000, noRetry: true }
+        );
+        if (epoch !== sessionEpoch.current || !readSession()) return false;
+        if (!res?.token) return false;
+        setToken(res.token);
+        if (res.user) {
+          persist(res.user, res.store ?? store ?? DEFAULT_STORE, { kind: 'account', offline: false });
+          setOfflineSession(false);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [persist, store]
+  );
+
+  /**
+   * When a cashier opened the till offline (carrying a synthetic `offline_jwt_*`)
+   * and the Store Hub later becomes reachable, upgrade transparently via
+   * `/auth/seller-session` so queued sales can flush automatically without
+   * forcing a manual re-login.
+   */
+  const upgradeOfflineSellerSession = useCallback(async (): Promise<boolean> => {
+    const current = readSession();
+    if (!current || current.kind !== 'account' || !current.offline || current.user.role !== 'seller') {
+      return false;
+    }
+    const epoch = sessionEpoch.current;
+    try {
+      const deviceId = await getDeviceId();
+      const res = await api.post<{ token: string; user: AuthUser; store: StoreProfile | null }>(
+        '/auth/seller-session',
+        { user_id: current.user.id, device_id: deviceId },
+        { timeout: 5000, noRetry: true }
+      );
+      if (epoch !== sessionEpoch.current || !readSession()) return false;
+      if (!res?.token) return false;
+      setToken(res.token);
+      persist(res.user, res.store ?? store ?? DEFAULT_STORE, { kind: 'account', offline: false });
+      setOfflineSession(false);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [persist, store]);
 
   /** Guest mode is now a deliberate choice, so it is a sign-*in*, not a fallback. */
   const setGuestMode = useCallback(() => {
@@ -457,21 +544,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [persistStore]);
 
   // Verify restored online account sessions against the hub so server-side
-  // revocations, deactivations, or role changes take effect immediately.
+  // revocations, deactivations, or role changes take effect immediately, and
+  // proactively rotate valid JWTs before they expire mid-shift.
   useEffect(() => {
-    const current = readSession();
-    if (current?.kind === 'account' && !current.offline) {
-      void refreshStore();
-    }
-    function syncAccountOnOnline() {
+    const checkActiveSession = () => {
       const active = readSession();
-      if (active?.kind === 'account' && !active.offline) {
-        void refreshStore();
+      if (!active || active.kind !== 'account') return;
+      if (active.offline) {
+        if (active.user.role === 'seller') void upgradeOfflineSellerSession();
+        return;
       }
-    }
-    window.addEventListener('online', syncAccountOnOnline);
-    return () => window.removeEventListener('online', syncAccountOnOnline);
-  }, [refreshStore]);
+      void refreshAccountToken().finally(() => {
+        void refreshStore();
+      });
+    };
+
+    checkActiveSession();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkActiveSession();
+      }
+    };
+    const intervalId = setInterval(() => {
+      const active = readSession();
+      if (active?.kind === 'account') {
+        if (active.offline && active.user.role === 'seller') {
+          void upgradeOfflineSellerSession();
+        } else if (!active.offline) {
+          void refreshAccountToken();
+        }
+      }
+    }, 15 * 60 * 1000);
+
+    window.addEventListener('online', checkActiveSession);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(intervalId);
+      window.removeEventListener('online', checkActiveSession);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [refreshStore, refreshAccountToken, upgradeOfflineSellerSession]);
 
   // Synchronize sign-out and account switching across browser tabs.
   useEffect(() => {

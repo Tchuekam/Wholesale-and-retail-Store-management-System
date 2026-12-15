@@ -1,18 +1,15 @@
 import { db, type CachedBroadcast } from '../db/dexie';
 import { trackEvent } from './telemetry';
-
-const SUPABASE_URL = 'https://fzoiiusuqvjhwivstbyb.supabase.co';
-const SUPABASE_ANON_KEY =
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6b2lpdXN1cXZqaHdpdnN0YnliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQyNDgxNjUsImV4cCI6MjA5OTgyNDE2NX0.CH6Z7CxPaRxND2fivpcGu42RFmo8uxyBeeoeTuGEPCI';
+import { CLOUD_TELEMETRY_DISABLED, SUPABASE_URL, SUPABASE_ANON_KEY, fetchCloud } from './cloudConfig';
 
 /**
  * Fetch and sync active promotional ad campaigns from Supabase into local Dexie cache.
  */
 export async function syncBroadcastCampaigns(): Promise<CachedBroadcast[]> {
-  if (navigator.onLine) {
+  if (!CLOUD_TELEMETRY_DISABLED && navigator.onLine) {
     try {
       const now = new Date().toISOString();
-      const res = await fetch(
+      const res = await fetchCloud(
         `${SUPABASE_URL}/rest/v1/broadcasts?is_active=eq.true&expires_at=gte.${now}&order=created_at.desc`,
         {
           method: 'GET',

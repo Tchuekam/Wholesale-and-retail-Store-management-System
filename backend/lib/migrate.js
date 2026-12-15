@@ -2,9 +2,33 @@ const fs = require('fs');
 const path = require('path');
 const pool = require('../db');
 
+// Financial COGS invariant: whenever a sale_item is inserted without an explicit
+// positive cost_price (e.g. from a cashier till that omits wholesale cost),
+// populate it from products.cost so gross/net profit never overstates margin.
+const POST_SCHEMA_INVARIANTS_SQL = `
+CREATE OR REPLACE FUNCTION magida_fill_sale_item_cost()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF (NEW.cost_price IS NULL OR NEW.cost_price <= 0) AND NEW.product_id IS NOT NULL THEN
+    SELECT COALESCE(cost, 0) INTO NEW.cost_price
+    FROM products
+    WHERE id = NEW.product_id;
+    NEW.cost_price := COALESCE(NEW.cost_price, 0);
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_sale_items_fill_cost ON sale_items;
+CREATE TRIGGER trg_sale_items_fill_cost
+  BEFORE INSERT ON sale_items
+  FOR EACH ROW
+  EXECUTE FUNCTION magida_fill_sale_item_cost();
+`;
+
 /**
  * Auto-migration runner on Hub startup.
- * Runs backend/schema.sql idempotently.
+ * Runs backend/schema.sql and post-schema database invariants idempotently.
  */
 async function runMigrations(maxRetries = 10, retryDelayMs = 1500) {
   const schemaPath = path.resolve(__dirname, '../schema.sql');
@@ -19,8 +43,9 @@ async function runMigrations(maxRetries = 10, retryDelayMs = 1500) {
     let client;
     try {
       client = await pool.connect();
-      // Execute the entire schema script
+      // Execute the entire schema script and database invariants
       await client.query(sql);
+      await client.query(POST_SCHEMA_INVARIANTS_SQL);
       console.log('[Migrate] Database schema verified & up to date.');
       return true;
     } catch (err) {

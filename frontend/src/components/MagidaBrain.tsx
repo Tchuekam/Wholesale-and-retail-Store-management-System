@@ -44,7 +44,7 @@ const ACTION_LABEL: Record<string, TranslationKey> = {
 
 function weekdayName(dow: number): string {
   const d = new Date(Date.UTC(2023, 0, 1 + dow));
-  return new Intl.DateTimeFormat(getLocale(), { weekday: 'long' }).format(d);
+  return new Intl.DateTimeFormat(getLocale(), { weekday: 'long', timeZone: 'UTC' }).format(d);
 }
 
 export function MagidaBrain() {

@@ -12,11 +12,14 @@ import {
 } from '../db/dexie';
 
 /**
- * Generates temporary negative IDs for locally created entities so they never
- * collide with positive auto-incrementing server IDs.
+ * Generates strictly unique temporary negative IDs for locally created entities
+ * so rapid creations within the same millisecond never collide or overwrite each other.
  */
+let lastGeneratedLocalId = 0;
 function nextLocalId(): number {
-  return -Math.floor(Date.now() % 1000000000);
+  const candidate = -Math.max(1, Math.floor(Date.now() % 1000000000));
+  lastGeneratedLocalId = candidate < lastGeneratedLocalId ? candidate : lastGeneratedLocalId - 1;
+  return lastGeneratedLocalId;
 }
 
 // ---------------------------------------------------------------------------
@@ -224,19 +227,37 @@ export async function recordOfflineExpense(data: {
 export interface OfflineDashboardMetrics {
   todaySalesTotal: number;
   todaySalesCount: number;
+  todayDiscountTotal: number;
+  todayGrossProfit: number;
+  todayNetProfit: number;
   todayProfit: number;
   todayExpensesTotal: number;
+  todayUnitsSold: number;
   pendingSyncCount: number;
   lowStockCount: number;
   outOfStockCount: number;
   totalProductsCount: number;
-  salesByPayment: Record<string, number>;
+  inventoryCostValue: number;
+  inventoryRetailValue: number;
+  lowStockProducts: { id: number; name: string; stock_quantity: string; low_stock_threshold: string; unit: string }[];
+  salesByPayment: Record<string, { revenue: number; count: number }>;
+  bySellerToday: { seller_name: string; sales_count: string; revenue: string }[];
   topSellingProducts: { name: string; quantity: number; revenue: number }[];
+  hourlySales: { slot: number; label: string; revenue: number; sales_count: number }[];
   recentSales: any[];
 }
 
+function toLocalYmd(isoOrDate: string | Date): string {
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (!Number.isFinite(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 export async function getOfflineDashboardMetrics(): Promise<OfflineDashboardMetrics> {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = toLocalYmd(new Date());
 
   const [allSales, allProducts, allExpenses] = await Promise.all([
     db.salesQueue.toArray(),
@@ -244,57 +265,137 @@ export async function getOfflineDashboardMetrics(): Promise<OfflineDashboardMetr
     db.expenses.toArray(),
   ]);
 
-  const todaySales = allSales.filter((s) => s.created_at.startsWith(today));
-  const todayExpenses = allExpenses.filter((e) => e.created_at.startsWith(today));
+  const todaySales = allSales.filter((s) => s?.created_at && toLocalYmd(s.created_at) === today);
+  const todayExpenses = allExpenses.filter((e) => e?.created_at && toLocalYmd(e.created_at) === today);
 
   let todaySalesTotal = 0;
+  let todayDiscountTotal = 0;
   let todayCost = 0;
-  const salesByPayment: Record<string, number> = {};
+  let todayUnitsSold = 0;
+  const salesByPayment: Record<string, { revenue: number; count: number }> = {};
+  const bySellerMap = new Map<string, { seller_name: string; sales_count: number; revenue: number }>();
   const productSalesMap = new Map<string, { name: string; quantity: number; revenue: number }>();
+  const hourlyBuckets = Array.from({ length: 12 }, (_, slot) => ({
+    slot,
+    label: `${String(slot * 2).padStart(2, '0')}h`,
+    revenue: 0,
+    sales_count: 0,
+  }));
 
   for (const sale of todaySales) {
-    todaySalesTotal += Number(sale.total) || 0;
-    salesByPayment[sale.payment_method] = (salesByPayment[sale.payment_method] || 0) + Number(sale.total);
+    const saleTotal = Number(sale.total) || 0;
+    todaySalesTotal += saleTotal;
+    todayDiscountTotal += Number(sale.discount) || 0;
 
-    for (const item of sale.items) {
-      todayCost += (Number(item.cost_price) || 0) * (Number(item.quantity) || 0);
+    const method = sale.payment_method || 'cash';
+    if (!salesByPayment[method]) salesByPayment[method] = { revenue: 0, count: 0 };
+    salesByPayment[method].revenue += saleTotal;
+    salesByPayment[method].count += 1;
+
+    const sellerName = sale.seller_name || 'Seller';
+    const sellerRow = bySellerMap.get(sellerName) || { seller_name: sellerName, sales_count: 0, revenue: 0 };
+    sellerRow.sales_count += 1;
+    sellerRow.revenue += saleTotal;
+    bySellerMap.set(sellerName, sellerRow);
+
+    const createdDate = new Date(sale.created_at);
+    if (Number.isFinite(createdDate.getTime())) {
+      const slot = Math.max(0, Math.min(11, Math.floor(createdDate.getHours() / 2)));
+      hourlyBuckets[slot].revenue += saleTotal;
+      hourlyBuckets[slot].sales_count += 1;
+    }
+
+    for (const item of sale.items || []) {
+      const qty = Number(item.quantity) || 0;
+      todayUnitsSold += qty;
+      todayCost += (Number(item.cost_price) || 0) * qty;
       const key = item.product_name || 'Item';
       const curr = productSalesMap.get(key) || { name: key, quantity: 0, revenue: 0 };
-      curr.quantity += item.quantity;
-      curr.revenue += item.subtotal;
+      curr.quantity += qty;
+      curr.revenue += Number(item.subtotal) || 0;
       productSalesMap.set(key, curr);
     }
   }
 
   const todayExpensesTotal = todayExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
-  const todayProfit = Math.max(0, todaySalesTotal - todayCost - todayExpensesTotal);
+  const todayGrossProfit = todaySalesTotal - todayCost;
+  const todayNetProfit = todayGrossProfit - todayExpensesTotal;
+  const todayProfit = Math.max(0, todayNetProfit);
 
   const activeProducts = allProducts.filter((p) => p.active !== false);
-  const lowStockCount = activeProducts.filter(
-    (p) => p.stock_quantity > 0 && p.stock_quantity <= (p.low_stock_threshold || 5)
-  ).length;
-  const outOfStockCount = activeProducts.filter((p) => p.stock_quantity <= 0).length;
+  let inventoryCostValue = 0;
+  let inventoryRetailValue = 0;
+  const lowStockProducts: { id: number; name: string; stock_quantity: string; low_stock_threshold: string; unit: string }[] = [];
+  let outOfStockCount = 0;
+
+  for (const p of activeProducts) {
+    const qty = Number(p.stock_quantity) || 0;
+    const threshold = Number(p.low_stock_threshold || 5);
+    inventoryCostValue += qty * (Number(p.cost) || 0);
+    inventoryRetailValue += qty * (Number(p.price) || 0);
+    if (qty <= 0) outOfStockCount++;
+    if (qty <= threshold) {
+      lowStockProducts.push({
+        id: p.id,
+        name: p.name,
+        stock_quantity: String(qty),
+        low_stock_threshold: String(threshold),
+        unit: p.unit || 'pcs',
+      });
+    }
+  }
+  lowStockProducts.sort((a, b) => Number(a.stock_quantity) - Number(b.stock_quantity));
 
   const topSellingProducts = Array.from(productSalesMap.values())
-    .sort((a, b) => b.quantity - a.quantity)
+    .sort((a, b) => b.revenue - a.revenue)
     .slice(0, 5);
 
-  const pendingSales = allSales.filter((s) => s.status === 'pending');
-  const pendingOutbox = await db.outboxQueue.where('status').equals('pending').count();
+  const bySellerToday = Array.from(bySellerMap.values())
+    .sort((a, b) => b.revenue - a.revenue)
+    .map((s) => ({
+      seller_name: s.seller_name,
+      sales_count: String(s.sales_count),
+      revenue: String(s.revenue),
+    }));
+
+  const pendingSales = allSales.filter((s) => s.status !== 'synced');
+  const pendingOutbox = await db.outboxQueue.where('status').anyOf(['pending', 'error']).count();
 
   return {
     todaySalesTotal,
     todaySalesCount: todaySales.length,
+    todayDiscountTotal,
+    todayGrossProfit,
+    todayNetProfit,
     todayProfit,
     todayExpensesTotal,
+    todayUnitsSold,
     pendingSyncCount: pendingSales.length + pendingOutbox,
-    lowStockCount,
+    lowStockCount: lowStockProducts.filter((p) => Number(p.stock_quantity) > 0).length,
     outOfStockCount,
     totalProductsCount: activeProducts.length,
+    inventoryCostValue,
+    inventoryRetailValue,
+    lowStockProducts: lowStockProducts.slice(0, 20),
     salesByPayment,
+    bySellerToday,
     topSellingProducts,
+    hourlySales: hourlyBuckets,
     recentSales: todaySales.slice(-10).reverse(),
   };
+}
+
+/**
+ * Returns local unsynced sales made today on this device that are NOT yet on
+ * the Hub, so an online Dashboard can display accurate live totals immediately
+ * after checkout before background sync finishes.
+ */
+export async function getUnsyncedTodaySales(knownServerLocalIds: Set<string> = new Set()) {
+  const today = toLocalYmd(new Date());
+  const unsynced = await db.salesQueue.where('status').anyOf(['pending', 'error']).toArray();
+  return unsynced.filter(
+    (s) => s?.created_at && toLocalYmd(s.created_at) === today && !knownServerLocalIds.has(s.local_id)
+  );
 }
 
 // ---------------------------------------------------------------------------

@@ -184,5 +184,5 @@ console.log(' ALL REGRESSION & ARCHITECTURAL CHECKS PASSED (100% OK)');
 console.log('====================================================\n');
 
 console.log('====================================================');
-console.log(' ALL 4 NULL-COLLECTION REGRESSION TESTS PASSED');
+console.log(' ALL 5 NULL-COLLECTION REGRESSION TESTS PASSED');
 console.log('====================================================');

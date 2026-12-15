@@ -19,7 +19,7 @@ interface MoMoQRCodeProps {
   merchantNumber?: string | null;
   storeName?: string;
   onClose: () => void;
-  onConfirmPayment: () => void;
+  onConfirmPayment: (paymentReference?: string) => void;
 }
 
 export function MoMoQRCode({
@@ -33,6 +33,8 @@ export function MoMoQRCode({
   const t = useT();
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [paymentRef, setPaymentRef] = useState('');
+  const [confirmedSms, setConfirmedSms] = useState(false);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const isMTN = provider === 'momo';
@@ -231,18 +233,43 @@ export function MoMoQRCode({
                 </div>
               </div>
 
-              {/* Action Buttons */}
-              <div className="pt-1 space-y-1.5">
+              {/* Action Buttons — require explicit manual verification since USSD QR does not auto-verify settlement */}
+              <div className="pt-1 space-y-2">
                 <div className="flex items-start gap-1.5 text-left bg-amber-50/70 border border-amber-200/70 rounded-xl p-2">
                   <AlertTriangle size={14} className="text-amber-600 shrink-0 mt-0.5" />
                   <p className="text-[11px] font-medium text-amber-900 leading-snug">
                     {t('momo.confirmHint', { provider: providerName })}
                   </p>
                 </div>
+
+                <div className="text-left">
+                  <input
+                    type="text"
+                    value={paymentRef}
+                    onChange={(e) => setPaymentRef(e.target.value)}
+                    placeholder="Transaction / SMS ID (optional)"
+                    maxLength={80}
+                    className="input !py-2 !min-h-[38px] text-xs font-mono"
+                  />
+                </div>
+
+                <label className="flex items-start gap-2 text-left cursor-pointer select-none px-1">
+                  <input
+                    type="checkbox"
+                    checked={confirmedSms}
+                    onChange={(e) => setConfirmedSms(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-royal-600 focus:ring-royal-500"
+                  />
+                  <span className="text-[11px] font-semibold text-slate-700 leading-snug">
+                    I verified the {providerName} confirmation SMS on the store phone
+                  </span>
+                </label>
+
                 <button
                   type="button"
-                  onClick={onConfirmPayment}
-                  className={`w-full py-3 px-4 rounded-xl font-display font-bold text-white text-xs sm:text-sm shadow-md transition active:scale-[0.98] flex items-center justify-center gap-2 ${
+                  disabled={!confirmedSms}
+                  onClick={() => onConfirmPayment(paymentRef.trim() || undefined)}
+                  className={`w-full py-3 px-4 rounded-xl font-display font-bold text-white text-xs sm:text-sm shadow-md transition active:scale-[0.98] disabled:opacity-40 disabled:pointer-events-none flex items-center justify-center gap-2 ${
                     isMTN
                       ? 'bg-amber-600 hover:bg-amber-700 shadow-amber-500/20'
                       : 'bg-orange-600 hover:bg-orange-700 shadow-orange-500/20'

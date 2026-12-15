@@ -300,11 +300,11 @@ const HANDLERS = {
   async seller_performance(storeId, q) {
     const { where, params } = scoped(q.period, storeId);
     const { rows } = await pool.query(
-      `SELECT u.name AS label, COUNT(*) AS sales_count,
+      `SELECT COALESCE(u.name, 'Unknown') AS label, COUNT(*) AS sales_count,
               COALESCE(SUM(s.total),0) AS revenue, COALESCE(SUM(s.discount),0) AS discount
-       FROM sales s JOIN users u ON u.id = s.seller_id
+       FROM sales s LEFT JOIN users u ON u.id = s.seller_id
        WHERE ${where}
-       GROUP BY u.name ORDER BY revenue DESC`,
+       GROUP BY COALESCE(u.name, 'Unknown') ORDER BY revenue DESC`,
       params
     );
     // If the question named somebody, answer about them specifically.

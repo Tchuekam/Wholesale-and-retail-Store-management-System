@@ -19,7 +19,7 @@ import { runMigrations } from './lib/migrate.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-in-prod';
+import { JWT_SECRET } from './middleware/auth.js';
 let server;
 let baseUrl;
 
@@ -121,6 +121,7 @@ describe('MAGIDA Extreme Forensic Reliability & Hardening Suite', async () => {
 
   after(async () => {
     if (server) await new Promise((resolve) => server.close(resolve));
+    await pool.end();
   });
 
   it('MAG-001: Cross-tenant category_id injection is prevented on product creation', async () => {

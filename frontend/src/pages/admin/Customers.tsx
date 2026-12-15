@@ -4,7 +4,7 @@ import {
   Users, UserPlus, Search, X, Loader2, MessageCircle, Crown, Star,
   Gift, RefreshCw, Check, TrendingDown,
 } from 'lucide-react';
-import { api } from '../../lib/api';
+import { api, shouldFallBackOffline } from '../../lib/api';
 import { getOfflineCustomers, saveOfflineCustomer } from '../../lib/offlineData';
 import { formatMoney, formatNumber, formatDate } from '../../lib/format';
 import { PageHeader, EmptyState } from '../../components/ui/Surface';
@@ -571,7 +571,8 @@ function AddCustomer({ onClose, onDone }: { onClose: () => void; onDone: () => v
     try {
       try {
         await api.post('/customers', form, { timeout: 4000 });
-      } catch {
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
         await saveOfflineCustomer(form);
       }
       toast.success(t('customers.added'));

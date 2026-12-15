@@ -18,9 +18,24 @@ const today = () => `(now() AT TIME ZONE '${TZ}')::date`;
 
 const GROUPS = { day: 'day', week: 'week', month: 'month' };
 
+function formatDateInTz(date, timeZone = TZ) {
+  try {
+    // en-CA emits YYYY-MM-DD cleanly
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
 function dateRange(query) {
-  const defaultTo = new Date().toISOString().slice(0, 10);
-  const defaultFrom = new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10);
+  const now = new Date();
+  const defaultTo = formatDateInTz(now);
+  const defaultFrom = formatDateInTz(new Date(now.getTime() - 29 * 86400000));
   const to = query.to && isValidIsoDate(String(query.to)) ? String(query.to).trim() : defaultTo;
   const from = query.from && isValidIsoDate(String(query.from)) ? String(query.from).trim() : defaultFrom;
   return { from, to };
@@ -35,80 +50,104 @@ const IN_RANGE = `s.store_id = $1 AND ${localDate('s.created_at')} BETWEEN $2 AN
 router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
   const storeId = req.user.store_id;
 
-  const [totals, cogs, lowStock, topProducts, bySeller, recentSales, inventory, payments, expensesRes] = await Promise.all([
-    pool.query(
-      `SELECT COALESCE(SUM(total), 0) AS revenue,
-              COUNT(*) AS sales_count,
-              COALESCE(SUM(discount), 0) AS discount
-       FROM sales s WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}`,
-      [storeId]
-    ),
-    pool.query(
-      `SELECT COALESCE(SUM(si.cost_price * si.quantity), 0) AS cogs,
-              COALESCE(SUM(si.quantity), 0) AS units_sold
-       FROM sale_items si JOIN sales s ON s.id = si.sale_id
-       WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}`,
-      [storeId]
-    ),
-    pool.query(
-      `SELECT id, name, stock_quantity, low_stock_threshold, unit
-       FROM products
-       WHERE store_id = $1 AND active = true AND stock_quantity <= low_stock_threshold
-       ORDER BY stock_quantity ASC LIMIT 20`,
-      [storeId]
-    ),
-    pool.query(
-      `SELECT si.product_name, SUM(si.quantity) AS units_sold, SUM(si.subtotal) AS revenue
-       FROM sale_items si JOIN sales s ON s.id = si.sale_id
-       WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
-       GROUP BY si.product_name ORDER BY revenue DESC LIMIT 5`,
-      [storeId]
-    ),
-    pool.query(
-      `SELECT COALESCE(u.name, 'Unknown Seller') AS seller_name, COUNT(*) AS sales_count, COALESCE(SUM(s.total), 0) AS revenue
-       FROM sales s LEFT JOIN users u ON u.id = s.seller_id
-       WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
-       GROUP BY u.name ORDER BY revenue DESC`,
-      [storeId]
-    ),
-    pool.query(
-      `SELECT s.id, s.receipt_number, s.total, s.payment_method, s.created_at, COALESCE(u.name, 'Unknown Seller') AS seller_name,
-              (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) AS item_count
-       FROM sales s LEFT JOIN users u ON u.id = s.seller_id
-       WHERE s.store_id = $1 ORDER BY s.created_at DESC LIMIT 8`,
-      [storeId]
-    ),
-    pool.query(
-      `SELECT COALESCE(SUM(stock_quantity * cost), 0) AS cost_value,
-              COALESCE(SUM(stock_quantity * price), 0) AS retail_value,
-              COUNT(*) AS product_count
-       FROM products WHERE store_id = $1 AND active = true`,
-      [storeId]
-    ),
-    pool.query(
-      `SELECT payment_method, COUNT(*) AS sales_count, COALESCE(SUM(total), 0) AS revenue
-       FROM sales s WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
-       GROUP BY payment_method ORDER BY revenue DESC`,
-      [storeId]
-    ),
-    pool.query(
-      `SELECT COALESCE(SUM(amount), 0) AS total_expenses
-       FROM expenses WHERE store_id = $1 AND ${localDate('created_at')} = ${today()}`,
-      [storeId]
-    ),
-  ]);
+  const [totals, cogs, lowStock, topProducts, bySeller, recentSales, inventory, payments, expensesRes, hourlyRes] =
+    await Promise.all([
+      pool.query(
+        `SELECT COALESCE(SUM(total), 0) AS revenue,
+                COUNT(*) AS sales_count,
+                COALESCE(SUM(discount), 0) AS discount
+         FROM sales s WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}`,
+        [storeId]
+      ),
+      pool.query(
+        `SELECT COALESCE(SUM(si.cost_price * si.quantity), 0) AS cogs,
+                COALESCE(SUM(si.quantity), 0) AS units_sold
+         FROM sale_items si JOIN sales s ON s.id = si.sale_id
+         WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}`,
+        [storeId]
+      ),
+      pool.query(
+        `SELECT id, name, stock_quantity, low_stock_threshold, unit
+         FROM products
+         WHERE store_id = $1 AND active = true AND stock_quantity <= low_stock_threshold
+         ORDER BY stock_quantity ASC LIMIT 20`,
+        [storeId]
+      ),
+      pool.query(
+        `SELECT si.product_name, SUM(si.quantity) AS units_sold, SUM(si.subtotal) AS revenue
+         FROM sale_items si JOIN sales s ON s.id = si.sale_id
+         WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
+         GROUP BY si.product_name ORDER BY revenue DESC LIMIT 5`,
+        [storeId]
+      ),
+      pool.query(
+        `SELECT COALESCE(u.name, 'Unknown Seller') AS seller_name, COUNT(*) AS sales_count, COALESCE(SUM(s.total), 0) AS revenue
+         FROM sales s LEFT JOIN users u ON u.id = s.seller_id
+         WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
+         GROUP BY u.name ORDER BY revenue DESC`,
+        [storeId]
+      ),
+      pool.query(
+        `SELECT s.id, s.local_id, s.receipt_number, s.total, s.payment_method, s.created_at, COALESCE(u.name, 'Unknown Seller') AS seller_name,
+                (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) AS item_count
+         FROM sales s LEFT JOIN users u ON u.id = s.seller_id
+         WHERE s.store_id = $1 ORDER BY s.created_at DESC LIMIT 8`,
+        [storeId]
+      ),
+      pool.query(
+        `SELECT COALESCE(SUM(stock_quantity * cost), 0) AS cost_value,
+                COALESCE(SUM(stock_quantity * price), 0) AS retail_value,
+                COUNT(*) AS product_count
+         FROM products WHERE store_id = $1 AND active = true`,
+        [storeId]
+      ),
+      pool.query(
+        `SELECT payment_method, COUNT(*) AS sales_count, COALESCE(SUM(total), 0) AS revenue
+         FROM sales s WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
+         GROUP BY payment_method ORDER BY revenue DESC`,
+        [storeId]
+      ),
+      pool.query(
+        `SELECT COALESCE(SUM(amount), 0) AS total_expenses
+         FROM expenses WHERE store_id = $1 AND ${localDate('created_at')} = ${today()}`,
+        [storeId]
+      ),
+      pool.query(
+        `SELECT FLOOR(EXTRACT(HOUR FROM ${localTs('s.created_at')}) / 2)::int AS slot,
+                COALESCE(SUM(s.total), 0) AS revenue,
+                COUNT(*) AS sales_count
+         FROM sales s
+         WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
+         GROUP BY slot ORDER BY slot ASC`,
+        [storeId]
+      ),
+    ]);
 
   const revenue = Number(totals.rows[0].revenue);
   const costOfGoods = Number(cogs.rows[0].cogs);
   const todayExpenses = Number(expensesRes.rows[0]?.total_expenses || 0);
+  const grossProfit = revenue - costOfGoods;
+  const netProfit = grossProfit - todayExpenses;
+
+  // 12 real two-hour activity buckets (00:00..23:59 in store timezone)
+  const hourlyMap = new Map(hourlyRes.rows.map((r) => [Number(r.slot), { revenue: Number(r.revenue), sales_count: Number(r.sales_count) }]));
+  const hourlySales = Array.from({ length: 12 }, (_, slot) => ({
+    slot,
+    label: `${String(slot * 2).padStart(2, '0')}h`,
+    revenue: hourlyMap.get(slot)?.revenue ?? 0,
+    sales_count: hourlyMap.get(slot)?.sales_count ?? 0,
+  }));
 
   res.json({
     today_revenue: revenue,
     today_sales_count: Number(totals.rows[0].sales_count),
     today_discount: Number(totals.rows[0].discount),
-    today_profit: Math.max(0, revenue - costOfGoods - todayExpenses),
+    today_gross_profit: grossProfit,
+    today_net_profit: netProfit,
+    today_profit: Math.max(0, netProfit),
     today_expenses: todayExpenses,
     today_units_sold: Number(cogs.rows[0].units_sold),
+    hourly_sales: hourlySales,
     inventory_cost_value: Number(inventory.rows[0].cost_value),
     inventory_retail_value: Number(inventory.rows[0].retail_value),
     product_count: Number(inventory.rows[0].product_count),
@@ -143,7 +182,7 @@ router.get('/summary', requireAuth, requireManager, async (req, res) => {
   const group = GROUPS[req.query.group] || 'day';
   const params = [req.user.store_id, from, to];
 
-  const [series, totals, cogs] = await Promise.all([
+  const [series, totals, cogs, expensesRes] = await Promise.all([
     // Buckets are emitted as plain YYYY-MM-DD text. A DATE would come back as a
     // JS Date at UTC midnight and shift a day for any client behind UTC.
     pool.query(
@@ -174,10 +213,19 @@ router.get('/summary', requireAuth, requireManager, async (req, res) => {
        FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE ${IN_RANGE}`,
       params
     ),
+    pool.query(
+      `SELECT COALESCE(SUM(amount), 0) AS total_expenses
+       FROM expenses
+       WHERE store_id = $1 AND ${localDate('created_at')} BETWEEN $2 AND $3`,
+      params
+    ),
   ]);
 
   const revenue = Number(totals.rows[0].revenue);
   const costOfGoods = Number(cogs.rows[0].cogs);
+  const expensesTotal = Number(expensesRes.rows[0]?.total_expenses || 0);
+  const grossProfit = revenue - costOfGoods;
+  const netProfit = grossProfit - expensesTotal;
 
   res.json({
     from,
@@ -196,7 +244,10 @@ router.get('/summary', requireAuth, requireManager, async (req, res) => {
       discount: Number(totals.rows[0].discount),
       units_sold: Number(cogs.rows[0].units_sold),
       cost_of_goods: costOfGoods,
-      profit: revenue - costOfGoods,
+      gross_profit: grossProfit,
+      expenses: expensesTotal,
+      net_profit: netProfit,
+      profit: grossProfit,
       average_sale: Number(totals.rows[0].sales_count) ? revenue / Number(totals.rows[0].sales_count) : 0,
     },
   });
@@ -291,7 +342,9 @@ router.get('/sales/list', requireAuth, requireManager, async (req, res) => {
   }
   if (req.query.q) {
     params.push(`%${String(req.query.q).trim()}%`);
-    filters.push(`(s.receipt_number ILIKE $${params.length} OR CAST(s.id AS TEXT) ILIKE $${params.length})`);
+    filters.push(
+      `(s.receipt_number ILIKE $${params.length} OR CAST(s.id AS TEXT) ILIKE $${params.length} OR s.customer_name ILIKE $${params.length} OR s.customer_phone ILIKE $${params.length} OR s.payment_reference ILIKE $${params.length})`
+    );
   }
   const where = filters.join(' AND ');
 

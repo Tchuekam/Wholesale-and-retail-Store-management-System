@@ -57,16 +57,37 @@ app.use((req, res, next) => {
   next();
 });
 
-const corsOrigin = process.env.CORS_ORIGIN
-  ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean)
-  : '*';
+const allowedCorsOrigins = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(',')
+      .map((o) => o.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  : null;
 
 app.use(
   cors({
-    origin: corsOrigin,
-    credentials: corsOrigin !== '*',
+    origin: allowedCorsOrigins
+      ? (origin, callback) => {
+          // Allow same-origin / non-browser requests (no Origin header) or normalized allowlist matches
+          if (!origin) return callback(null, true);
+          const normalized = String(origin).trim().replace(/\/+$/, '');
+          if (allowedCorsOrigins.includes(normalized)) {
+            return callback(null, true);
+          }
+          return callback(null, false);
+        }
+      : '*',
+    credentials: Boolean(allowedCorsOrigins),
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-device-id', 'X-Requested-With', 'Accept', 'Origin', 'Access-Control-Request-Private-Network'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'x-device-id',
+      'X-Idempotency-Key',
+      'X-Requested-With',
+      'Accept',
+      'Origin',
+      'Access-Control-Request-Private-Network',
+    ],
     exposedHeaders: ['X-App-Version', 'X-Commit-Sha'],
   })
 );
@@ -193,6 +214,16 @@ if (process.env.SERVE_STATIC !== 'false' && fs.existsSync(path.join(staticDir, '
       },
     })
   );
+
+  // On local Store Hubs without locally staged APK files in frontend/dist/downloads,
+  // route /downloads/* cleanly through the backend downloads controller instead of
+  // falling through to SPA index.html.
+  app.get('/downloads/MAGIDA-latest.apk', (req, res) => {
+    res.redirect(302, '/api/downloads/magida.apk?source=hub_download');
+  });
+  app.get('/downloads/latest.json', (req, res) => {
+    res.redirect(302, '/api/downloads/manifest');
+  });
 
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api/')) return next();

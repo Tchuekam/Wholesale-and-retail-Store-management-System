@@ -94,11 +94,11 @@ router.get('/summary', requireAuth, requireManager, async (req, res) => {
     average_basket:
       customers.length > 0
         ? Number(
-            (
-              customers.reduce((s, c) => s + c.total_spent, 0) /
-              Math.max(1, customers.reduce((s, c) => s + c.visit_count, 0))
-            ).toFixed(2)
-          )
+          (
+            customers.reduce((s, c) => s + c.total_spent, 0) /
+            Math.max(1, customers.reduce((s, c) => s + c.visit_count, 0))
+          ).toFixed(2)
+        )
         : 0,
   });
 });
@@ -209,15 +209,35 @@ router.get('/:id', requireAuth, requireManager, async (req, res) => {
 router.post('/', requireAuth, requireManager, async (req, res) => {
   const name = text(req.body?.name, 120);
   const phone = text(req.body?.phone, 40);
+  const localId = text(req.body?.local_id, 128) || text(req.headers['x-idempotency-key'], 128);
   if (!name && !phone) return res.status(400).json({ error: 'A name or a phone number is required' });
+
+  if (localId) {
+    const existing = await pool.query(
+      'SELECT * FROM customers WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+      [req.user.store_id, localId]
+    );
+    if (existing.rows[0]) return res.status(200).json(existing.rows[0]);
+  }
+
   try {
     const { rows } = await pool.query(
-      `INSERT INTO customers (store_id, name, phone, email, notes) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-      [req.user.store_id, name, phone, text(req.body?.email, 120), text(req.body?.notes, 500)]
+      `INSERT INTO customers (store_id, local_id, name, phone, email, notes)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [req.user.store_id, localId, name, phone, text(req.body?.email, 120), text(req.body?.notes, 500)]
     );
     res.status(201).json(rows[0]);
   } catch (err) {
-    if (err.code === '23505') return res.status(409).json({ error: 'A customer with that phone number already exists' });
+    if (err.code === '23505') {
+      if (localId) {
+        const existing = await pool.query(
+          'SELECT * FROM customers WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+          [req.user.store_id, localId]
+        );
+        if (existing.rows[0]) return res.status(200).json(existing.rows[0]);
+      }
+      return res.status(409).json({ error: 'A customer with that phone number already exists' });
+    }
     throw err;
   }
 });

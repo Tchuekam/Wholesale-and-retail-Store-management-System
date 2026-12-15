@@ -664,9 +664,11 @@ function SellerActivityModal({
   onToggleActive: (s: Staff) => void;
   busyId: number | null;
 }) {
+  const toast = useToast();
   const [sales, setSales] = useState<SellerSaleItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [salesError, setSalesError] = useState<string | null>(null);
   const [selectedReceipt, setSelectedReceipt] = useState<ReceiptData | null>(null);
   const [loadingReceipt, setLoadingReceipt] = useState(false);
 
@@ -676,8 +678,9 @@ function SellerActivityModal({
     try {
       const res = await api.get<{ sales: SellerSaleItem[] }>(`/reports/sales/list?seller_id=${seller.id}&limit=50`);
       setSales(res.sales || []);
-    } catch {
-      // ignore
+      setSalesError(null);
+    } catch (err: any) {
+      if (!quiet) setSalesError(err?.message || 'Could not load transactions');
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -687,7 +690,9 @@ function SellerActivityModal({
   useEffect(() => {
     fetchSales();
     const interval = setInterval(() => {
-      fetchSales(true);
+      if (document.visibilityState === 'visible') {
+        fetchSales(true);
+      }
     }, 5000);
     return () => clearInterval(interval);
   }, [fetchSales]);
@@ -716,8 +721,8 @@ function SellerActivityModal({
         change: Math.max(0, Number(detail.amount_paid ?? detail.total) - Number(detail.total)),
         synced: true,
       });
-    } catch {
-      // ignore
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not load receipt');
     } finally {
       setLoadingReceipt(false);
     }
@@ -863,6 +868,13 @@ function SellerActivityModal({
 
             {loading ? (
               <SkeletonCards rows={3} />
+            ) : salesError ? (
+              <div className="card p-5 text-center space-y-2">
+                <div className="text-xs text-danger font-medium">{salesError}</div>
+                <button type="button" onClick={() => fetchSales()} className="btn-secondary !py-1.5 !px-3 text-xs">
+                  Retry
+                </button>
+              </div>
             ) : sales.length === 0 ? (
               <div className="card p-6 text-center text-xs text-ink/40">
                 No transactions recorded for {seller.name} yet.

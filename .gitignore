@@ -3,6 +3,7 @@ dist/
 .env
 .env.local
 .env.*.local
+.jwt-secret
 *.log
 .DS_Store
 dev-dist/
@@ -25,5 +26,6 @@ frontend/android/app/src/main/assets/public/
 frontend/android/app/src/main/assets/capacitor.config.json
 frontend/android/app/src/main/assets/capacitor.plugins.json
 .claude/
+.agents/
 .netlify/
 frontend/public/downloads/*.apk

@@ -429,7 +429,7 @@ export default function POS() {
     }
   }
 
-  async function checkout(skipQr = false) {
+  async function checkout(skipQr = false, paymentReference?: string) {
     if (cart.length === 0 || checkingOut || checkoutLockRef.current || quoteLockRef.current) return;
     if (shortPaid) {
       flash(t('pos.shortPaidToast'));
@@ -473,6 +473,8 @@ export default function POS() {
           total,
           payment_method: payment,
           amount_paid: paid,
+          payment_reference: paymentReference || null,
+          payment_verified: payment === 'momo' || payment === 'om' ? Boolean(skipQr) : true,
           created_at: createdAt,
           status: 'pending',
           attempts: 0,
@@ -1106,9 +1108,9 @@ export default function POS() {
           merchantNumber={qrModal === 'momo' ? store?.momo_number : store?.om_number}
           storeName={store?.name}
           onClose={() => setQrModal(null)}
-          onConfirmPayment={() => {
+          onConfirmPayment={(ref) => {
             setQrModal(null);
-            checkout(true);
+            checkout(true, ref);
           }}
         />
       )}

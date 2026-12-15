@@ -58,10 +58,27 @@ export default function Login() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [emergencyModalOpen, setEmergencyModalOpen] = useState(false);
   const [discoveredHub, setDiscoveredHub] = useState<DiscoveredHub | null>(null);
+  const [guestAllowed, setGuestAllowed] = useState(true);
   const [isDiscovering, setIsDiscovering] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [manualServerUrl, setManualServerUrl] = useState(() => getSavedServerUrl() || '');
   const [manualState, setManualState] = useState<'idle' | 'testing' | 'ok' | 'fail'>('idle');
+
+  const checkGuestAvailability = async () => {
+    try {
+      const status = await api.get<{ setup_completed?: boolean; guest_allowed?: boolean }>('/setup/status', {
+        timeout: 3000,
+        noRetry: true,
+      });
+      if (typeof status?.guest_allowed === 'boolean') {
+        setGuestAllowed(status.guest_allowed);
+      } else if (status?.setup_completed === true) {
+        setGuestAllowed(false);
+      }
+    } catch {
+      // Offline / static host — keep current availability
+    }
+  };
 
   const runDiscovery = async () => {
     setIsDiscovering(true);
@@ -69,8 +86,10 @@ export default function Login() {
       const hubs = await discoverLocalHubs();
       if (hubs.length > 0) {
         setDiscoveredHub(hubs[0]);
+        if (hubs[0].setup_completed === true) setGuestAllowed(false);
         setServerUrl(hubs[0].url);
         fetchStaff();
+        void checkGuestAvailability();
       }
     } catch {}
     setIsDiscovering(false);
@@ -95,6 +114,7 @@ export default function Login() {
   useEffect(() => {
     runDiscovery();
     fetchStaff();
+    void checkGuestAvailability();
   }, []);
 
   if (user) return <Navigate to={user.role === 'seller' ? '/pos' : '/admin'} replace />;
@@ -330,14 +350,16 @@ export default function Login() {
                   </p>
                 </div>
                 <div className="pt-1 flex flex-col gap-2">
-                  <button
-                    type="button"
-                    onClick={handleGuest}
-                    className="pill-action w-full text-xs !py-2.5"
-                  >
-                    <span>{t('welcome.continueAsGuest')}</span>
-                    <ArrowRight size={14} />
-                  </button>
+                  {guestAllowed && (
+                    <button
+                      type="button"
+                      onClick={handleGuest}
+                      className="pill-action w-full text-xs !py-2.5"
+                    >
+                      <span>{t('welcome.continueAsGuest')}</span>
+                      <ArrowRight size={14} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setScannerOpen(true)}
@@ -361,14 +383,16 @@ export default function Login() {
             {/* Bottom Actions for when staff exist */}
             {staff.length > 0 && (
               <div className="pt-3 border-t border-stone-200/60 dark:border-stone-800 flex flex-col gap-2">
-                <button
-                  type="button"
-                  onClick={handleGuest}
-                  className="pill-action w-full text-xs !py-2.5"
-                >
-                  <span>{t('welcome.continueAsGuest')}</span>
-                  <ArrowRight size={13} />
-                </button>
+                {guestAllowed && (
+                  <button
+                    type="button"
+                    onClick={handleGuest}
+                    className="pill-action w-full text-xs !py-2.5"
+                  >
+                    <span>{t('welcome.continueAsGuest')}</span>
+                    <ArrowRight size={13} />
+                  </button>
+                )}
 
                 <button
                   type="button"

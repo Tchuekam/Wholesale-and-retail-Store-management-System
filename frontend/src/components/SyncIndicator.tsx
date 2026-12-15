@@ -1,12 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { CloudOff, CloudUpload, RefreshCw, CheckCircle2 } from 'lucide-react';
-import { subscribeSyncStatus, runSync, type SyncStatus } from '../lib/sync';
+import { CloudOff, CloudUpload, RefreshCw, CheckCircle2, AlertTriangle, Lock } from 'lucide-react';
+import { subscribeSyncStatus, runSync, retryFailedSyncItems, type SyncStatus } from '../lib/sync';
 import { useT } from '../lib/i18n';
 
 /**
- * One pill that always answers "is my work safe?" without explaining sync.
- * Offline and pending are both reassuring states, not errors — the seller only
- * ever needs to know that nothing has been lost.
+ * Unified connectivity & sync pill that always answers "is my work safe?"
+ * while honestly surfacing Hub reachability, auth blocks, and stuck/failed items.
  */
 export function SyncIndicator() {
   const t = useT();
@@ -16,26 +15,24 @@ export function SyncIndicator() {
 
   if (!status) return null;
 
-  // Below the xs breakpoint the label is hidden and this becomes an icon-only
-  // control, so it carries its own hit area and an aria-label rather than
-  // relying on a title a phone will never show.
   const base =
     'flex items-center justify-center gap-1.5 rounded-full px-3 py-2 text-xs font-semibold ' +
-    'min-h-[44px] min-w-[44px] whitespace-nowrap';
+    'min-h-[44px] min-w-[44px] whitespace-nowrap transition active:scale-95';
 
   if (!status.online) {
+    const unsynced = status.pendingCount + status.failedCount;
     return (
       <button
-        onClick={() => runSync()}
+        onClick={() => runSync({ force: true })}
         className={`${base} bg-ink/[0.06] text-ink/60`}
         title={t('sync.offlineHint')}
         aria-label={t('sync.offline')}
       >
         <CloudOff size={14} />
         <span className="hidden xs:inline">{t('sync.offline')}</span>
-        {status.pendingCount > 0 && (
+        {unsynced > 0 && (
           <span className="bg-ink/60 text-white rounded-full px-1.5 min-w-[18px] text-center text-[10px] tabular-nums">
-            {status.pendingCount}
+            {unsynced}
           </span>
         )}
       </button>
@@ -51,15 +48,51 @@ export function SyncIndicator() {
     );
   }
 
-  if (status.pendingCount > 0) {
+  if (status.authRequired) {
+    const unsynced = status.pendingCount + status.failedCount;
     return (
       <button
-        onClick={() => runSync()}
-        className={`${base} bg-amber-400/15 text-amber-600`}
-        title={t('sync.pendingHint')}
+        onClick={() => runSync({ force: true })}
+        className={`${base} bg-amber-500/15 text-amber-700 border border-amber-500/30`}
+        title={status.lastError || t('sync.pendingHint')}
+        aria-label={status.lastError || t('sync.pending')}
+      >
+        <Lock size={14} />
+        <span className="hidden xs:inline">{t('auth.signIn')}</span>
+        {unsynced > 0 && (
+          <span className="bg-amber-600 text-white rounded-full px-1.5 min-w-[18px] text-center text-[10px] tabular-nums">
+            {unsynced}
+          </span>
+        )}
+      </button>
+    );
+  }
+
+  if (status.failedCount > 0) {
+    return (
+      <button
+        onClick={() => retryFailedSyncItems()}
+        className={`${base} bg-rose-500/15 text-rose-700 border border-rose-500/30`}
+        title={status.lastError ? `${status.lastError} — Click to retry` : t('common.retry')}
+        aria-label={status.lastError || t('common.retry')}
+      >
+        <AlertTriangle size={14} />
+        <span className="tabular-nums">{status.failedCount}</span>
+        <span className="hidden xs:inline">{t('common.retry')}</span>
+      </button>
+    );
+  }
+
+  if (status.pendingCount > 0) {
+    const hasRetries = status.stuckCount > 0;
+    return (
+      <button
+        onClick={() => runSync({ force: true })}
+        className={`${base} ${hasRetries ? 'bg-amber-500/20 text-amber-700 border border-amber-500/30' : 'bg-amber-400/15 text-amber-600'}`}
+        title={status.lastError || t('sync.pendingHint')}
         aria-label={t('sync.pending')}
       >
-        <CloudUpload size={14} />
+        {hasRetries ? <AlertTriangle size={14} /> : <CloudUpload size={14} />}
         <span className="tabular-nums">{status.pendingCount}</span>
         <span className="hidden xs:inline">{t('sync.pending')}</span>
       </button>
@@ -68,7 +101,7 @@ export function SyncIndicator() {
 
   return (
     <button
-      onClick={() => runSync()}
+      onClick={() => runSync({ force: true })}
       className={`${base} bg-royal-100 text-royal-600`}
       title={
         status.lastSyncedAt

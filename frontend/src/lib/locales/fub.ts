@@ -1,10 +1,12 @@
 import type { en } from './en';
+import { fr } from './fr';
 
 /**
  * Fulfulbe (Pulaar / Adamawa Fulfulde) locale dictionary — tailored for shop operations,
  * commercial trading, and till management across Northern Cameroon.
+ * Spreads `fr` as the regional base so every key in `en` is guaranteed present and typed.
  */
-export const fub: Record<string, string> = {
+const fubOverrides: Record<string, string> = {
   // --- Common ---
   'common.save': 'Moga / Resoo',
   'common.saving': 'Ɗon resou…',
@@ -500,3 +502,8 @@ export const fub: Record<string, string> = {
   'setup.storeCreated': 'Boutique créée',
   'setup.skipPin': 'Passer pour l’instant — je le ferai plus tard',
 };
+
+export const fub: Record<keyof typeof en, string> = {
+  ...fr,
+  ...fubOverrides,
+} as Record<keyof typeof en, string>;

@@ -11,8 +11,19 @@ import { getDeviceToken } from './devicePairing';
 const DEFAULT_TIMEOUT = 15_000;
 const HEALTH_TIMEOUT = 4_000;
 
+export function isOfflineToken(token: string | null | undefined): boolean {
+  return Boolean(token && token.startsWith('offline_jwt_'));
+}
+
+export function hasRealAuthToken(): boolean {
+  const token = localStorage.getItem('auth_token');
+  return Boolean(token && !isOfflineToken(token));
+}
+
 function getToken(): string | null {
-  return localStorage.getItem('auth_token') || getDeviceToken();
+  const userToken = localStorage.getItem('auth_token');
+  if (userToken && !isOfflineToken(userToken)) return userToken;
+  return getDeviceToken();
 }
 
 let cachedDeviceId: string | null = null;
@@ -237,15 +248,28 @@ export function shouldFallBackOffline(err: unknown): boolean {
 }
 
 /**
- * Is the server actually reachable right now?
+ * Is the Store Hub actually reachable right now?
+ *
+ * Intentionally does NOT gate on `navigator.onLine` because counter tablets
+ * and desktops frequently connect to a LAN-only Store Hub (192.168.x.x:4000)
+ * over Wi-Fi with no upstream internet access. Also validates JSON `{ ok: true }`
+ * so static SPA hosts (e.g. Netlify catch-all serving HTTP 200 index.html) or
+ * captive portals are never falsely classified as a live backend.
  */
 export async function isServerReachable(): Promise<boolean> {
-  if (!navigator.onLine) return false;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT);
   try {
-    const res = await fetch(`${getApiBase()}/health`, { method: 'GET', signal: controller.signal, cache: 'no-store' });
-    return res.ok;
+    const res = await fetch(`${getApiBase()}/health`, {
+      method: 'GET',
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    if (!res.ok) return false;
+    const ct = res.headers.get('content-type') || '';
+    if (!/\bapplication\/json\b/i.test(ct)) return false;
+    const body = await res.json().catch(() => null);
+    return Boolean(body && body.ok === true);
   } catch {
     return false;
   } finally {

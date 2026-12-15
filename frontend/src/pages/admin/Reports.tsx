@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { TrendingUp, Receipt, Wallet, Tag, BarChart3 } from 'lucide-react';
 import { api } from '../../lib/api';
-import { formatMoney, formatNumber, formatBucket, paymentLabel } from '../../lib/format';
+import { formatMoney, formatNumber, formatBucket, paymentLabel, localIsoDate, daysAgoLocalIso } from '../../lib/format';
 import { Skeleton, SkeletonStats } from '../../components/ui/Skeleton';
 import { RevenueTrend, ChartLegend, RankedBars, TrendTable, SERIES } from '../../components/ui/Chart';
 import { useT } from '../../lib/i18n';
@@ -19,6 +19,9 @@ interface Summary {
     discount: number;
     units_sold: number;
     cost_of_goods: number;
+    gross_profit?: number;
+    expenses?: number;
+    net_profit?: number;
     profit: number;
     average_sale: number;
   };
@@ -31,15 +34,11 @@ interface Breakdown {
   by_payment_method: { payment_method: string; sales_count: string; revenue: string }[];
 }
 
-function isoDate(d: Date) {
-  return d.toISOString().slice(0, 10);
-}
-
 export default function Reports() {
   const t = useT();
   const [preset, setPreset] = useState('30d');
-  const [from, setFrom] = useState(isoDate(new Date(Date.now() - 29 * 86400000)));
-  const [to, setTo] = useState(isoDate(new Date()));
+  const [from, setFrom] = useState(() => daysAgoLocalIso(29));
+  const [to, setTo] = useState(() => localIsoDate());
   const [group, setGroup] = useState<Group>('day');
   const [summary, setSummary] = useState<Summary | null>(null);
   const [breakdown, setBreakdown] = useState<Breakdown | null>(null);
@@ -88,8 +87,8 @@ export default function Reports() {
     const p = presets.find((x) => x.key === key);
     if (!p) return;
     setPreset(key);
-    setFrom(isoDate(new Date(Date.now() - p.days * 86400000)));
-    setTo(isoDate(new Date()));
+    setFrom(daysAgoLocalIso(p.days));
+    setTo(localIsoDate());
     setGroup(p.group);
   }
 
@@ -198,20 +197,25 @@ export default function Reports() {
           {/* Headline */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
             <Stat icon={TrendingUp} label="Revenue" value={formatMoney(summary.totals.revenue)} />
-            <Stat icon={Wallet} label="Est. profit" value={formatMoney(summary.totals.profit)} />
+            <Stat
+              icon={Wallet}
+              label="Net profit"
+              value={formatMoney(summary.totals.net_profit ?? summary.totals.profit)}
+            />
             <Stat icon={Receipt} label="Transactions" value={String(summary.totals.sales_count)} />
             <Stat icon={Tag} label="Average sale" value={formatMoney(summary.totals.average_sale)} />
           </div>
 
-          <div className="card p-4 sm:p-5 grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+          <div className="card p-4 sm:p-5 grid grid-cols-2 sm:grid-cols-5 gap-3 text-sm">
             <Figure label="Items sold" value={formatNumber(summary.totals.units_sold, 0)} />
             <Figure label="Cost of goods" value={formatMoney(summary.totals.cost_of_goods)} />
-            <Figure label="Discounts given" value={formatMoney(summary.totals.discount)} />
+            <Figure label="Gross profit" value={formatMoney(summary.totals.gross_profit ?? summary.totals.profit)} />
+            <Figure label="Expenses" value={formatMoney(summary.totals.expenses ?? 0)} />
             <Figure
-              label="Margin"
+              label="Net margin"
               value={
                 summary.totals.revenue > 0
-                  ? `${((summary.totals.profit / summary.totals.revenue) * 100).toFixed(0)}%`
+                  ? `${(((summary.totals.net_profit ?? summary.totals.profit) / summary.totals.revenue) * 100).toFixed(0)}%`
                   : '—'
               }
             />

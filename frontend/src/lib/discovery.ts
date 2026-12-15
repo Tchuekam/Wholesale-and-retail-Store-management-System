@@ -30,37 +30,51 @@ export async function probeHub(rawUrl: string, timeoutMs = 1200): Promise<Discov
     const latency = Math.round(performance.now() - start);
 
     if (res.ok) {
-      const data = await res.json();
-      if (data.type === 'magida_hub') {
-        return {
-          store_id: data.store_id,
-          store_name: data.store_name || 'Magida Store',
-          url: base,
-          version: data.version,
-          setup_completed: data.setup_completed,
-          latency_ms: latency,
-        };
+      const ct = res.headers.get('content-type') || '';
+      if (/\bapplication\/json\b/i.test(ct)) {
+        const data = await res.json().catch(() => null);
+        if (data?.type === 'magida_hub') {
+          return {
+            store_id: data.store_id,
+            store_name: data.store_name || 'Magida Store',
+            url: base,
+            version: data.version,
+            setup_completed: data.setup_completed,
+            latency_ms: latency,
+          };
+        }
       }
     }
   } catch {
-    // Fallback: check /health if /discovery/info is not responding
+    // Fallback: check /health with a fresh AbortController (primary may have timed out)
+    const fallbackController = new AbortController();
+    const fallbackTimer = setTimeout(() => fallbackController.abort(), timeoutMs);
     try {
       const res = await fetch(`${base}/health`, {
         method: 'GET',
-        signal: controller.signal,
+        signal: fallbackController.signal,
         cache: 'no-store',
       });
       if (res.ok) {
-        const latency = Math.round(performance.now() - start);
-        return {
-          store_id: 1,
-          store_name: 'Magida Store',
-          url: base,
-          latency_ms: latency,
-        };
+        const ct = res.headers.get('content-type') || '';
+        if (/\bapplication\/json\b/i.test(ct)) {
+          const data = await res.json().catch(() => null);
+          if (data && data.ok === true) {
+            const latency = Math.round(performance.now() - start);
+            return {
+              store_id: 1,
+              store_name: 'Magida Store',
+              url: base,
+              version: data.version,
+              latency_ms: latency,
+            };
+          }
+        }
       }
     } catch {
       return null;
+    } finally {
+      clearTimeout(fallbackTimer);
     }
   } finally {
     clearTimeout(timer);

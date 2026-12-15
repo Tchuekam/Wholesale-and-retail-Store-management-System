@@ -13,7 +13,7 @@ import {
 import { db, type QueuedSale } from '../../db/dexie';
 import { useAuth } from '../../lib/auth';
 import { useT } from '../../lib/i18n';
-import { formatMoney, formatNumber, formatTime, formatDate, paymentLabel } from '../../lib/format';
+import { formatMoney, formatNumber, formatTime, formatDate, paymentLabel, localIsoDate } from '../../lib/format';
 import { ReceiptModal } from '../../components/Receipt';
 import { Card, EmptyState, RoyalPanel } from '../../components/ui/Surface';
 import type { ReceiptData } from '../../lib/receipt';
@@ -82,10 +82,10 @@ export default function MySales() {
   );
 
   const loading = sales === undefined;
-  const today = new Date().toDateString();
-  const todaySales = (sales ?? []).filter((s) => s && s.created_at && new Date(s.created_at).toDateString() === today);
+  const today = localIsoDate();
+  const todaySales = (sales ?? []).filter((s) => s && s.created_at && localIsoDate(new Date(s.created_at)) === today);
   const totalToday = todaySales.reduce((sum, s) => sum + (Number(s?.total) || 0), 0);
-  const pendingToday = todaySales.filter((s) => s && s.status === 'pending').length;
+  const pendingToday = todaySales.filter((s) => s && (s.status === 'pending' || s.status === 'error')).length;
   // Units, not lines — a seller counts what left the shelf, and weighed goods
   // can be fractional.
   const itemsToday = todaySales.reduce((n, s) => n + (s?.items || []).reduce((q, i) => q + (Number(i?.quantity) || 0), 0), 0);

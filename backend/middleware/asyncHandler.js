@@ -13,6 +13,22 @@ function asyncHandler(fn) {
   if (typeof fn !== 'function' || fn.length === 4) return fn;
   return function wrappedHandler(req, res, next) {
     try {
+      // Guard pagination query params across every wrapped route so negative
+      // values never trigger Postgres LIMIT errors or inverted JS slices.
+      if (req && req.query) {
+        if (req.query.limit !== undefined) {
+          const parsedLimit = Number(req.query.limit);
+          if (Number.isFinite(parsedLimit) && parsedLimit < 1) {
+            req.query.limit = '1';
+          }
+        }
+        if (req.query.offset !== undefined) {
+          const parsedOffset = Number(req.query.offset);
+          if (Number.isFinite(parsedOffset) && parsedOffset < 0) {
+            req.query.offset = '0';
+          }
+        }
+      }
       const result = fn.call(this, req, res, next);
       if (result && typeof result.then === 'function') {
         result.catch(next);

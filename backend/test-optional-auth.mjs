@@ -68,6 +68,19 @@ async function runTests() {
   console.log(`🚀 MAGIDA OPTIONAL AUTHENTICATION & GUEST FLOW TEST (${BASE_URL})`);
   console.log('======================================================\n');
 
+  // Ensure deterministic unclaimed fixture when running sequentially after other
+  // suites on a test database (never alters a live production database).
+  const isTestDb =
+    process.env.NODE_ENV === 'test' ||
+    /test/i.test(process.env.DATABASE_URL || '');
+  if (isTestDb) {
+    await pool.query('UPDATE stores SET setup_completed = false WHERE id = 1');
+    await pool.query(
+      `DELETE FROM users
+       WHERE store_id = 1 AND role = 'admin' AND NOT is_preset`
+    );
+  }
+
   // --------------------------------------------------------------------------
   // TEST 1: POST /api/auth/guest-session Issues Valid Guest Admin Token
   // --------------------------------------------------------------------------
@@ -248,11 +261,13 @@ async function runTests() {
   console.log('🎉 ALL OPTIONAL AUTH & GUEST FLOW TESTS PASSED (100% OK)');
   console.log('======================================================\n');
   if (server) server.close();
+  await pool.end().catch(() => {});
   process.exit(0);
 }
 
-runTests().catch((err) => {
+runTests().catch(async (err) => {
   console.error('Test execution failed:', err);
   if (server) server.close();
+  await pool.end().catch(() => {});
   process.exit(1);
 });

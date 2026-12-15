@@ -593,10 +593,10 @@ export async function setupOfflineStoreAndUsers(params: {
 
   await cacheStaffList(staffUsers);
 
-  // Save store profile into local Dexie meta
+  // Save store profile into local Dexie meta (owner/admin has full discount permission)
   const { setJsonMeta, META } = await import('../db/dexie');
   await setJsonMeta(META.storeProfile, storeProfile);
-  await setJsonMeta(META.permissions, { max_discount_percent: 10 });
+  await setJsonMeta(META.permissions, { max_discount_percent: 100 });
 
   // Seed default categories and initial products so the till is ready to sell
   const { seedDefaultCatalogIfEmpty } = await import('./offlineData');

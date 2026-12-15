@@ -112,6 +112,7 @@ export default function Purchasing() {
   const [orders, setOrders] = useState<Order[] | null>(null);
   const [suppliers, setSuppliers] = useState<Supplier[] | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [openOrder, setOpenOrder] = useState<OrderDetail | null>(null);
 
@@ -120,16 +121,18 @@ export default function Purchasing() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const [s, o, sup] = await Promise.all([
-        api.get<Suggestions>('/purchasing/suggestions').catch(() => null),
-        api.get<Order[]>('/purchasing/orders').catch(() => []),
-        api.get<Supplier[]>('/purchasing/suppliers').catch(() => []),
+        api.get<Suggestions>('/purchasing/suggestions'),
+        api.get<Order[]>('/purchasing/orders'),
+        api.get<Supplier[]>('/purchasing/suppliers'),
       ]);
       setSuggestions(s || null);
       setOrders(Array.isArray(o) ? o : []);
       setSuppliers(Array.isArray(sup) ? sup : []);
     } catch (err: any) {
+      setLoadError(err?.message || t('purchasing.loadFailed'));
       toast.error(err?.message || t('purchasing.loadFailed'));
     } finally {
       setLoading(false);
@@ -197,9 +200,8 @@ export default function Purchasing() {
           <button
             key={id}
             onClick={() => setTab(id)}
-            className={`flex items-center gap-1.5 px-3 py-2.5 text-sm font-semibold border-b-2 -mb-px transition ${
-              tab === id ? 'border-royal-600 text-royal-600' : 'border-transparent text-ink/40 hover:text-ink/70'
-            }`}
+            className={`flex items-center gap-1.5 px-3 py-2.5 text-sm font-semibold border-b-2 -mb-px transition ${tab === id ? 'border-royal-600 text-royal-600' : 'border-transparent text-ink/40 hover:text-ink/70'
+              }`}
           >
             <Icon size={16} /> {t(label)}
           </button>
@@ -208,8 +210,18 @@ export default function Purchasing() {
 
       {loading && <SkeletonList rows={5} />}
 
+      {!loading && loadError && (
+        <div className="card p-8 text-center max-w-md mx-auto">
+          <div className="font-semibold mb-1">{t('purchasing.loadFailed')}</div>
+          <p className="text-sm text-ink/50 mb-4">{loadError}</p>
+          <button onClick={load} className="btn-primary mx-auto">
+            <RefreshCw size={14} /> {t('common.retry')}
+          </button>
+        </div>
+      )}
+
       {/* ---------------- SUGGESTIONS ---------------- */}
-      {!loading && tab === 'suggestions' && suggestions && (
+      {!loading && !loadError && tab === 'suggestions' && suggestions && (
         <div className="space-y-4">
           {suggestions.total_lines > 0 && (
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
@@ -313,7 +325,7 @@ export default function Purchasing() {
       )}
 
       {/* ---------------- ORDERS ---------------- */}
-      {!loading && tab === 'orders' && (
+      {!loading && !loadError && tab === 'orders' && (
         <div className="card overflow-hidden">
           {(orders || []).length === 0 ? (
             <EmptyState icon={Truck} title={t('purchasing.noOrders')} body={t('purchasing.noOrdersBody')} />
@@ -345,7 +357,7 @@ export default function Purchasing() {
       )}
 
       {/* ---------------- SUPPLIERS ---------------- */}
-      {!loading && tab === 'suppliers' && (
+      {!loading && !loadError && tab === 'suppliers' && (
         <SupplierTab suppliers={suppliers} onChanged={load} />
       )}
 

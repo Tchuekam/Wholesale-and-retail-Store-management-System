@@ -40,11 +40,30 @@ router.get('/status', async (req, res) => {
     const store = storeRes.rows[0];
 
     if (!store) {
-      return res.json({ setup_required: false, store: null });
+      return res.json({ setup_required: false, setup_completed: false, guest_allowed: true, store: null });
     }
+
+    const claimedAdminRes = await pool.query(
+      `SELECT id FROM users
+       WHERE store_id = $1
+         AND role = 'admin'
+         AND active = true
+         AND NOT is_preset
+         AND (
+           lower(email) <> 'admin@store.local'
+           OR name <> 'Administrateur'
+           OR NOT is_passwordless
+           OR pin_hash IS NOT NULL
+         )
+       LIMIT 1`,
+      [store.id]
+    );
+    const isClaimed = Boolean(store.setup_completed === true || claimedAdminRes.rows[0]);
 
     res.json({
       setup_required: false,
+      setup_completed: isClaimed,
+      guest_allowed: !isClaimed,
       store: {
         id: store.id,
         name: store.name,

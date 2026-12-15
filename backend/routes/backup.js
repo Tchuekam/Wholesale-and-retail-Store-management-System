@@ -2,7 +2,29 @@ const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
 const { requireAuth, requireAdmin, timingSafeHexEquals } = require('../middleware/auth');
-const { wrapRouter } = require('../middleware/asyncHandler');
+const { wrapRouter, isSafeImageUrl } = require('../middleware/asyncHandler');
+
+const RAW_TZ = process.env.REPORT_TZ || 'Africa/Douala';
+const TZ = /^[A-Za-z0-9_+\-/]{1,64}$/.test(RAW_TZ) ? RAW_TZ : 'UTC';
+
+function localBackupDate() {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: TZ,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function safeIsoTimestamp(value) {
+  if (!value) return new Date().toISOString();
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+}
 
 const router = express.Router();
 
@@ -93,7 +115,7 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="magida-backup-${storeId}-${new Date().toISOString().slice(0, 10)}.json"`
+      `attachment; filename="magida-backup-${storeId}-${localBackupDate()}.json"`
     );
     res.json(snapshot);
   } catch (err) {
@@ -148,17 +170,34 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
   try {
     await client.query('BEGIN');
 
-    // Update store details if present
+    // Update store details if present (including payment numbers & safe logo)
     if (store) {
+      const safeLogo =
+        store.logo_url !== undefined && isSafeImageUrl(store.logo_url) ? store.logo_url : null;
       await client.query(
         `UPDATE stores SET
            name = COALESCE($1, name),
            phone = COALESCE($2, phone),
            address = COALESCE($3, address),
            currency = COALESCE($4, currency),
-           receipt_footer = COALESCE($5, receipt_footer)
-         WHERE id = $6`,
-        [store.name, store.phone, store.address, store.currency, store.receipt_footer, storeId]
+           receipt_footer = COALESCE($5, receipt_footer),
+           email = COALESCE($6, email),
+           momo_number = COALESCE($7, momo_number),
+           om_number = COALESCE($8, om_number),
+           logo_url = COALESCE($9, logo_url)
+         WHERE id = $10`,
+        [
+          store.name ?? null,
+          store.phone ?? null,
+          store.address ?? null,
+          store.currency ?? null,
+          store.receipt_footer ?? null,
+          store.email ?? null,
+          store.momo_number ?? null,
+          store.om_number ?? null,
+          safeLogo,
+          storeId,
+        ]
       );
     }
 
@@ -190,25 +229,44 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
       }
     }
 
-    // Customers map (old id -> new id)
+    // Customers map (old id -> new id), deduplicated by local_id, phone, or exact name
     const customerMap = new Map();
     for (const cust of customers) {
-      if (cust.phone) {
+      let existingCustId = null;
+      if (cust.local_id) {
+        const byLocal = await client.query(
+          'SELECT id FROM customers WHERE store_id = $1 AND local_id = $2',
+          [storeId, String(cust.local_id)]
+        );
+        if (byLocal.rows[0]) existingCustId = byLocal.rows[0].id;
+      }
+      if (!existingCustId && cust.phone) {
         const existing = await client.query('SELECT id FROM customers WHERE store_id = $1 AND phone = $2', [
           storeId,
           cust.phone,
         ]);
-        if (existing.rows[0]) {
-          customerMap.set(cust.id, existing.rows[0].id);
-          continue;
-        }
+        if (existing.rows[0]) existingCustId = existing.rows[0].id;
       }
+      if (!existingCustId && !cust.phone && cust.name) {
+        const byName = await client.query(
+          'SELECT id FROM customers WHERE store_id = $1 AND phone IS NULL AND lower(name) = lower($2) LIMIT 1',
+          [storeId, cust.name]
+        );
+        if (byName.rows[0]) existingCustId = byName.rows[0].id;
+      }
+      if (existingCustId) {
+        customerMap.set(cust.id, existingCustId);
+        continue;
+      }
+
+      const custLocalId = cust.local_id ? String(cust.local_id) : null;
       const inserted = await client.query(
         `INSERT INTO customers
-           (store_id, name, phone, email, total_spent, visit_count, loyalty_points, notes, active, created_at, last_purchase_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+           (store_id, local_id, name, phone, email, total_spent, visit_count, loyalty_points, notes, active, created_at, last_purchase_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
         [
           storeId,
+          custLocalId,
           cust.name || null,
           cust.phone || null,
           cust.email || null,
@@ -217,8 +275,8 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
           cust.loyalty_points || 0,
           cust.notes || null,
           cust.active !== false,
-          cust.created_at || new Date().toISOString(),
-          cust.last_purchase_at || null,
+          safeIsoTimestamp(cust.created_at),
+          cust.last_purchase_at ? safeIsoTimestamp(cust.last_purchase_at) : null,
         ]
       );
       customerMap.set(cust.id, inserted.rows[0].id);
@@ -334,24 +392,50 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
       }
     }
 
-    // Restore stock movements
+    // Restore stock movements (idempotent: never duplicate movements on re-import)
     let restoredMovementsCount = 0;
+    let processedMovementsCount = 0;
     for (const mov of stock_movements) {
       const mappedProdId = mov.product_id ? (productMap.get(mov.product_id) ?? null) : null;
       if (!mappedProdId) continue;
+      processedMovementsCount++;
+
+      const movType = mov.type || 'adjustment';
+      const movQty = Number(mov.quantity) || 0;
+      const movCreatedAt = safeIsoTimestamp(mov.created_at);
+      const movLocalId = mov.local_id ? String(mov.local_id) : null;
+
+      if (movLocalId) {
+        const existingByLocal = await client.query(
+          'SELECT id FROM stock_movements WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+          [storeId, movLocalId]
+        );
+        if (existingByLocal.rows[0]) continue;
+      } else {
+        const existingByFingerprint = await client.query(
+          `SELECT id FROM stock_movements
+           WHERE store_id = $1 AND product_id = $2 AND type = $3 AND quantity = $4
+             AND date_trunc('milliseconds', created_at) = date_trunc('milliseconds', $5::timestamptz)
+           LIMIT 1`,
+          [storeId, mappedProdId, movType, movQty, movCreatedAt]
+        );
+        if (existingByFingerprint.rows[0]) continue;
+      }
+
       await client.query(
         `INSERT INTO stock_movements
-           (store_id, product_id, type, quantity, note, created_by, created_at, balance_after)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+           (store_id, local_id, product_id, type, quantity, note, created_by, created_at, balance_after)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
         [
           storeId,
+          movLocalId,
           mappedProdId,
-          mov.type || 'adjustment',
-          mov.quantity || 0,
+          movType,
+          movQty,
           mov.note || 'Restored from backup',
           req.user.id,
-          mov.created_at || new Date().toISOString(),
-          mov.balance_after || null,
+          movCreatedAt,
+          mov.balance_after ?? null,
         ]
       );
       restoredMovementsCount++;
@@ -375,21 +459,23 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
 
       const insertedSale = await client.query(
         `INSERT INTO sales
-           (local_id, store_id, seller_id, customer_id, subtotal, discount, total, payment_method, amount_paid, status, created_at, receipt_number, device_id, customer_name, customer_phone, synced_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now())
+           (local_id, store_id, seller_id, customer_id, subtotal, discount, total, payment_method, amount_paid, payment_reference, payment_verified, status, created_at, receipt_number, device_id, customer_name, customer_phone, synced_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, now())
          RETURNING id`,
         [
           targetSaleLocalId,
           storeId,
           req.user.id,
           mappedCustId,
-          sale.subtotal || sale.total,
+          sale.subtotal ?? sale.total,
           sale.discount || 0,
           sale.total,
           sale.payment_method || 'cash',
-          sale.amount_paid || sale.total,
+          sale.amount_paid ?? sale.total,
+          sale.payment_reference || null,
+          sale.payment_verified !== false,
           sale.status || 'completed',
-          sale.created_at || new Date().toISOString(),
+          safeIsoTimestamp(sale.created_at),
           sale.receipt_number || null,
           sale.device_id || null,
           sale.customer_name || null,
@@ -445,7 +531,7 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
           exp.amount || 0,
           exp.description || null,
           req.user.id,
-          exp.created_at || new Date().toISOString(),
+          safeIsoTimestamp(exp.created_at),
         ]
       );
       restoredExpensesCount++;
@@ -461,7 +547,8 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
         suppliers_count: suppliers.length,
         customers_count: customers.length,
         expenses_count: restoredExpensesCount,
-        stock_movements_count: restoredMovementsCount,
+        stock_movements_count: processedMovementsCount,
+        stock_movements_inserted: restoredMovementsCount,
         sales_count: restoredSalesCount,
       },
     });

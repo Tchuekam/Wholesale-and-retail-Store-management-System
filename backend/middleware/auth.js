@@ -1,11 +1,41 @@
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
 
 const INSECURE_DEFAULT_SECRET = 'change-this-secret-in-production';
-const JWT_SECRET = process.env.JWT_SECRET || INSECURE_DEFAULT_SECRET;
 
-if (!process.env.JWT_SECRET || process.env.JWT_SECRET === INSECURE_DEFAULT_SECRET) {
+function resolveJwtSecret() {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET.trim() && process.env.JWT_SECRET !== INSECURE_DEFAULT_SECRET) {
+    return process.env.JWT_SECRET.trim();
+  }
+  // In strict production (`NODE_ENV=production`), assertProductionSecrets() enforces an explicit env secret.
+  // In tests (`NODE_ENV=test`), avoid mutating the filesystem.
+  // On local Windows/LAN Store Hubs launched via start-magida-hub.cmd without `.env`,
+  // auto-generate and persist a unique per-install 48-byte hex secret instead of signing
+  // every shop's tokens with a public placeholder string.
+  if (process.env.NODE_ENV !== 'production' && process.env.NODE_ENV !== 'test') {
+    const secretFile = path.join(__dirname, '..', '.jwt-secret');
+    try {
+      if (fs.existsSync(secretFile)) {
+        const stored = fs.readFileSync(secretFile, 'utf8').trim();
+        if (stored.length >= 32) return stored;
+      }
+      const generated = crypto.randomBytes(48).toString('hex');
+      fs.writeFileSync(secretFile, `${generated}\n`, { mode: 0o600 });
+      console.info('[auth] Generated unique local Hub JWT secret in backend/.jwt-secret');
+      return generated;
+    } catch {
+      // Fall through to warning below if filesystem is read-only
+    }
+  }
+  return process.env.JWT_SECRET || INSECURE_DEFAULT_SECRET;
+}
+
+const JWT_SECRET = resolveJwtSecret();
+
+if (JWT_SECRET === INSECURE_DEFAULT_SECRET) {
   console.warn(
     '[auth] JWT_SECRET is not set or uses the default placeholder — ' +
       'set a strong random JWT_SECRET (>= 32 chars) in .env before running in production.'

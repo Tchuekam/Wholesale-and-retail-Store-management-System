@@ -1,4 +1,5 @@
 import { getJsonMeta, setJsonMeta, getMeta, setMeta } from '../db/dexie';
+import { CLOUD_TELEMETRY_DISABLED, SUPABASE_URL, SUPABASE_ANON_KEY, fetchCloud } from './cloudConfig';
 // identity utilities imported lazily in registerDeviceInstallation to avoid circular deps
 
 export interface AppControlConfig {
@@ -16,10 +17,6 @@ export interface AppControlConfig {
   };
   last_checked_at: string;
 }
-
-const SUPABASE_URL = 'https://fzoiiusuqvjhwivstbyb.supabase.co';
-const SUPABASE_ANON_KEY =
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6b2lpdXN1cXZqaHdpdnN0YnliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQyNDgxNjUsImV4cCI6MjA5OTgyNDE2NX0.CH6Z7CxPaRxND2fivpcGu42RFmo8uxyBeeoeTuGEPCI';
 
 const CONFIG_META_KEY = 'app_control_config';
 const LAST_HEARTBEAT_KEY = 'last_supabase_heartbeat';
@@ -85,13 +82,13 @@ export async function isPaywallEnforced(): Promise<boolean> {
  * Sync remote control configuration and heartbeat installation to Supabase.
  */
 export async function syncRemoteControl(storeInfo?: { id?: number; name?: string; email?: string }): Promise<AppControlConfig> {
-  if (!navigator.onLine) {
+  if (CLOUD_TELEMETRY_DISABLED || !navigator.onLine) {
     return getAppControlConfig();
   }
 
   try {
-    // 1. Fetch remote config from Supabase
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/app_control?select=*&limit=1`, {
+    // 1. Fetch remote config from Supabase (strict 5s timeout)
+    const res = await fetchCloud(`${SUPABASE_URL}/rest/v1/app_control?select=*&limit=1`, {
       method: 'GET',
       headers: {
         apikey: SUPABASE_ANON_KEY,
@@ -215,7 +212,7 @@ async function registerDeviceInstallation(storeInfo?: { id?: number; name?: stri
       network_state: networkState,
     };
 
-    await fetch(`${SUPABASE_URL}/rest/v1/installations`, {
+    await fetchCloud(`${SUPABASE_URL}/rest/v1/installations`, {
       method: 'POST',
       headers: {
         apikey: SUPABASE_ANON_KEY,

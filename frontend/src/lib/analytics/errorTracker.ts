@@ -12,7 +12,7 @@
  */
 
 import { trackError } from '../telemetry';
-import { MagidaEvent } from './events';
+import { MagidaEvent, routeToScreen } from './events';
 
 let _initialized = false;
 
@@ -56,7 +56,6 @@ export function initErrorTracker(): void {
 /** Get the current screen from the URL for error context. */
 function getCurrentScreen(): string {
   try {
-    const { routeToScreen } = require('./events');
     return routeToScreen(window.location.pathname);
   } catch {
     return window.location.pathname;
