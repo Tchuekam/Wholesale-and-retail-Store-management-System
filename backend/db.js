@@ -6,17 +6,26 @@ const poolMax = Number(process.env.DB_POOL_MAX);
 const idleTimeout = Number(process.env.DB_IDLE_TIMEOUT_MS);
 const connectTimeout = Number(process.env.DB_CONNECT_TIMEOUT_MS);
 
+const connectionString = process.env.DATABASE_URL || '';
+const needsAutoSsl =
+  process.env.PGSSL !== 'false' &&
+  (/proxy\.rlwy\.net/i.test(connectionString) || /[?&]sslmode=require\b/i.test(connectionString));
+
+const sslConfig =
+  process.env.PGSSL === 'true'
+    ? { rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED === 'false' ? false : true }
+    : needsAutoSsl
+      ? { rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED === 'true' }
+      : false;
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   max: Number.isFinite(poolMax) && poolMax >= 2 ? Math.min(poolMax, 100) : 20,
   idleTimeoutMillis: Number.isFinite(idleTimeout) && idleTimeout >= 1000 ? idleTimeout : 30_000,
   connectionTimeoutMillis: Number.isFinite(connectTimeout) && connectTimeout >= 1000 ? connectTimeout : 10_000,
-  // If your Postgres requires SSL (e.g. managed cloud DB), set PGSSL=true in .env
-  // Defaults to strict certificate validation (rejectUnauthorized: true) unless PGSSL_REJECT_UNAUTHORIZED=false is explicitly set.
-  ssl:
-    process.env.PGSSL === 'true'
-      ? { rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED === 'false' ? false : true }
-      : false,
+  // Managed cloud DBs (Railway external proxy / sslmode=require) auto-enable SSL;
+  // private internal Railway Postgres (postgres.railway.internal) and local Postgres use plain TCP unless PGSSL=true.
+  ssl: sslConfig,
 });
 
 pool.on('error', (err) => {

@@ -2,9 +2,9 @@
  * MAGIDA — Web App (PWA) Installation & Direct Android APK Download Manager.
  *
  * Captures the browser's `beforeinstallprompt` event as early as possible so
- * visitors opening the Netlify web link can install MAGIDA as a full-screen
+ * visitors opening the hosted web link can install MAGIDA as a full-screen
  * standalone app (zero browser URL bar, 100% offline-first) in one tap, or
- * download the signed Android APK directly from the same link.
+ * download the signed Android APK directly from the same origin.
  */
 
 export interface BeforeInstallPromptEvent extends Event {
@@ -28,8 +28,8 @@ export interface PwaInstallState {
 const DISMISS_KEY = 'magida_install_banner_dismissed_at';
 const DISMISS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // Re-offer softly after 7 days
 
-export const NETLIFY_APK_PATH = '/downloads/MAGIDA-latest.apk';
-export const NETLIFY_MANIFEST_PATH = '/downloads/latest.json';
+export const APP_APK_PATH = '/downloads/MAGIDA-latest.apk';
+export const APP_MANIFEST_PATH = '/downloads/latest.json';
 
 let deferredPrompt: BeforeInstallPromptEvent | null = null;
 let initialized = false;
@@ -160,17 +160,17 @@ export interface ApkReleaseInfo {
 }
 
 /**
- * Fetch metadata for the Android APK hosted on this Netlify site (falling back
+ * Fetch metadata for the Android APK hosted on the same origin (falling back
  * cleanly to default download path when offline or un-staged).
  */
 export async function fetchApkReleaseInfo(): Promise<ApkReleaseInfo> {
   const fallback: ApkReleaseInfo = {
     versionName: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.5.0',
     minAndroid: '5.1',
-    url: NETLIFY_APK_PATH,
+    url: APP_APK_PATH,
   };
   try {
-    const res = await fetch(NETLIFY_MANIFEST_PATH, { cache: 'no-store' });
+    const res = await fetch(APP_MANIFEST_PATH, { cache: 'no-store' });
     if (!res.ok) return fallback;
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) return fallback;
@@ -180,7 +180,7 @@ export async function fetchApkReleaseInfo(): Promise<ApkReleaseInfo> {
       versionName: String(data.versionName),
       size: typeof data.size === 'string' ? data.size : undefined,
       minAndroid: typeof data.minAndroid === 'string' ? data.minAndroid : '5.1',
-      url: NETLIFY_APK_PATH,
+      url: APP_APK_PATH,
     };
   } catch {
     return fallback;

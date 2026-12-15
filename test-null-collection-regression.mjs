@@ -48,7 +48,7 @@ function classify({ ok, status, contentType, parseFailed, body }) {
   return { kind: 'ok', body };
 }
 
-// The production failure: Netlify catch-all serves index.html for /api/*.
+// The production failure: an SPA catch-all serves index.html for /api/*.
 assert.strictEqual(
   classify({ ok: true, status: 200, contentType: 'text/html; charset=utf-8', parseFailed: true }).kind,
   'unreachable',

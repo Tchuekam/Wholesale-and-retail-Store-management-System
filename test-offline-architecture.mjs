@@ -116,24 +116,26 @@ assert.strictEqual(decoded.role, 'admin');
 assert.strictEqual(decoded.offline, true);
 console.log('✓ Offline store setup token generation verified.\n');
 
-// 5. Test Netlify Deployment Rules & Caching Configuration
-console.log('[TEST 5/6] Testing Netlify Redirects & Caching Headers...');
-const redirectsPath = path.resolve('frontend/public/_redirects');
-const headersPath = path.resolve('frontend/public/_headers');
+// 5. Test Railway Full-Stack Hosting & Express Caching Configuration
+console.log('[TEST 5/6] Testing Railway Full-Stack Hosting & Caching Headers...');
+const railwayPath = path.resolve('railway.json');
+const dockerfilePath = path.resolve('Dockerfile');
+const serverPath = path.resolve('backend/server.js');
 
-assert.ok(fs.existsSync(redirectsPath), '_redirects file must exist in frontend/public');
-assert.ok(fs.existsSync(headersPath), '_headers file must exist in frontend/public');
+assert.ok(fs.existsSync(railwayPath), 'railway.json must exist at repository root');
+assert.ok(fs.existsSync(dockerfilePath), 'Dockerfile must exist at repository root');
+assert.ok(fs.existsSync(serverPath), 'backend/server.js must exist');
 
-const redirectsContent = fs.readFileSync(redirectsPath, 'utf8');
-assert.ok(redirectsContent.includes('/*    /index.html   200'), '_redirects must contain SPA fallback rule');
+const railwayConfig = JSON.parse(fs.readFileSync(railwayPath, 'utf8'));
+assert.strictEqual(railwayConfig.build?.builder, 'DOCKERFILE', 'railway.json must build with DOCKERFILE');
+assert.strictEqual(railwayConfig.deploy?.healthcheckPath, '/api/health', 'railway.json must check /api/health');
 
-const headersContent = fs.readFileSync(headersPath, 'utf8');
-assert.ok(headersContent.includes('/index.html'), '_headers must configure /index.html');
-assert.ok(headersContent.includes('/sw.js'), '_headers must configure /sw.js');
-assert.ok(headersContent.includes('max-age=0, must-revalidate'), 'Service worker and index.html must have zero-cache');
-assert.ok(headersContent.includes('/assets/*'), '_headers must configure /assets/*');
-assert.ok(headersContent.includes('max-age=31536000, immutable'), 'Hashed assets must have immutable cache');
-console.log('✓ Netlify configuration and caching rules verified.\n');
+const serverContent = fs.readFileSync(serverPath, 'utf8');
+assert.ok(serverContent.includes("app.get('*',") && serverContent.includes("'index.html'"), 'Express server must contain SPA fallback rule');
+assert.ok(serverContent.includes("'index.html'") && serverContent.includes("'sw.js'"), 'Express static middleware must configure index.html and sw.js');
+assert.ok(serverContent.includes('no-cache, no-store, must-revalidate'), 'Service worker and index.html must have zero-cache headers');
+assert.ok(serverContent.includes('max-age=31536000, immutable'), 'Hashed assets must have immutable cache headers');
+console.log('✓ Railway full-stack configuration and Express caching rules verified.\n');
 
 // 6. Test Outbox Lifecycle Simulation
 console.log('[TEST 6/6] Testing Outbox Synchronization Lifecycle...');

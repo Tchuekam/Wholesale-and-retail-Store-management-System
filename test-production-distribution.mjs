@@ -8,7 +8,7 @@
  *     code splitting (every JS chunk < 500 kB), no source-map or secret leaks.
  *  4. Self-contained `private-command-center/dist` build (no runtime Tailwind CDN).
  *  5. Android release security baseline (allowBackup=false, CAMERA + LAN network security config).
- *  6. Static hosting & deployment config security headers (_headers, netlify.toml, deploy.sh, CI).
+ *  6. Railway full-stack deployment config (Dockerfile, railway.json, Express headers, CI).
  */
 
 import assert from 'node:assert';
@@ -132,35 +132,51 @@ check('AndroidManifest disables ADB allowBackup while retaining LAN POS & camera
   assert.match(manifest, /android:networkSecurityConfig="@xml\/network_security_config"/);
 });
 
-check('Hosting headers (_headers & netlify.toml) enforce security headers and camera=(self)', () => {
-  const headers = fs.readFileSync(path.join(ROOT, 'frontend/public/_headers'), 'utf8');
-  const netlify = fs.readFileSync(path.join(ROOT, 'netlify.toml'), 'utf8');
-  assert.ok(
-    netlify.startsWith('"$schema" = "https://open-api.netlify.com/netlify.schema.json"'),
-    'netlify.toml must start with the official Netlify JSON schema reference',
+check('Railway deployment config (Dockerfile, railway.json) & Express server enforce security headers and camera=(self)', () => {
+  const railway = JSON.parse(fs.readFileSync(path.join(ROOT, 'railway.json'), 'utf8'));
+  assert.strictEqual(
+    railway.$schema,
+    'https://railway.com/railway.schema.json',
+    'railway.json must reference the official Railway JSON schema',
   );
-  for (const [name, content] of [['_headers', headers], ['netlify.toml', netlify]]) {
-    assert.match(content, /X-Content-Type-Options/, `${name} missing X-Content-Type-Options`);
-    assert.match(content, /X-Frame-Options/, `${name} missing X-Frame-Options`);
-    assert.match(content, /Referrer-Policy/, `${name} missing Referrer-Policy`);
-    assert.match(content, /camera=\(self\)/, `${name} must allow camera=(self) for QR scanning`);
-    assert.match(content, /application\/vnd\.android\.package-archive/, `${name} must set APK MIME type for /downloads/*.apk`);
-  }
+  assert.strictEqual(railway.build?.builder, 'DOCKERFILE', 'railway.json must use DOCKERFILE builder');
+  assert.strictEqual(railway.build?.dockerfilePath, 'Dockerfile', 'railway.json must point to root Dockerfile');
+  assert.strictEqual(railway.deploy?.healthcheckPath, '/api/health', 'railway.json must check /api/health');
+
+  const dockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /npm run build:prod/, 'Dockerfile must run production frontend build');
+  assert.match(dockerfile, /SERVE_STATIC=true/, 'Dockerfile must enable Express static SPA serving');
+  assert.match(dockerfile, /DISABLE_HUB_DISCOVERY=true/, 'Dockerfile must disable LAN UDP discovery on cloud runtime');
+
+  const serverJs = fs.readFileSync(path.join(ROOT, 'backend/server.js'), 'utf8');
+  assert.match(serverJs, /X-Content-Type-Options/, 'backend/server.js missing X-Content-Type-Options');
+  assert.match(serverJs, /X-Frame-Options/, 'backend/server.js missing X-Frame-Options');
+  assert.match(serverJs, /Referrer-Policy/, 'backend/server.js missing Referrer-Policy');
+  assert.match(serverJs, /camera=\(self\)/, 'backend/server.js must allow camera=(self) for QR scanning');
+
+  const dbJs = fs.readFileSync(path.join(ROOT, 'backend/db.js'), 'utf8');
+  assert.ok(dbJs.includes('rlwy') && dbJs.includes('sslmode=require'), 'backend/db.js must auto-enable SSL for Railway external proxy URLs');
+  const discoveryJs = fs.readFileSync(path.join(ROOT, 'backend/lib/discovery.js'), 'utf8');
+  assert.match(discoveryJs, /RAILWAY_ENVIRONMENT/, 'backend/lib/discovery.js must disable UDP beacon on Railway');
 });
 
-check('Download routes (/downloads/MAGIDA-latest.apk) precede SPA catch-all & zero .netlify.app branding leaks in frontend/src', () => {
-  const redirects = fs.readFileSync(path.join(ROOT, 'frontend/public/_redirects'), 'utf8');
-  const netlify = fs.readFileSync(path.join(ROOT, 'netlify.toml'), 'utf8');
-  const apkRedirectIdx = redirects.search(/^\/downloads\/MAGIDA-latest\.apk\s+/m);
-  const spaRedirectIdx = redirects.search(/^\/\*\s+\/index\.html\s+200/m);
+check('Download routes (/downloads/MAGIDA-latest.apk) precede SPA catch-all & zero legacy Netlify files or URLs remain', () => {
+  for (const legacyFile of [
+    'netlify.toml',
+    'frontend/public/_headers',
+    'frontend/public/_redirects',
+    'scripts/deploy-netlify.mjs',
+    'scripts/deploy-giantempire.mjs',
+  ]) {
+    assert.ok(!fs.existsSync(path.join(ROOT, legacyFile)), `Legacy Netlify file must not exist: ${legacyFile}`);
+  }
+
+  const serverJs = fs.readFileSync(path.join(ROOT, 'backend/server.js'), 'utf8');
+  const apkRouteIdx = serverJs.indexOf("app.get('/downloads/MAGIDA-latest.apk'");
+  const spaCatchAllIdx = serverJs.indexOf("app.get('*',");
   assert.ok(
-    apkRedirectIdx !== -1 && spaRedirectIdx !== -1 && apkRedirectIdx < spaRedirectIdx,
-    '_redirects must route /downloads/MAGIDA-latest.apk BEFORE /* /index.html 200 catch-all',
-  );
-  assert.ok(
-    netlify.indexOf('/downloads/MAGIDA-latest.apk') !== -1 &&
-      netlify.indexOf('/downloads/MAGIDA-latest.apk') < netlify.indexOf('from = "/*"'),
-    'netlify.toml must route /downloads/MAGIDA-latest.apk BEFORE /* catch-all',
+    apkRouteIdx !== -1 && spaCatchAllIdx !== -1 && apkRouteIdx < spaCatchAllIdx,
+    'backend/server.js must route /downloads/MAGIDA-latest.apk BEFORE app.get("*") SPA catch-all',
   );
 
   const appTsx = fs.readFileSync(path.join(ROOT, 'frontend/src/App.tsx'), 'utf8');

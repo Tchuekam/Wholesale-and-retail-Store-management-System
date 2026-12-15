@@ -19,7 +19,7 @@ import { homeFor } from '../components/ProtectedRoute';
 import {
   fetchApkReleaseInfo,
   getPwaInstallState,
-  NETLIFY_APK_PATH,
+  APP_APK_PATH,
   promptPwaInstall,
   subscribePwaInstall,
   type ApkReleaseInfo,
@@ -34,7 +34,7 @@ export default function DownloadApp() {
   const [apkInfo, setApkInfo] = useState<ApkReleaseInfo>({
     versionName: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.5.0',
     minAndroid: '5.1',
-    url: NETLIFY_APK_PATH,
+    url: APP_APK_PATH,
   });
   const [installing, setInstalling] = useState(false);
 
@@ -139,7 +139,7 @@ export default function DownloadApp() {
             </div>
           )}
 
-          {/* 2. Direct Android APK Download hosted via the same Netlify URL */}
+          {/* 2. Direct Android APK Download hosted via the same origin */}
           <div className="p-4 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200/70 dark:border-stone-800 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">

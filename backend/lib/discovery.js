@@ -70,6 +70,14 @@ async function getHubInfo(port = 4000) {
 
 function startHubDiscovery(port = 4000) {
   if (broadcastTimer) return;
+  if (
+    process.env.DISABLE_HUB_DISCOVERY === 'true' ||
+    process.env.RAILWAY_ENVIRONMENT ||
+    process.env.RAILWAY_PROJECT_ID
+  ) {
+    console.log('[Discovery] Cloud environment detected — LAN UDP beacon disabled.');
+    return;
+  }
 
   try {
     broadcastSocket = dgram.createSocket({ type: 'udp4', reuseAddr: true });

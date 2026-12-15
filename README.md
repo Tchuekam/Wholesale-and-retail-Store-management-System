@@ -675,31 +675,30 @@ Hub is not up, and clean up after themselves.
 
 ---
 
-## 10. Deployment Guide (GitHub & Netlify)
+## 10. Deployment Guide (GitHub & Railway)
 
 ### Continuous Integration & Source Control
 - Repository: `https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System.git`
-- To push updates:
-  ```bash
-  git add .
-  git commit -m "feat: v1.4.0 forensic hardening, route isolation, sync resilience, full backup coverage"
-  git push origin main
-  ```
+- Pushing to `main` automatically runs GitHub Actions CI (security audits, production builds, unit/regression suites, and PostgreSQL 16 integration tests).
 
-### Netlify Deployment
-The frontend is pre-configured for Netlify deployment via `netlify.toml`:
-- **Live Production URL**: [https://magida-pos.netlify.app](https://magida-pos.netlify.app)
-- **Base directory**: `frontend`
-- **Publish directory**: `dist`
-- **Build command**: `npm run build`
-- **SPA Redirects**: Included (`/*` $\rightarrow$ `/index.html` with status 200).
+### Railway Full-Stack Deployment
+MAGIDA ships with a multi-stage `Dockerfile` and `railway.json` at the repository root that build the React/PWA frontend and serve both `/api/*` and the web app on one Railway origin alongside Railway PostgreSQL:
+- **Builder**: `Dockerfile` (auto-detected via `railway.json`)
+- **Health Check**: `/api/health`
+- **Required Railway Environment Variables**:
+  - `DATABASE_URL` — auto-injected when you attach a Railway PostgreSQL service
+  - `JWT_SECRET` — strong random 32+ character signing secret
+  - `NODE_ENV=production`
+  - `REPORT_TZ=Africa/Douala` (optional; defaults to `Africa/Douala`)
 
-#### 1-Click Netlify Deploy
-Run the automated deployment script:
+#### Deploy via Railway CLI
 ```bash
-node scripts/deploy-netlify.mjs
+railway login
+railway init
+railway add --database postgres
+railway up
 ```
-The script packages `frontend/dist` and publishes the update to Netlify instantly.
+Or connect the GitHub repository in the Railway dashboard for automatic deploys on every push to `main`.
 
 ---
 

@@ -412,7 +412,7 @@ async function runSuite() {
   const preflightRes = await fetch(`http://127.0.0.1:${backendPort}/api/discovery/info`, {
     method: 'OPTIONS',
     headers: {
-      'Origin': 'https://magida-pos.netlify.app',
+      'Origin': 'https://magida.up.railway.app',
       'Access-Control-Request-Method': 'GET',
       'Access-Control-Request-Private-Network': 'true',
     },
@@ -426,7 +426,7 @@ async function runSuite() {
 
   // Test Cross-Origin GET
   const getRes = await fetch(`http://127.0.0.1:${backendPort}/api/discovery/info`, {
-    headers: { 'Origin': 'https://magida-pos.netlify.app' },
+    headers: { 'Origin': 'https://magida.up.railway.app' },
   });
   assert(getRes.ok, `GET /api/discovery/info succeeded (status: ${getRes.status})`);
   const discInfo = await getRes.json();

@@ -27,5 +27,4 @@ frontend/android/app/src/main/assets/capacitor.config.json
 frontend/android/app/src/main/assets/capacitor.plugins.json
 .claude/
 .agents/
-.netlify/
 frontend/public/downloads/*.apk

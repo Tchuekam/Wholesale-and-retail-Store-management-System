@@ -176,7 +176,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   // static host / SPA catch-all answering `/api/*` with its own HTML: a 200 +
   // index.html for GET navigations, or a 404/405 HTML error page for POSTs.
   // This must be treated as unreachable *before* the status check, so it covers
-  // error codes too. Otherwise a POST /auth/login that Netlify answers with a
+  // error codes too. Otherwise a POST /auth/login that a static host answers with a
   // 404 HTML page is thrown as a normal 404 (offline=false) and the offline
   // sign-in fallback never runs — the app looks broken even though it should
   // just work locally. A genuinely empty body (204/empty 200, no content-type)
@@ -253,7 +253,7 @@ export function shouldFallBackOffline(err: unknown): boolean {
  * Intentionally does NOT gate on `navigator.onLine` because counter tablets
  * and desktops frequently connect to a LAN-only Store Hub (192.168.x.x:4000)
  * over Wi-Fi with no upstream internet access. Also validates JSON `{ ok: true }`
- * so static SPA hosts (e.g. Netlify catch-all serving HTTP 200 index.html) or
+ * so static SPA hosts (e.g. a reverse-proxy catch-all serving HTTP 200 index.html) or
  * captive portals are never falsely classified as a live backend.
  */
 export async function isServerReachable(): Promise<boolean> {
