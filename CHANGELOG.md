@@ -4,6 +4,33 @@ All notable changes to the MAGIDA Supermarket Management System and Point of Sal
 
 ---
 
+## [1.6.0] - 2026-12-15
+
+### 🚀 Business Predictions, Visual Counter Camera Rubric & Public Distribution Launch
+
+#### Added
+- **Multi-Signal Business Predictions Engine (`Reports → Business Predictions`)**:
+  - Pure statistical forecasting engine (`backend/lib/predictions.js` + `GET /api/reports/predictions?horizon=7|30|90`) combining 90-day daily sales & COGS, weekday seasonality, operating expense burn rate, inventory stockout exposure, category 14d growth trends, customer retention/churn exposure, pending POs, and payment liquidity.
+  - Interactive SVG `ForecastChart` with conservative–expected–optimistic confidence bands, Business Health Score (`0–100`), interactive **What-If Business Simulator** (margin, expenses, stockout recovery), optional grounded AI executive outlook, CSV forecast export, and full Dexie offline fallback.
+- **Visual Counter Rubric (`/admin/vision` — Camera Counting, Recognition & Categorization)**:
+  - Dedicated Operations sidebar section with live camera viewfinder, front/rear camera toggle, flashlight torch, photo upload fallback, bounding boxes, tap-to-pin `+1` / `-1` precision counting, and **Rapid Barcode Tally** mode.
+  - Dual recognition engine: **Cloud Multimodal AI Vision** (`POST /api/vision/analyze` via `gemini-4-hydrogen` when `GEMINI_API_KEYS` is set) + **On-Device Offline Computer Vision** (`BarcodeDetector` + connected-component clustering + visual grouping).
+  - Transactional apply endpoint (`POST /api/vision/apply`) supporting exact stocktake (`set_stock`), restock (`add_stock`), category-only updates (`categorize_only`), and creating new catalog products with cropped thumbnails + audit logging.
+- **Daily Z-Report & Shop Expenses (`Reports → Z-Report & Expenses`)**:
+  - End-of-day cash drawer float reconciliation with live over/short variance, printable/exportable Z-Report, and shop expense logging feeding directly into Net Profit and Business Predictions.
+- **Bulk CSV Product Import & Export (`Products → CSV`)**:
+  - Transactional batch importer (`POST /api/products/bulk-import`, up to 500 rows) supporting English & Francophone Excel CSVs (`,` or `;`), auto-category creation, duplicate skip/update policy, downloadable CSV template, and full catalog export.
+- **Public Distribution & Onboarding Polish**:
+  - Scannable Share & Install QR card with Web Share / Copy Link on `/download`.
+  - Dismissible 5-step Store Launch Readiness Checklist on the Admin Dashboard.
+  - Complete 5-language translation parity (`en`, `fr`, `pcm`, `nuf`, `fub`) across all new modules.
+
+#### Changed & Hardened
+- **Full-Stack Railway Hosting**: Migrated production hosting to Railway (`Dockerfile`, `.dockerignore`, `railway.json`) with managed PostgreSQL and completely removed all Netlify configurations and scripts.
+- **Live Browser QA Polish**: Eliminated `/api/downloads/manifest` 502 fallback errors, blocked Mixed Content HTTP LAN subnet scans on HTTPS web origins, eliminated cross-origin update CORS & opt-in cloud telemetry DNS noise, and added live PostgreSQL 16 E2E CI coverage (`backend/test-v160-live-e2e.mjs`).
+
+---
+
 ## [1.5.0] - 2026-08-29
 
 ### 🛰️ Fleet Telemetry, Observability, Remote Control & OTA Platform

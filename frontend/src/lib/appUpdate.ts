@@ -95,11 +95,15 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo | null> 
     if (last && Date.now() - last < CHECK_INTERVAL_MS) return null;
   }
 
-  // 1. Try fetching official distribution manifest from tchuekam.com
+  // 1. Fetch release manifest via same-origin hub proxy on web (avoids cross-origin CORS errors),
+  //    or directly from distribution host on native Android Capacitor builds.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const res = await fetch(`${MANIFEST_URL}?t=${Date.now()}`, {
+    const manifestEndpoint = isNativeApp()
+      ? `${MANIFEST_URL}?t=${Date.now()}`
+      : `${getApiBase()}/downloads/manifest?t=${Date.now()}`;
+    const res = await fetch(manifestEndpoint, {
       cache: 'no-store',
       signal: controller.signal,
     });

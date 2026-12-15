@@ -8,17 +8,17 @@
 
 const env = (import.meta as any).env || {};
 
-export const CLOUD_TELEMETRY_DISABLED = String(env.VITE_DISABLE_CLOUD_TELEMETRY || '').toLowerCase() === 'true';
+// Cloud telemetry / remote-config is opt-in via Vite env vars so standalone and
+// Railway deployments never spam unresolved third-party DNS requests in browsers.
+const explicitDisable = String(env.VITE_DISABLE_CLOUD_TELEMETRY || '').toLowerCase() === 'true';
+const hasCustomCloud = Boolean(env.VITE_SUPABASE_URL || env.VITE_POSTHOG_API_KEY);
+export const CLOUD_TELEMETRY_DISABLED = explicitDisable || !hasCustomCloud;
 
-export const SUPABASE_URL: string =
-  env.VITE_SUPABASE_URL || 'https://fzoiiusuqvjhwivstbyb.supabase.co';
+export const SUPABASE_URL: string = env.VITE_SUPABASE_URL || '';
 
-export const SUPABASE_ANON_KEY: string =
-  env.VITE_SUPABASE_ANON_KEY ||
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6b2lpdXN1cXZqaHdpdnN0YnliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDUxOTA0OTgsImV4cCI6MjA2MDc2NjQ5OH0.Xg6qzJPFfgENTBfnMi1K9wJOTHvCKcP88KMq5rfH6sQ';
+export const SUPABASE_ANON_KEY: string = env.VITE_SUPABASE_ANON_KEY || '';
 
-export const POSTHOG_API_KEY: string =
-  env.VITE_POSTHOG_API_KEY || 'phc_oknm4hV8NtVZRMxEZJNfBEEzzbyce9kcr9Ku87YszRBu';
+export const POSTHOG_API_KEY: string = env.VITE_POSTHOG_API_KEY || '';
 
 export const POSTHOG_HOST: string = env.VITE_POSTHOG_HOST || 'https://us.i.posthog.com';
 

@@ -77,6 +77,7 @@ jobs:
         run: |
           cd backend
           node test-auth-qr-production-audit.mjs
+          node test-v160-live-e2e.mjs
 
       - name: Verify Backend Version Helpers
         run: |

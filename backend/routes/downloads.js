@@ -13,6 +13,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
+const { getAppVersion, getVersionCode, BUILD_TIME } = require('../lib/version');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { wrapRouter } = require('../middleware/asyncHandler');
 
@@ -118,7 +119,16 @@ router.get('/manifest', async (req, res) => {
     if (cached) {
       return res.json({ ...cached.data, stale: true });
     }
-    res.status(502).json({ error: 'Could not fetch release manifest' });
+    const version = getAppVersion();
+    res.status(200).json({
+      versionName: version,
+      versionCode: getVersionCode(version),
+      minAndroid: '5.1',
+      url: '/downloads/MAGIDA-latest.apk',
+      channel,
+      releasedAt: BUILD_TIME,
+      fallback: true,
+    });
   }
 });
 

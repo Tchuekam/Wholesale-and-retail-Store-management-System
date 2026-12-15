@@ -21,6 +21,13 @@ export function LaunchChecklist({
 
   const pinReady = isAdminPinSet();
   const pwaInstalled = getPwaInstallState().installed;
+  const visionTried = (() => {
+    try {
+      return localStorage.getItem('magida_vision_visited') === '1';
+    } catch {
+      return false;
+    }
+  })();
 
   const steps = [
     {
@@ -31,8 +38,7 @@ export function LaunchChecklist({
     },
     {
       id: 'vision',
-      done: false,
-      optional: true,
+      done: visionTried,
       label: t('launch.stepVision'),
       to: '/admin/vision',
     },
@@ -56,11 +62,10 @@ export function LaunchChecklist({
     },
   ];
 
-  const requiredSteps = steps.filter((s) => !s.optional);
-  const doneCount = requiredSteps.filter((s) => s.done).length;
-  if (doneCount === requiredSteps.length) return null;
+  const doneCount = steps.filter((s) => s.done).length;
+  if (doneCount === steps.length) return null;
 
-  const pct = Math.round((doneCount / requiredSteps.length) * 100);
+  const pct = Math.round((doneCount / steps.length) * 100);
 
   function handleDismiss() {
     localStorage.setItem(DISMISS_KEY, '1');
@@ -77,7 +82,7 @@ export function LaunchChecklist({
           <div>
             <h2 className="font-display font-bold text-sm sm:text-base">{t('launch.title')}</h2>
             <p className="text-xs text-stone-400">
-              {t('launch.progress', { done: doneCount, total: requiredSteps.length })}
+              {t('launch.progress', { done: doneCount, total: steps.length })}
             </p>
           </div>
         </div>
@@ -112,7 +117,7 @@ export function LaunchChecklist({
               ) : (
                 <Circle size={15} className="text-stone-300 dark:text-stone-600 shrink-0" />
               )}
-              <span className={`font-semibold truncate ${s.done ? 'line-through opacity-75' : ''}`}>{s.label}</span>
+              <span className={`font-semibold leading-snug ${s.done ? 'line-through opacity-75' : ''}`}>{s.label}</span>
             </div>
             {!s.done && <ArrowRight size={13} className="text-stone-400 shrink-0" />}
           </Link>

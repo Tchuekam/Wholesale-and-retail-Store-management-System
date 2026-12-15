@@ -107,6 +107,11 @@ export default function VisualCounter() {
   }, []);
 
   useEffect(() => {
+    try {
+      localStorage.setItem('magida_vision_visited', '1');
+    } catch {
+      // ignore private storage restrictions
+    }
     loadCatalog();
   }, [loadCatalog]);
 
@@ -749,20 +754,20 @@ export default function VisualCounter() {
 
             {/* Top Floating HUD */}
             <div className="absolute top-3 inset-x-3 flex items-center justify-between gap-2 z-10">
-              <div className="glass rounded-full px-3 py-1.5 text-[11px] font-semibold text-ink-900 dark:text-ink-50 flex items-center gap-1.5">
+              <div className="rounded-full px-3 py-1.5 text-[11px] font-semibold bg-stone-950/80 text-white border border-white/15 backdrop-blur-md shadow-sm flex items-center gap-1.5">
                 {cameraPhase === 'frozen' ? (
                   <>
-                    <Crosshair size={12} className="text-emerald-600" />
+                    <Crosshair size={12} className="text-emerald-400" />
                     <span>{t('vision.tapToPinHint')}</span>
                   </>
                 ) : counterMode === 'barcode_tally' ? (
                   <>
-                    <ScanLine size={12} className="text-emerald-600 animate-pulse" />
+                    <ScanLine size={12} className="text-emerald-400 animate-pulse" />
                     <span>{t('vision.barcodeAutoScanning')}</span>
                   </>
                 ) : (
                   <>
-                    <Camera size={12} className="text-stone-600 dark:text-stone-300" />
+                    <Camera size={12} className="text-white/80" />
                     <span>{t('vision.pointAtProducts')}</span>
                   </>
                 )}

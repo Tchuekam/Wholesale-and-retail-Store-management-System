@@ -1,4 +1,4 @@
-import { getApiBase, getSavedServerUrl, setServerUrl, normalizeServerUrl } from './serverUrl';
+import { getApiBase, getSavedServerUrl, setServerUrl, normalizeServerUrl, isNativeApp } from './serverUrl';
 import { getPairedStore } from './devicePairing';
 
 export interface DiscoveredHub {
@@ -91,13 +91,20 @@ export async function discoverLocalHubs(): Promise<DiscoveredHub[]> {
 
   const candidates: string[] = [];
   const current = getSavedServerUrl();
-  if (current) candidates.push(current);
+  const isHttpsBrowser =
+    typeof window !== 'undefined' && window.location?.protocol === 'https:' && !isNativeApp();
+
+  if (current && (!isHttpsBrowser || current.startsWith('https://'))) {
+    candidates.push(current);
+  }
 
   if (typeof window !== 'undefined' && window.location?.origin) {
     candidates.push(window.location.origin);
   }
-  candidates.push('http://localhost:4000');
-  candidates.push('http://127.0.0.1:4000');
+  if (!isHttpsBrowser) {
+    candidates.push('http://localhost:4000');
+    candidates.push('http://127.0.0.1:4000');
+  }
 
   // If we have a past IP, sweep that subnet first
   const knownSubnets = new Set<string>();
@@ -128,8 +135,9 @@ export async function discoverLocalHubs(): Promise<DiscoveredHub[]> {
     }
   }
 
-  // If already found on current/local, return fast
-  if (foundMap.size > 0) {
+  // If already found on current/local, or running on an HTTPS web origin where
+  // raw http://192.168.x.x requests are blocked as Mixed Content, stop cleanly.
+  if (foundMap.size > 0 || isHttpsBrowser) {
     isScanning = false;
     return Array.from(foundMap.values());
   }
