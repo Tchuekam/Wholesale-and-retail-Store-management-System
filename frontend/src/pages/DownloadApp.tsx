@@ -2,15 +2,20 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   MonitorSmartphone,
+  QrCode,
   Share,
+  Share2,
   ShieldCheck,
   Smartphone,
   Store,
   WifiOff,
 } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
 import { CanvasField } from '../components/ui/Surface';
 import { LanguageToggle } from '../components/LanguageCard';
 import { useT } from '../lib/i18n';
@@ -37,6 +42,35 @@ export default function DownloadApp() {
     url: APP_APK_PATH,
   });
   const [installing, setInstalling] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const shareUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/download` : 'https://magida-production.up.railway.app/download';
+
+  async function handleCopyShareLink() {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2500);
+    } catch {
+      // clipboard blocked
+    }
+  }
+
+  async function handleShareApp() {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'MAGIDA POS',
+          text: t('download.shareMessage'),
+          url: shareUrl,
+        });
+        return;
+      } catch {
+        // user dismissed
+      }
+    }
+    handleCopyShareLink();
+  }
 
   useEffect(() => subscribePwaInstall(setState), []);
   useEffect(() => {
@@ -166,6 +200,41 @@ export default function DownloadApp() {
               <Download size={15} />
               <span>{t('download.downloadApk')}</span>
             </a>
+          </div>
+
+          {/* 3. Public Distribution Share & Scannable Install QR */}
+          <div className="p-4 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200/70 dark:border-stone-800 space-y-3">
+            <div className="flex items-center gap-2">
+              <QrCode size={17} className="text-stone-600 dark:text-stone-300 shrink-0" />
+              <span className="text-xs font-bold text-ink-900 dark:text-ink-50">{t('download.shareTitle')}</span>
+            </div>
+            <div className="flex items-center gap-4">
+              <div className="p-2.5 rounded-2xl bg-white border border-stone-200/80 shrink-0 shadow-xs">
+                <QRCodeSVG value={shareUrl} size={88} level="M" />
+              </div>
+              <div className="min-w-0 flex-1 space-y-2">
+                <p className="text-[11px] text-stone-500 dark:text-stone-400 leading-relaxed">
+                  {t('download.shareDesc')}
+                </p>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleShareApp}
+                    className="btn-primary !py-1.5 !min-h-[34px] !px-3 text-[11px]"
+                  >
+                    <Share2 size={13} /> {t('download.shareBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyShareLink}
+                    className="btn-secondary !py-1.5 !min-h-[34px] !px-3 text-[11px]"
+                  >
+                    {copiedLink ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+                    <span>{copiedLink ? t('download.copied') : t('download.copyLink')}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-2 pt-1 text-[11px] text-stone-500 dark:text-stone-400">

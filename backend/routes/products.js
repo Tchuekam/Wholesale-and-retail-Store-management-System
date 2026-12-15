@@ -125,6 +125,153 @@ router.delete('/categories/:id', requireAuth, requireManager, async (req, res) =
   }
 });
 
+// POST /api/products/bulk-import — Transactional CSV/batch product import
+router.post('/bulk-import', requireAuth, requireManager, async (req, res) => {
+  const { rows, on_duplicate = 'skip' } = req.body || {};
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return res.status(400).json({ error: 'Provide at least one product row to import' });
+  }
+  if (rows.length > 500) {
+    return res.status(400).json({ error: 'Maximum 500 products per CSV import batch' });
+  }
+  const dupMode = on_duplicate === 'update' ? 'update' : 'skip';
+  const storeId = req.user.store_id;
+  const userId = req.user.id;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const catRes = await client.query(`SELECT id, name FROM categories WHERE store_id = $1`, [storeId]);
+    const catMap = new Map(catRes.rows.map((c) => [c.name.toLowerCase(), Number(c.id)]));
+
+    async function resolveCategory(name) {
+      const clean = cleanText(name);
+      if (!clean) return null;
+      const lower = clean.toLowerCase();
+      if (catMap.has(lower)) return catMap.get(lower);
+      const ins = await client.query(
+        `INSERT INTO categories (store_id, name) VALUES ($1, $2)
+         ON CONFLICT (store_id, lower(name)) DO NOTHING
+         RETURNING id`,
+        [storeId, clean.slice(0, 60)]
+      );
+      let id = ins.rows[0]?.id;
+      if (!id) {
+        const sel = await client.query(`SELECT id FROM categories WHERE store_id = $1 AND lower(name) = lower($2)`, [
+          storeId,
+          clean.slice(0, 60),
+        ]);
+        id = sel.rows[0]?.id;
+      }
+      if (id) catMap.set(lower, Number(id));
+      return id ? Number(id) : null;
+    }
+
+    const existingRes = await client.query(
+      `SELECT id, lower(name) AS lname, lower(COALESCE(sku, '')) AS lsku, lower(COALESCE(barcode, '')) AS lbc
+       FROM products WHERE store_id = $1`,
+      [storeId]
+    );
+    const bySku = new Map();
+    const byBarcode = new Map();
+    const byName = new Map();
+    for (const r of existingRes.rows) {
+      if (r.lsku) bySku.set(r.lsku, Number(r.id));
+      if (r.lbc) byBarcode.set(r.lbc, Number(r.id));
+      byName.set(r.lname, Number(r.id));
+    }
+
+    let created = 0;
+    let updated = 0;
+    let skipped = 0;
+    const errors = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      const raw = rows[i] || {};
+      const name = cleanText(raw.name);
+      if (!name) {
+        errors.push({ row: i + 1, error: 'Missing product name' });
+        skipped++;
+        continue;
+      }
+      const price = clampMoney(raw.price, 0);
+      const cost = clampMoney(raw.cost, 0);
+      const minPrice = raw.min_price !== undefined && raw.min_price !== '' && raw.min_price !== null
+        ? Math.min(clampMoney(raw.min_price, price), price)
+        : price;
+      const stock = Math.max(0, Math.min(Number(raw.stock_quantity) || 0, 999999));
+      const threshold = Math.max(0, Math.min(Number(raw.low_stock_threshold) || 5, 999999));
+      const unit = cleanText(raw.unit) || 'pcs';
+      const sku = cleanText(raw.sku);
+      const barcode = cleanText(raw.barcode);
+      const supplier = cleanText(raw.supplier);
+      const categoryId = await resolveCategory(raw.category || raw.category_name);
+
+      const matchId =
+        (sku && bySku.get(sku.toLowerCase())) ||
+        (barcode && byBarcode.get(barcode.toLowerCase())) ||
+        byName.get(name.toLowerCase()) ||
+        null;
+
+      if (matchId) {
+        if (dupMode === 'skip') {
+          skipped++;
+          continue;
+        }
+        await client.query(
+          `UPDATE products
+           SET name = $1, price = $2, min_price = $3, cost = $4, unit = $5,
+               low_stock_threshold = $6, category_id = COALESCE($7, category_id),
+               supplier = COALESCE($8, supplier), barcode = COALESCE($9, barcode),
+               active = true, updated_at = now()
+           WHERE id = $10 AND store_id = $11`,
+          [name, price, minPrice, cost, unit, threshold, categoryId, supplier, barcode, matchId, storeId]
+        );
+        updated++;
+        continue;
+      }
+
+      const localId = crypto.randomUUID();
+      const ins = await client.query(
+        `INSERT INTO products (local_id, store_id, name, sku, barcode, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, $11, $12)
+         RETURNING id`,
+        [localId, storeId, name, sku, barcode, categoryId, price, minPrice, cost, unit, threshold, supplier]
+      );
+      const newId = Number(ins.rows[0].id);
+      if (stock > 0) {
+        await applyStockMovement(client, {
+          productId: newId,
+          storeId,
+          type: 'initial',
+          quantity: stock,
+          note: 'CSV bulk import',
+          userId,
+        });
+      }
+      if (sku) bySku.set(sku.toLowerCase(), newId);
+      if (barcode) byBarcode.set(barcode.toLowerCase(), newId);
+      byName.set(name.toLowerCase(), newId);
+      created++;
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, $3, $4)`,
+      [storeId, userId, 'products_bulk_import', JSON.stringify({ created, updated, skipped, total: rows.length })]
+    );
+
+    await client.query('COMMIT');
+    res.status(201).json({ ok: true, created, updated, skipped, errors });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Bulk import error:', err);
+    res.status(500).json({ error: 'Bulk product import failed' });
+  } finally {
+    client.release();
+  }
+});
+
 // GET /api/products/:id — single product details
 router.get('/:id', requireAuth, async (req, res) => {
   const id = parsePositiveInt(req.params.id);

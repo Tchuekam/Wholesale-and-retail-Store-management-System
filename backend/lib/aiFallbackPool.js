@@ -38,7 +38,8 @@ class AIFallbackPool {
     this.geminiKeys = parseKeys(process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY, DEFAULT_GEMINI_KEYS);
     this.groqKeys = parseKeys(process.env.GROQ_API_KEYS || process.env.GROQ_API_KEY, DEFAULT_GROQ_KEYS);
 
-    this.geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    this.geminiModel = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
+    this.geminiVisionModel = process.env.GEMINI_VISION_MODEL || this.geminiModel;
     this.groqModel = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
 
     // Key states: { key, provider, index, failures, cooldownUntil, lastUsed, lastError }
@@ -371,6 +372,165 @@ ${JSON.stringify(resultData, null, 2)}`;
       };
     } catch (err) {
       console.warn('[ai-fallback] aiGenerateSummary failed:', err.message || err);
+      return null;
+    }
+  }
+
+  /**
+   * Execute a multimodal image+text request against Gemini API with a specific key.
+   */
+  async _callGeminiVision(keyState, { prompt, systemPrompt, imageBase64, mimeType = 'image/jpeg', temperature = 0.1, maxTokens = 1400 }) {
+    const model = this.geminiVisionModel || this.geminiModel;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const parts = [];
+    if (systemPrompt) {
+      parts.push({ text: `SYSTEM INSTRUCTIONS:\n${systemPrompt}\n\n${prompt}` });
+    } else {
+      parts.push({ text: prompt });
+    }
+    parts.push({
+      inlineData: {
+        mimeType,
+        data: imageBase64,
+      },
+    });
+
+    const body = {
+      contents: [{ role: 'user', parts }],
+      generationConfig: {
+        temperature,
+        maxOutputTokens: maxTokens,
+        responseMimeType: 'application/json',
+      },
+    };
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': keyState.key,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(22000),
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      const isRateLimit = res.status === 429 || data?.error?.status === 'RESOURCE_EXHAUSTED';
+      const msg = data?.error?.message || `HTTP ${res.status}`;
+      throw { status: res.status, message: msg, isRateLimit };
+    }
+
+    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    return text.trim();
+  }
+
+  /**
+   * Vision-based retail product recognition, counting & categorization from a camera frame.
+   * Returns null gracefully when no healthy Gemini keys exist so clients fall back to on-device CV.
+   */
+  async aiAnalyzeProductImage({ imageBase64, mimeType = 'image/jpeg', catalog = [], categories = [], language = 'en' }) {
+    if (this.geminiState.length === 0) return null;
+
+    const systemPrompt = `You are MAGIDA Retail Visual Counter — an expert retail computer-vision assistant for supermarkets and wholesale/retail shops.
+Examine the image carefully, identify every visible retail product or SKU group, COUNT the exact visible units accurately, match against the store's catalog when possible, and assign the best retail category.
+
+CRITICAL RULES:
+1. Count ONLY clearly visible units in the frame. Never hallucinate items that are not in the photo.
+2. Group identical items together and provide their accurate integer "count".
+3. If an item matches one in the store catalog, set "matched_product_id" to that exact integer ID and use its name.
+4. Assign "category_name" using an existing store category whenever it fits; otherwise suggest a clean retail category (e.g., Beverages, Groceries, Dairy, Hygiene, Household, Snacks, Bakery, Electronics).
+5. Provide normalized bounding box "bbox": { "x", "y", "w", "h" } in range 0..1 around the group of items.
+6. Respond with strict JSON only (language for scene_summary/notes: ${language === 'fr' ? 'French' : 'English'}):
+{
+  "scene_summary": "Brief 1-sentence description of what was counted",
+  "items": [
+    {
+      "label": "Product name",
+      "matched_product_id": 12 or null,
+      "category_name": "Category",
+      "count": 3,
+      "unit": "pcs",
+      "confidence": 0.92,
+      "estimated_price": 0,
+      "bbox": { "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4 },
+      "notes": "Short visual note"
+    }
+  ]
+}`;
+
+    const prompt = `Store Categories: ${JSON.stringify(categories.slice(0, 60))}
+Store Catalog Sample (id, name, category, unit): ${JSON.stringify(catalog.slice(0, 150))}
+Count, recognize, and categorize all visible products in this camera frame.`;
+
+    const geminiCandidates = [...this.geminiState].sort((a, b) => a.cooldownUntil - b.cooldownUntil);
+    for (const keyState of geminiCandidates) {
+      try {
+        const text = await this._callGeminiVision(keyState, {
+          systemPrompt,
+          prompt,
+          imageBase64,
+          mimeType,
+        });
+        this._recordSuccess(keyState);
+        this.stats.geminiSuccess += 1;
+        this.stats.totalRequests += 1;
+
+        let cleaned = text.trim();
+        if (cleaned.startsWith('```json')) cleaned = cleaned.replace(/^```json/, '').replace(/```$/, '').trim();
+        else if (cleaned.startsWith('```')) cleaned = cleaned.replace(/^```/, '').replace(/```$/, '').trim();
+
+        const parsed = JSON.parse(cleaned);
+        return {
+          items: Array.isArray(parsed.items) ? parsed.items : [],
+          scene_summary: typeof parsed.scene_summary === 'string' ? parsed.scene_summary : null,
+          provider: `Gemini Vision (${this.geminiVisionModel}) [Key #${keyState.index}]`,
+        };
+      } catch (err) {
+        this._recordFailure(keyState, err, err.isRateLimit);
+      }
+    }
+
+    this.stats.localFallback += 1;
+    return null;
+  }
+
+  /**
+   * Generates a concise executive outlook narrative strictly grounded in computed forecast metrics.
+   */
+  async aiGenerateForecastOutlook({ predictionSummary, language = 'en' }) {
+    if (this.geminiState.length === 0 && this.groqState.length === 0) return null;
+
+    const systemPrompt = `You are Magida Business Intelligence Advisor for a retail & wholesale store owner.
+Given exact statistical forecast figures, write a concise 2-3 sentence executive forecast outlook and 2 concrete priorities.
+NEVER invent figures outside the JSON provided. Respond in ${language === 'fr' ? 'French' : 'English'}.
+Output JSON only:
+{
+  "headline": "Short 6-10 word forecast headline",
+  "outlook": "2-3 sentence grounded executive summary",
+  "priorities": ["Priority 1", "Priority 2"]
+}`;
+
+    try {
+      const resp = await this.generateCompletion({
+        systemPrompt,
+        prompt: `Forecast Payload:\n${JSON.stringify(predictionSummary)}`,
+        temperature: 0.2,
+        maxTokens: 320,
+        responseJson: true,
+      });
+      if (!resp.success || !resp.text) return null;
+      let cleaned = resp.text.trim();
+      if (cleaned.startsWith('```json')) cleaned = cleaned.replace(/^```json/, '').replace(/```$/, '').trim();
+      else if (cleaned.startsWith('```')) cleaned = cleaned.replace(/^```/, '').replace(/```$/, '').trim();
+      const parsed = JSON.parse(cleaned);
+      return {
+        headline: parsed.headline || null,
+        outlook: parsed.outlook || null,
+        priorities: Array.isArray(parsed.priorities) ? parsed.priorities.slice(0, 3) : [],
+        provider: resp.provider,
+      };
+    } catch {
       return null;
     }
   }

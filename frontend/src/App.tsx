@@ -44,6 +44,7 @@ const Sellers = lazy(() => import('./pages/admin/Sellers'));
 const ConnectionCenter = lazy(() => import('./pages/admin/ConnectionCenter'));
 const BackupRestore = lazy(() => import('./pages/admin/BackupRestore'));
 const Reports = lazy(() => import('./pages/admin/Reports'));
+const VisualCounter = lazy(() => import('./pages/admin/VisualCounter'));
 const Copilot = lazy(() => import('./pages/admin/Copilot'));
 const Purchasing = lazy(() => import('./pages/admin/Purchasing'));
 const CustomersPage = lazy(() => import('./pages/admin/Customers'));
@@ -196,6 +197,7 @@ export default function App() {
                       <Route index element={<Dashboard />} />
                       <Route path="products" element={<Products />} />
                       <Route path="inventory" element={<Inventory />} />
+                      <Route path="vision" element={<VisualCounter />} />
                       <Route path="sales" element={<SalesHistory />} />
                       <Route path="reports" element={<Reports />} />
                       <Route path="copilot" element={<Copilot />} />

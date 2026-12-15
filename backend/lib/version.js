@@ -42,7 +42,7 @@ function getAppVersion() {
       // try next candidate
     }
   }
-  return '1.5.0';
+  return '1.6.0';
 }
 
 function getVersionCode(versionStr) {

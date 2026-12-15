@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
-  Plus, Pencil, PackagePlus, Search, X, Trash2, Loader2, PackageX, Filter, RotateCcw,
+  Plus, Pencil, PackagePlus, Search, X, Trash2, Loader2, PackageX, Filter, RotateCcw, FileSpreadsheet, ScanEye,
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../../lib/api';
 import {
@@ -16,6 +17,7 @@ import { useToast } from '../../components/ui/Toast';
 import { SkeletonCards } from '../../components/ui/Skeleton';
 import { ProductImage } from '../../components/ui/ProductImage';
 import { ImageUploader } from '../../components/ImageUploader';
+import { ProductCsvModal } from '../../components/ProductCsvModal';
 import { useT } from '../../lib/i18n';
 
 export interface ProductRow {
@@ -57,6 +59,7 @@ export default function Products() {
   const [showInactive, setShowInactive] = useState(false);
   const [editing, setEditing] = useState<ProductRow | 'new' | null>(null);
   const [restocking, setRestocking] = useState<ProductRow | null>(null);
+  const [csvOpen, setCsvOpen] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -154,9 +157,19 @@ export default function Products() {
             {t('products.activeCount', { shown: filtered.length, total: products.filter((p) => p.active).length })}
           </p>
         </div>
-        <button onClick={() => setEditing('new')} className="btn-primary shrink-0">
-          <Plus size={16} /> {t('products.addProduct')}
-        </button>
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <Link to="/admin/vision" className="btn-secondary !px-3" title={t('nav.visualCounter')}>
+            <ScanEye size={15} />
+            <span className="hidden sm:inline">{t('nav.visualCounter')}</span>
+          </Link>
+          <button type="button" onClick={() => setCsvOpen(true)} className="btn-secondary !px-3" title={t('csv.title')}>
+            <FileSpreadsheet size={15} />
+            <span className="hidden sm:inline">CSV</span>
+          </button>
+          <button onClick={() => setEditing('new')} className="btn-primary shrink-0">
+            <Plus size={16} /> {t('products.addProduct')}
+          </button>
+        </div>
       </div>
 
       {/* Search + filters */}
@@ -367,6 +380,13 @@ export default function Products() {
             setRestocking(null);
             load();
           }}
+        />
+      )}
+      {csvOpen && (
+        <ProductCsvModal
+          products={products}
+          onClose={() => setCsvOpen(false)}
+          onImported={load}
         />
       )}
     </div>

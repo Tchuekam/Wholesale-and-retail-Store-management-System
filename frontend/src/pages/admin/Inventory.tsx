@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
-  Boxes, AlertTriangle, PackageX, History, Plus, Minus, X, Loader2, Search, ArrowDownUp,
+  Boxes, AlertTriangle, PackageX, History, Plus, Minus, X, Loader2, Search, ArrowDownUp, ScanEye,
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../../lib/api';
 import { getOfflineProducts, adjustOfflineStock } from '../../lib/offlineData';
@@ -173,9 +174,15 @@ export default function Inventory() {
             {t('inv.summary', { products: summary.product_count, units: formatNumber(summary.total_units, 0) })}
           </p>
         </div>
-        <button onClick={() => setPicking(true)} className="btn-primary shrink-0">
-          <ArrowDownUp size={16} /> {t('inv.adjustStock')}
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <Link to="/admin/vision" className="btn-secondary !px-3" title={t('nav.visualCounter')}>
+            <ScanEye size={15} />
+            <span className="hidden sm:inline">{t('nav.visualCounter')}</span>
+          </Link>
+          <button onClick={() => setPicking(true)} className="btn-primary shrink-0">
+            <ArrowDownUp size={16} /> {t('inv.adjustStock')}
+          </button>
+        </div>
       </div>
 
       {/* Valuation */}

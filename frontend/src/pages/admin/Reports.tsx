@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { TrendingUp, Receipt, Wallet, Tag, BarChart3 } from 'lucide-react';
+import { TrendingUp, Receipt, Wallet, Tag, BarChart3, Sparkles, Calculator, Download } from 'lucide-react';
 import { api } from '../../lib/api';
 import { formatMoney, formatNumber, formatBucket, paymentLabel, localIsoDate, daysAgoLocalIso } from '../../lib/format';
 import { Skeleton, SkeletonStats } from '../../components/ui/Skeleton';
 import { RevenueTrend, ChartLegend, RankedBars, TrendTable, SERIES } from '../../components/ui/Chart';
+import { BusinessPredictions } from '../../components/BusinessPredictions';
+import { ZReportExpenses } from '../../components/ZReportExpenses';
+import { downloadCsv } from '../../lib/offlinePredictions';
 import { useT } from '../../lib/i18n';
 
 type Group = 'day' | 'week' | 'month';
@@ -36,6 +39,7 @@ interface Breakdown {
 
 export default function Reports() {
   const t = useT();
+  const [section, setSection] = useState<'overview' | 'predictions' | 'zreport'>('overview');
   const [preset, setPreset] = useState('30d');
   const [from, setFrom] = useState(() => daysAgoLocalIso(29));
   const [to, setTo] = useState(() => localIsoDate());
@@ -100,14 +104,64 @@ export default function Reports() {
     sales_count: d.sales_count,
   }));
 
+  function handleExportSummaryCsv() {
+    if (!summary) return;
+    downloadCsv(
+      `magida-report-${summary.from}-to-${summary.to}.csv`,
+      ['Period', 'Sales Count', 'Revenue', 'Discount', 'Gross Profit'],
+      (summary.series || []).map((row) => [row.bucket, row.sales_count, row.revenue, row.discount, row.profit])
+    );
+  }
+
   return (
     <div className="space-y-4 max-w-5xl">
-      <div>
-        <h1 className="font-display font-extrabold text-xl sm:text-2xl">{t('reports.title')}</h1>
-        <p className="text-xs text-ink/40 mt-0.5">{t('reports.subtitle')}</p>
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div>
+          <h1 className="font-display font-extrabold text-xl sm:text-2xl">{t('reports.title')}</h1>
+          <p className="text-xs text-ink/40 mt-0.5">{t('reports.subtitle')}</p>
+        </div>
+        {section === 'overview' && summary && (
+          <button onClick={handleExportSummaryCsv} className="btn-secondary !py-2 !min-h-[36px] !px-3 text-xs">
+            <Download size={14} /> {t('reports.exportCsv')}
+          </button>
+        )}
       </div>
 
-      {/* Period */}
+      {/* Top Section Switcher: Overview | Business Predictions | Z-Report & Expenses */}
+      <div className="flex gap-1.5 overflow-x-auto scrollbar-none -mx-1 px-1 pb-0.5">
+        <button
+          type="button"
+          onClick={() => setSection('overview')}
+          className={section === 'overview' ? 'chip-on' : 'chip-off'}
+          data-testid="reports-tab-overview"
+        >
+          <BarChart3 size={14} /> {t('reports.sectionOverview')}
+        </button>
+        <button
+          type="button"
+          onClick={() => setSection('predictions')}
+          className={section === 'predictions' ? 'chip-on' : 'chip-off'}
+          data-testid="reports-tab-predictions"
+        >
+          <Sparkles size={14} /> {t('reports.sectionPredictions')}
+        </button>
+        <button
+          type="button"
+          onClick={() => setSection('zreport')}
+          className={section === 'zreport' ? 'chip-on' : 'chip-off'}
+          data-testid="reports-tab-zreport"
+        >
+          <Calculator size={14} /> {t('reports.sectionZReport')}
+        </button>
+      </div>
+
+      {section === 'predictions' ? (
+        <BusinessPredictions />
+      ) : section === 'zreport' ? (
+        <ZReportExpenses onExpensesChanged={load} />
+      ) : (
+        <>
+          {/* Period */}
       <div className="space-y-2">
         <div className="flex gap-1.5 overflow-x-auto scrollbar-none -mx-1 px-1 pb-0.5">
           {presets.map((p) => (
@@ -307,6 +361,8 @@ export default function Reports() {
               )}
             </div>
           </div>
+        </>
+      )}
         </>
       )}
     </div>

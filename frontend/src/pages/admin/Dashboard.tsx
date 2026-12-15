@@ -10,6 +10,7 @@ import { formatMoney, formatNumber, formatTime, paymentLabel, getLocale } from '
 import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
 import { MagidaBrain } from '../../components/MagidaBrain';
 import { PromoBanner } from '../../components/PromoBanner';
+import { LaunchChecklist } from '../../components/LaunchChecklist';
 import { useT } from '../../lib/i18n';
 
 interface HourlyBucket {
@@ -323,6 +324,12 @@ export default function Dashboard() {
           </button>
         </div>
       </div>
+
+      {/* Onboarding & Public Launch Readiness Checklist (auto-hides when done or dismissed) */}
+      <LaunchChecklist
+        productCount={data.product_count}
+        salesCount={data.today_sales_count + (data.recent_sales?.length || 0)}
+      />
 
       {/* 2. Hero Performance Card (Tactile Overview + Mini Sparkline Histogram) */}
       <div className="card p-5 sm:p-7 relative overflow-hidden">

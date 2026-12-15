@@ -2,6 +2,8 @@ const express = require('express');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
 const { buildBriefing } = require('../lib/briefing');
+const { computeBusinessPredictions } = require('../lib/predictions');
+const { aiPool } = require('../lib/aiFallbackPool');
 const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
 
 const router = express.Router();
@@ -172,6 +174,170 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
 router.get('/insights', requireAuth, requireManager, async (req, res) => {
   const insights = await buildBriefing(req.user.store_id);
   res.json({ generated_at: new Date().toISOString(), insights });
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/reports/predictions?horizon=7|30|90&lang=en|fr
+// Full-business predictive forecasting combining sales, expenses, inventory,
+// category trends, customer retention, pending POs, and payment liquidity.
+// ---------------------------------------------------------------------------
+router.get('/predictions', requireAuth, requireManager, async (req, res) => {
+  const storeId = req.user.store_id;
+  const rawHorizon = Number(req.query.horizon) || 30;
+  const horizonDays = [7, 30, 90].includes(rawHorizon) ? rawHorizon : 30;
+  const language = String(req.query.lang || 'en').toLowerCase().startsWith('fr') ? 'fr' : 'en';
+  const todayIso = formatDateInTz(new Date());
+
+  const [
+    dailySalesRes,
+    dailyExpensesRes,
+    productsRes,
+    categoriesRes,
+    customersRes,
+    paymentMixRes,
+    pendingPoRes,
+    invValRes,
+  ] = await Promise.all([
+    pool.query(
+      `SELECT d.date, d.sales_count, d.revenue, d.discount,
+              COALESCE(c.cogs, 0) AS cogs,
+              COALESCE(c.units_sold, 0) AS units_sold
+       FROM (
+         SELECT to_char(${localDate('s.created_at')}, 'YYYY-MM-DD') AS date,
+                COUNT(*) AS sales_count,
+                COALESCE(SUM(s.total), 0) AS revenue,
+                COALESCE(SUM(s.discount), 0) AS discount
+         FROM sales s
+         WHERE s.store_id = $1 AND ${localDate('s.created_at')} >= (${today()} - interval '89 days')::date
+         GROUP BY 1
+       ) d
+       LEFT JOIN (
+         SELECT to_char(${localDate('s.created_at')}, 'YYYY-MM-DD') AS date,
+                COALESCE(SUM(si.cost_price * si.quantity), 0) AS cogs,
+                COALESCE(SUM(si.quantity), 0) AS units_sold
+         FROM sale_items si JOIN sales s ON s.id = si.sale_id
+         WHERE s.store_id = $1 AND ${localDate('s.created_at')} >= (${today()} - interval '89 days')::date
+         GROUP BY 1
+       ) c ON c.date = d.date
+       ORDER BY d.date ASC`,
+      [storeId]
+    ),
+    pool.query(
+      `SELECT to_char(${localDate('e.created_at')}, 'YYYY-MM-DD') AS date,
+              COALESCE(SUM(e.amount), 0) AS amount
+       FROM expenses e
+       WHERE e.store_id = $1 AND ${localDate('e.created_at')} >= (${today()} - interval '89 days')::date
+       GROUP BY 1
+       ORDER BY 1 ASC`,
+      [storeId]
+    ),
+    pool.query(
+      `SELECT p.id, p.name, p.unit, p.price, p.cost, p.stock_quantity, p.low_stock_threshold,
+              p.supplier_id, sup.name AS supplier_name, COALESCE(sup.lead_time_days, 3) AS lead_time_days,
+              p.reorder_point, p.reorder_quantity,
+              COALESCE(cat.name, 'Uncategorised') AS category_name,
+              COALESCE(v.units_14d, 0) AS units_sold_window,
+              CASE WHEN v.last_sale_at IS NULL THEN NULL
+                   ELSE EXTRACT(EPOCH FROM (now() - v.last_sale_at)) / 86400.0 END AS days_since_last_sale
+       FROM products p
+       LEFT JOIN categories cat ON cat.id = p.category_id
+       LEFT JOIN suppliers sup ON sup.id = p.supplier_id
+       LEFT JOIN (
+         SELECT si.product_id,
+                SUM(CASE WHEN s.created_at >= now() - interval '14 days' THEN si.quantity ELSE 0 END) AS units_14d,
+                MAX(s.created_at) AS last_sale_at
+         FROM sale_items si JOIN sales s ON s.id = si.sale_id
+         WHERE s.store_id = $1 AND si.product_id IS NOT NULL
+         GROUP BY si.product_id
+       ) v ON v.product_id = p.id
+       WHERE p.store_id = $1 AND p.active = true`,
+      [storeId]
+    ),
+    pool.query(
+      `SELECT COALESCE(si.category_name, cat.name, 'Uncategorised') AS category_name,
+              COALESCE(SUM(CASE WHEN s.created_at >= now() - interval '14 days' THEN si.subtotal ELSE 0 END), 0) AS revenue_recent_14d,
+              COALESCE(SUM(CASE WHEN s.created_at >= now() - interval '28 days' AND s.created_at < now() - interval '14 days' THEN si.subtotal ELSE 0 END), 0) AS revenue_prev_14d,
+              COALESCE(SUM(CASE WHEN s.created_at >= now() - interval '14 days' THEN si.quantity ELSE 0 END), 0) AS units_recent_14d
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       LEFT JOIN products p ON p.id = si.product_id
+       LEFT JOIN categories cat ON cat.id = p.category_id
+       WHERE s.store_id = $1 AND s.created_at >= now() - interval '28 days'
+       GROUP BY 1`,
+      [storeId]
+    ),
+    pool.query(
+      `SELECT id, name, phone, total_spent, visit_count, last_purchase_at,
+              CASE WHEN last_purchase_at IS NULL THEN NULL
+                   ELSE EXTRACT(EPOCH FROM (now() - last_purchase_at)) / 86400.0 END AS days_since_last_purchase
+       FROM customers
+       WHERE store_id = $1 AND active = true`,
+      [storeId]
+    ),
+    pool.query(
+      `SELECT payment_method, COUNT(*) AS sales_count, COALESCE(SUM(total), 0) AS revenue
+       FROM sales
+       WHERE store_id = $1 AND created_at >= now() - interval '30 days'
+       GROUP BY payment_method
+       ORDER BY revenue DESC`,
+      [storeId]
+    ),
+    pool.query(
+      `SELECT COALESCE(SUM(expected_total), 0) AS pending_total
+       FROM purchase_orders
+       WHERE store_id = $1 AND status IN ('draft', 'sent', 'partial')`,
+      [storeId]
+    ),
+    pool.query(
+      `SELECT COALESCE(SUM(stock_quantity * cost), 0) AS cost_value,
+              COALESCE(SUM(stock_quantity * price), 0) AS retail_value,
+              COUNT(*) AS product_count
+       FROM products
+       WHERE store_id = $1 AND active = true`,
+      [storeId]
+    ),
+  ]);
+
+  const predictions = computeBusinessPredictions(
+    {
+      todayIso,
+      dailySales: dailySalesRes.rows,
+      dailyExpenses: dailyExpensesRes.rows,
+      products: productsRes.rows,
+      categoriesRecent: categoriesRes.rows,
+      customers: customersRes.rows,
+      paymentMix: paymentMixRes.rows,
+      pendingPoTotal: Number(pendingPoRes.rows[0]?.pending_total || 0),
+      inventoryValuation: invValRes.rows[0],
+    },
+    { horizonDays }
+  );
+
+  // Optional grounded AI executive outlook if AI provider keys are configured
+  let aiOutlook = null;
+  if (req.query.ai !== '0') {
+    aiOutlook = await aiPool.aiGenerateForecastOutlook({
+      predictionSummary: {
+        horizon_days: predictions.horizon_days,
+        health_score: predictions.health_score,
+        confidence: predictions.confidence,
+        kpis: predictions.kpis,
+        peak_day: predictions.seasonality.peak_day_name,
+        top_stockout_risks: predictions.stockout_risks.slice(0, 5).map((s) => ({
+          name: s.name,
+          days_left: s.days_to_stockout,
+          at_risk_revenue: s.at_risk_revenue,
+        })),
+        customer_outlook: predictions.customer_outlook,
+      },
+      language,
+    });
+  }
+
+  res.json({
+    ...predictions,
+    ai_outlook: aiOutlook,
+  });
 });
 
 // ---------------------------------------------------------------------------

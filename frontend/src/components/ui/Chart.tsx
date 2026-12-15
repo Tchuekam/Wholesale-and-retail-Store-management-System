@@ -12,6 +12,8 @@ import { formatMoney, formatNumber } from '../../lib/format';
 export const SERIES = {
   profit: '#12855A',
   cost: '#C97E14',
+  forecast: '#2563EB',
+  band: 'rgba(37, 99, 235, 0.14)',
 } as const;
 
 const AXIS = 'rgba(31,36,33,0.10)';
@@ -366,6 +368,284 @@ export function TrendTable({ points }: { points: TrendPoint[] }) {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+export interface ForecastHistoryPoint {
+  date: string;
+  revenue: number;
+  gross_profit?: number;
+  orders?: number;
+}
+
+export interface ForecastProjectedPoint {
+  date: string;
+  revenue: number;
+  revenue_low: number;
+  revenue_high: number;
+  net_profit: number;
+  orders: number;
+}
+
+/**
+ * Combined Historical + Projected Revenue chart with conservative-to-optimistic
+ * confidence band. Hand-rolled responsive SVG with touch & mouse scrub tooltip.
+ */
+export function ForecastChart({
+  history,
+  forecast,
+  height = 240,
+}: {
+  history: ForecastHistoryPoint[];
+  forecast: ForecastProjectedPoint[];
+  height?: number;
+}) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const [hover, setHover] = useState<number | null>(null);
+
+  const histSlice = history.slice(-14);
+  const combined = [
+    ...histSlice.map((h) => ({
+      kind: 'history' as const,
+      date: h.date,
+      label: h.date.slice(5),
+      revenue: h.revenue,
+      low: h.revenue,
+      high: h.revenue,
+      net_profit: h.gross_profit ?? 0,
+      orders: h.orders ?? 0,
+    })),
+    ...forecast.map((f) => ({
+      kind: 'forecast' as const,
+      date: f.date,
+      label: f.date.slice(5),
+      revenue: f.revenue,
+      low: f.revenue_low,
+      high: f.revenue_high,
+      net_profit: f.net_profit,
+      orders: f.orders,
+    })),
+  ];
+
+  const PAD = { top: 14, right: 12, bottom: 26, left: 46 };
+  const plotW = Math.max(0, width - PAD.left - PAD.right);
+  const plotH = height - PAD.top - PAD.bottom;
+
+  const maxVal = Math.max(...combined.map((p) => Math.max(p.revenue, p.high)), 1);
+  const axisMax = niceCeil(maxVal);
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => axisMax * f);
+
+  const count = combined.length;
+  const stepX = count > 1 ? plotW / (count - 1) : 0;
+  const xAt = (i: number) => PAD.left + (count > 1 ? i * stepX : plotW / 2);
+  const yAt = (v: number) => PAD.top + plotH - (Math.max(0, v) / axisMax) * plotH;
+
+  const splitIdx = histSlice.length;
+  const forecastPoints = combined.slice(splitIdx);
+  const hasForecast = forecastPoints.length > 0;
+
+  // Build confidence band polygon spanning forecast points (anchored to last historical point)
+  const anchorIdx = Math.max(0, splitIdx - 1);
+  const bandPoints = hasForecast
+    ? [
+        ...(splitIdx > 0 ? [{ i: anchorIdx, hi: combined[anchorIdx].revenue, lo: combined[anchorIdx].revenue }] : []),
+        ...forecastPoints.map((p, idx) => ({ i: splitIdx + idx, hi: p.high, lo: p.low })),
+      ]
+    : [];
+
+  const bandPath =
+    bandPoints.length >= 2
+      ? [
+          `M ${xAt(bandPoints[0].i)},${yAt(bandPoints[0].hi)}`,
+          ...bandPoints.slice(1).map((b) => `L ${xAt(b.i)},${yAt(b.hi)}`),
+          ...bandPoints
+            .slice()
+            .reverse()
+            .map((b) => `L ${xAt(b.i)},${yAt(b.lo)}`),
+          'Z',
+        ].join(' ')
+      : '';
+
+  const forecastLine =
+    bandPoints.length >= 2
+      ? bandPoints
+          .map((b, idx) => {
+            const val = b.i < splitIdx ? combined[b.i].revenue : combined[b.i].revenue;
+            return `${idx === 0 ? 'M' : 'L'} ${xAt(b.i)},${yAt(val)}`;
+          })
+          .join(' ')
+      : '';
+
+  const histLine =
+    histSlice.length >= 2
+      ? histSlice.map((h, i) => `${i === 0 ? 'M' : 'L'} ${xAt(i)},${yAt(h.revenue)}`).join(' ')
+      : '';
+
+  const labelEvery = Math.max(1, Math.ceil(count / (width < 420 ? 4 : width < 720 ? 7 : 10)));
+  const active = hover != null ? combined[hover] : null;
+
+  function indexAt(e: React.PointerEvent<SVGRectElement>): number | null {
+    if (count === 0) return null;
+    if (count === 1) return 0;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const rel = e.clientX - rect.left;
+    const idx = Math.round(rel / stepX);
+    return Math.max(0, Math.min(count - 1, idx));
+  }
+
+  return (
+    <div ref={ref} className="relative w-full min-w-0 overflow-hidden select-none">
+      {width > 0 && count > 0 && (
+        <svg
+          width={width}
+          height={height}
+          className="block"
+          role="img"
+          aria-label={`Business revenue history and ${forecast.length}-day forecast`}
+        >
+          {/* Gridlines */}
+          {ticks.map((t, i) => (
+            <g key={i}>
+              <line x1={PAD.left} x2={width - PAD.right} y1={yAt(t)} y2={yAt(t)} stroke={AXIS} strokeWidth={1} />
+              <text x={PAD.left - 6} y={yAt(t) + 3.5} textAnchor="end" fontSize={10} fill={TICK}>
+                {compact(t)}
+              </text>
+            </g>
+          ))}
+
+          {/* Confidence band */}
+          {bandPath && <path d={bandPath} fill={SERIES.band} />}
+
+          {/* Vertical divider between history and forecast */}
+          {splitIdx > 0 && splitIdx < count && (
+            <line
+              x1={xAt(splitIdx - 1)}
+              x2={xAt(splitIdx - 1)}
+              y1={PAD.top}
+              y2={yAt(0)}
+              stroke="rgba(31,36,33,0.28)"
+              strokeDasharray="3 3"
+              strokeWidth={1}
+            />
+          )}
+
+          {/* Historical actuals line & soft bars */}
+          {histSlice.map((h, i) => {
+            const barW = Math.max(2, Math.min(stepX * 0.55, 14));
+            const top = yAt(h.revenue);
+            const hPx = Math.max(0, yAt(0) - top);
+            return (
+              <rect
+                key={h.date}
+                x={xAt(i) - barW / 2}
+                y={top}
+                width={barW}
+                height={hPx}
+                rx={Math.min(3, barW / 2)}
+                fill={SERIES.profit}
+                opacity={0.28}
+              />
+            );
+          })}
+          {histLine && (
+            <path d={histLine} fill="none" stroke={SERIES.profit} strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" />
+          )}
+
+          {/* Forecast expected trajectory */}
+          {forecastLine && (
+            <path
+              d={forecastLine}
+              fill="none"
+              stroke={SERIES.forecast}
+              strokeWidth={2.4}
+              strokeDasharray="5 3"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
+
+          {/* X-axis labels */}
+          {combined.map((p, i) =>
+            i % labelEvery === 0 ? (
+              <text key={p.date} x={xAt(i)} y={height - 8} textAnchor="middle" fontSize={10} fill={TICK}>
+                {p.label}
+              </text>
+            ) : null
+          )}
+
+          {/* Hover indicator */}
+          {hover != null && active && (
+            <g>
+              <line
+                x1={xAt(hover)}
+                x2={xAt(hover)}
+                y1={PAD.top}
+                y2={yAt(0)}
+                stroke={active.kind === 'forecast' ? SERIES.forecast : SERIES.profit}
+                strokeWidth={1}
+                opacity={0.5}
+              />
+              <circle
+                cx={xAt(hover)}
+                cy={yAt(active.revenue)}
+                r={4.5}
+                fill={active.kind === 'forecast' ? SERIES.forecast : SERIES.profit}
+                stroke="#fff"
+                strokeWidth={2}
+              />
+            </g>
+          )}
+
+          <line x1={PAD.left} x2={width - PAD.right} y1={yAt(0)} y2={yAt(0)} stroke="rgba(31,36,33,0.25)" strokeWidth={1} />
+
+          <rect
+            x={PAD.left}
+            y={PAD.top}
+            width={Math.max(0, plotW)}
+            height={plotH}
+            fill="transparent"
+            style={{ touchAction: 'pan-y' }}
+            onPointerDown={(e) => setHover(indexAt(e))}
+            onPointerMove={(e) => (e.pressure > 0 || e.pointerType === 'mouse' ? setHover(indexAt(e)) : undefined)}
+            onPointerLeave={() => setHover(null)}
+            onPointerUp={(e) => e.pointerType !== 'mouse' && setHover(null)}
+          />
+        </svg>
+      )}
+
+      {active && hover != null && (
+        <div
+          className="absolute pointer-events-none bg-stone-900 text-white rounded-2xl px-3 py-2 text-xs shadow-lift z-10 whitespace-nowrap"
+          style={{
+            left: Math.min(Math.max(xAt(hover), 84), Math.max(width - 84, 84)),
+            transform: 'translateX(-50%)',
+            top: 4,
+          }}
+        >
+          <div className="flex items-center justify-between gap-3 mb-1">
+            <span className="font-semibold">{active.date}</span>
+            <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/15">
+              {active.kind === 'forecast' ? 'Forecast' : 'Actual'}
+            </span>
+          </div>
+          <TooltipRow
+            color={active.kind === 'forecast' ? SERIES.forecast : SERIES.profit}
+            label="Revenue"
+            value={formatMoney(active.revenue)}
+          />
+          {active.kind === 'forecast' && (
+            <>
+              <div className="text-[10px] text-white/65 mt-0.5 tabular-nums">
+                Range: {formatMoney(active.low)} – {formatMoney(active.high)}
+              </div>
+              <TooltipRow color={SERIES.profit} label="Est. Net" value={formatMoney(active.net_profit)} />
+            </>
+          )}
+          <div className="text-white/50 mt-0.5 text-[10px]">{active.orders} orders</div>
         </div>
       )}
     </div>
