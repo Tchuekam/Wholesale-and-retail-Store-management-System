@@ -79,12 +79,12 @@ export function PageHeader({
   className?: string;
 }) {
   return (
-    <div className={`flex items-start justify-between gap-3 ${className}`}>
-      <div className="min-w-0">
+    <div className={`flex flex-wrap items-start justify-between gap-3 ${className}`}>
+      <div className="min-w-0 flex-1">
         <h1 className="page-title truncate">{title}</h1>
         {subtitle && <p className="page-subtitle">{subtitle}</p>}
       </div>
-      {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}
+      {actions && <div className="flex items-center gap-2 shrink-0 flex-wrap">{actions}</div>}
     </div>
   );
 }
@@ -137,8 +137,8 @@ export function Section({
     <Card className="overflow-hidden">
       <div className="flex items-center gap-2 px-4 sm:px-5 py-3.5 border-b border-royal-100/70">
         {icon}
-        <h2 className="section-title">{title}</h2>
-        {action && <div className="ml-auto">{action}</div>}
+        <h2 className="section-title min-w-0 truncate">{title}</h2>
+        {action && <div className="ml-auto shrink-0">{action}</div>}
       </div>
       <div className={bodyClassName}>{children}</div>
     </Card>
