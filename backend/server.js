@@ -157,16 +157,20 @@ app.get('/api/version', async (req, res) => {
 app.get('/api/mobile/version', (req, res) => {
   const version = getAppVersion();
   const versionCode = getVersionCode(version);
+  const apkBase = (
+    process.env.APK_BASE_URL ||
+    'https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System/releases/latest/download'
+  ).replace(/\/+$/, '');
   res.json({
     latestVersion: version,
     latestVersionCode: versionCode,
     minimumSupportedVersionCode: 10000,
     updateRequired: false,
-    downloadUrl: `https://tchuekam.com/downloads/magida/MAGIDA-${version}.apk`,
-    latestApkUrl: 'https://tchuekam.com/downloads/magida/MAGIDA-latest.apk',
-    manifestUrl: 'https://tchuekam.com/downloads/magida/latest.json',
+    downloadUrl: `${apkBase}/MAGIDA-${version}.apk`,
+    latestApkUrl: `${apkBase}/MAGIDA-latest.apk`,
+    manifestUrl: `${apkBase}/latest.json`,
     releasedAt: BUILD_TIME,
-    releaseNotes: `MAGIDA v${version} release — modern tactile UI, full intelligence copilot, offline-first sync, and forensic hardening.`,
+    releaseNotes: `MAGIDA v${version} release — Business Predictions, Visual Counter camera recognition, Daily Z-Report, Bulk CSV import, and offline-first sync.`,
   });
 });
 

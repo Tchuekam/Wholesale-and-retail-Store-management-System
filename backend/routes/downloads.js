@@ -19,7 +19,10 @@ const { wrapRouter } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
-const APK_BASE = 'https://tchuekam.com/downloads/magida';
+const DEFAULT_APK_BASE =
+  'https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System/releases/latest/download';
+const APK_BASE = (process.env.APK_BASE_URL || DEFAULT_APK_BASE).replace(/\/+$/, '');
+const GITHUB_RELEASES_BASE = 'https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System/releases';
 const MANIFEST_CACHE_MS = 10 * 60 * 1000; // 10 minutes
 const ALLOWED_CHANNELS = new Set(['production', 'beta', 'staging']);
 const ALLOWED_SOURCES = new Set(['website', 'qr', 'direct', 'app_update_banner', 'admin_portal']);
@@ -79,9 +82,13 @@ router.get('/magida.apk', async (req, res) => {
   const platform = detectPlatform(userAgent);
   const referrer = String(req.headers.referer || '').slice(0, 200) || null;
 
-  const channelPath = channel === 'production' ? '' : `/${channel}`;
   const apkName = version === 'latest' ? 'MAGIDA-latest.apk' : `MAGIDA-${version}.apk`;
-  const redirectUrl = `${APK_BASE}${channelPath}/${apkName}`;
+  const isDefaultGithub = APK_BASE === DEFAULT_APK_BASE;
+  const channelPath = !isDefaultGithub && channel !== 'production' ? `/${channel}` : '';
+  const redirectUrl =
+    isDefaultGithub && version !== 'latest'
+      ? `${GITHUB_RELEASES_BASE}/download/v${version}/${apkName}`
+      : `${APK_BASE}${channelPath}/${apkName}`;
 
   pool
     .query(
@@ -107,7 +114,8 @@ router.get('/manifest', async (req, res) => {
   }
 
   try {
-    const channelPath = channel === 'production' ? '' : `/${channel}`;
+    const isDefaultGithub = APK_BASE === DEFAULT_APK_BASE;
+    const channelPath = !isDefaultGithub && channel !== 'production' ? `/${channel}` : '';
     const response = await fetch(`${APK_BASE}${channelPath}/latest.json?t=${now}`, {
       signal: AbortSignal.timeout(8000),
     });

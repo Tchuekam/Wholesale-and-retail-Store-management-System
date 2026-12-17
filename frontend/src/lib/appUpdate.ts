@@ -21,9 +21,10 @@
 import { isNativeApp, getApiBase } from './serverUrl';
 
 /**
- * Where releases are published.
+ * Where releases are published (GitHub Releases CDN — zero third-party quota limits).
  */
-const MANIFEST_URL = 'https://tchuekam.com/downloads/magida/latest.json';
+const MANIFEST_URL =
+  'https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System/releases/latest/download/latest.json';
 
 const LAST_CHECK_KEY = 'magida_update_checked_at';
 const DISMISSED_KEY = 'magida_update_dismissed';

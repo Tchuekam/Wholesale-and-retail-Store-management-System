@@ -122,7 +122,7 @@ if (!fs.existsSync(giantEmpireDir)) {
   const manifest = {
     versionName: version,
     versionCode,
-    url: `https://tchuekam.com/downloads/magida/${apkName}`,
+    url: `https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System/releases/latest/download/${apkName}`,
     size: `${sizeMb} MB`,
     bytes,
     sha256,

@@ -834,7 +834,7 @@ try {
     assert.strictEqual(apk.status, 302, `Expected 302 redirect from /magida.apk, got ${apk.status}`);
     assert.strictEqual(
       apk.headers.location,
-      'https://tchuekam.com/downloads/magida/MAGIDA-latest.apk',
+      'https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System/releases/latest/download/MAGIDA-latest.apk',
       'Path traversal in channel/version must be neutralized to production/latest'
     );
   });
