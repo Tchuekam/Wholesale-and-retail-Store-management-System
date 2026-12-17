@@ -217,12 +217,89 @@ await test('AIFallbackPool vision degrades cleanly without keys and parses multi
     } finally {
       globalThis.fetch = origFetch;
     }
+
+    // Store-key Groq Vision cascade when Gemini is unavailable
+    delete process.env.GEMINI_API_KEYS;
+    const groqOnlyPool = new AIFallbackPool();
+    let groqAuthHeader = '';
+    let groqModelUsed = '';
+    globalThis.fetch = async (url, init) => {
+      assert.ok(String(url).includes('api.groq.com'), `Expected Groq endpoint, got ${url}`);
+      groqAuthHeader = init?.headers?.Authorization || '';
+      const payload = JSON.parse(init.body);
+      groqModelUsed = payload.model;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  scene_summary: 'Groq counted 4 cartons of milk.',
+                  items: [
+                    {
+                      label: 'Nido Milk 400g',
+                      matched_product_id: null,
+                      category_name: 'Dairy & Breakfast',
+                      count: 4,
+                      unit: 'tin',
+                      confidence: 0.91,
+                      bbox: { x: 0.15, y: 0.2, w: 0.5, h: 0.5 },
+                      unit_points: [
+                        { x: 0.25, y: 0.45 },
+                        { x: 0.35, y: 0.45 },
+                        { x: 0.45, y: 0.45 },
+                        { x: 0.55, y: 0.45 },
+                      ],
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+    try {
+      const groqRes = await groqOnlyPool.aiAnalyzeProductImage({
+        imageBase64: 'dGVzdGltYWdl',
+        mimeType: 'image/jpeg',
+        extraGroqKeys: ['gsk_store_vision_key_123456'],
+      });
+      assert.strictEqual(groqAuthHeader, 'Bearer gsk_store_vision_key_123456');
+      assert.ok(groqModelUsed.includes('llama-4'), `Expected Llama 4 vision model, got ${groqModelUsed}`);
+      assert.strictEqual(groqRes.items[0].count, 4);
+      assert.strictEqual(groqRes.items[0].unit_points.length, 4);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   } finally {
     if (savedKeys !== undefined) process.env.GEMINI_API_KEYS = savedKeys;
     else delete process.env.GEMINI_API_KEYS;
     if (savedKey !== undefined) process.env.GEMINI_API_KEY = savedKey;
     else delete process.env.GEMINI_API_KEY;
   }
+});
+
+// 3b. Neural Vision Engine, Teach AI, POS Handoff & Offline SW Caching Wiring
+await test('Neural Vision Engine, Dexie v6 Visual Memory, POS Handoff & SW Model Caching are wired', () => {
+  const neuralTs = fs.readFileSync(path.join(ROOT, 'frontend/src/lib/neuralVision.ts'), 'utf8');
+  assert.match(neuralTs, /efficientdet_lite0\.tflite/, 'Must use official MediaPipe EfficientDet-Lite0');
+  assert.match(neuralTs, /efficientnet_lite2\.tflite/, 'Must use official MediaPipe EfficientNet-Lite2 int8');
+  assert.match(neuralTs, /mobilenet_v3_small\.tflite/, 'Must use official MediaPipe MobileNetV3-Small embedder');
+  assert.match(neuralTs, /cosineSimilarity/, 'Must export cosineSimilarity');
+  assert.match(neuralTs, /applyNms/, 'Must implement IoU Non-Maximum Suppression');
+
+  const dexieTs = fs.readFileSync(path.join(ROOT, 'frontend/src/db/dexie.ts'), 'utf8');
+  assert.match(dexieTs, /this\.version\(6\)/, 'Dexie must declare v6 schema for visualSignatures');
+  assert.match(dexieTs, /visualSignatures:/, 'Dexie v6 must index visualSignatures');
+
+  const posTsx = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pos/POS.tsx'), 'utf8');
+  assert.match(posTsx, /magida_vision_cart_handoff/, 'POS must consume Visual Counter cart handoff');
+
+  const viteTs = fs.readFileSync(path.join(ROOT, 'frontend/vite.config.ts'), 'utf8');
+  assert.match(viteTs, /vendor-vision/, 'Vite must split @mediapipe/tasks-vision into lazy vendor-vision chunk');
+  assert.match(viteTs, /magida-vision-models/, 'Workbox SW must cache MediaPipe models for offline use');
 });
 
 // 4. Frontend & Backend Integration Wiring Checks

@@ -1,11 +1,12 @@
 {
-  "url": "/downloads/MAGIDA-latest.apk",
-  "minAndroid": "5.1",
-  "size": "3.56 MB",
-  "notes": "MAGIDA v1.6.0 — Business Predictions, Visual Counter camera recognition, Daily Z-Report & Expenses, Bulk CSV Import, Share QR, and full offline-first POS.",
+  "version": "1.6.0",
   "versionCode": 10600,
-  "sha256": "6bf0a18bbb41fbd8ab7e472df0609e01c79f72bda38eb02b2cede186fc2be2fa",
-  "bytes": 3737877,
-  "releasedAt": "2026-12-17T08:18:15Z",
-  "versionName": "1.6.0"
+  "releasedAt": "2026-12-17T10:22:33Z",
+  "channel": "production",
+  "filename": "MAGIDA-latest.apk",
+  "downloadUrl": "/downloads/MAGIDA-latest.apk",
+  "sizeBytes": 3802992,
+  "sha256": "d6e5aa440f73389926aa8d1e726260d22a7f643dbd35d2d2b9db8e2a799f6f71",
+  "minAndroid": "5.1",
+  "notes": "MAGIDA v1.6.0 with MediaPipe Neural Visual Counter (live AR bounding boxes, 1000-class retail classification, Teach AI Visual Memory, Gemini/Groq Vision boost, POS cart handoff), Business Predictions & Z-Report."
 }

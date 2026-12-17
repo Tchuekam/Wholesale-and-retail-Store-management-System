@@ -357,6 +357,95 @@ try {
     assert.ok(actions.has('products_bulk_import'), 'Audit log must record products_bulk_import');
     assert.ok(actions.has('visual_counter_applied'), 'Audit log must record visual_counter_applied');
   });
+
+  // 6. Visual Memory Signatures CRUD + L2 Normalization + 8-Angle Eviction Cap + Store Cloud Vision Config RBAC
+  await test('Visual Memory signatures (CRUD, L2 normalization, 8-angle cap) & admin-only Vision Config work end-to-end', async () => {
+    const coke = importedProducts.find((p) => p.sku === `SKU-${suffix}-1`);
+    assert.ok(coke);
+
+    // Reject invalid embedding
+    const badSig = await req(BASE, 'POST', '/api/vision/signatures', {
+      token: adminToken,
+      body: { product_id: coke.id, embedding: [1, 2, 3] },
+    });
+    assert.strictEqual(badSig.status, 400, 'Embedding shorter than 32 floats must be rejected');
+
+    // Seller cannot post signatures or edit cloud keys
+    const sellerSig = await req(BASE, 'POST', '/api/vision/signatures', {
+      token: sellerToken,
+      body: { product_id: coke.id, embedding: Array(64).fill(1) },
+    });
+    assert.strictEqual(sellerSig.status, 403);
+
+    const sellerCfg = await req(BASE, 'PUT', '/api/vision/config', {
+      token: sellerToken,
+      body: { gemini_api_key: 'AIzaSyFakeKey1234567890' },
+    });
+    assert.strictEqual(sellerCfg.status, 403);
+
+    // Save 9 angles -> verify L2 normalization and automatic 8-angle eviction cap
+    let lastSigId = null;
+    for (let a = 0; a < 9; a++) {
+      const rawVec = Array.from({ length: 64 }, (_, i) => (i === a ? 10 : 1));
+      const postSig = await req(BASE, 'POST', '/api/vision/signatures', {
+        token: adminToken,
+        body: {
+          product_id: coke.id,
+          embedding: rawVec,
+          label: `Coca-Cola angle ${a + 1}`,
+        },
+      });
+      assert.strictEqual(postSig.status, 201, JSON.stringify(postSig.json));
+      const savedEmb = postSig.json.signature.embedding;
+      const norm = Math.sqrt(savedEmb.reduce((s, v) => s + v * v, 0));
+      assert.ok(Math.abs(norm - 1) < 0.01, `Saved embedding must be L2-normalized (got norm=${norm})`);
+      lastSigId = postSig.json.signature.id;
+    }
+
+    const listSig = await req(BASE, 'GET', '/api/vision/signatures', { token: adminToken });
+    assert.strictEqual(listSig.status, 200);
+    assert.strictEqual(listSig.json.signatures.length, 8, 'Max 8 angles per product must be enforced');
+    assert.strictEqual(listSig.json.signatures[0].product_name, coke.name);
+
+    const capWithSigs = await req(BASE, 'GET', '/api/vision/capabilities', { token: adminToken });
+    assert.strictEqual(capWithSigs.json.signatures_count, 8);
+    assert.strictEqual(capWithSigs.json.trained_products_count, 1);
+
+    // Delete single signature, then delete remaining by product
+    const delOne = await req(BASE, 'DELETE', `/api/vision/signatures/${lastSigId}`, { token: adminToken });
+    assert.strictEqual(delOne.status, 200);
+    const delAll = await req(BASE, 'DELETE', `/api/vision/signatures/product/${coke.id}`, { token: adminToken });
+    assert.strictEqual(delAll.status, 200);
+    assert.strictEqual(delAll.json.deleted, 7);
+
+    // Admin saves store-scoped Gemini & Groq Vision keys (test: false) -> returned MASKED only
+    const rawGemKey = 'AIzaSyTestSecretKey9876543210XYZ';
+    const rawGroqKey = 'gsk_TestSecretGroqVisionKey987654';
+    const cfgSave = await req(BASE, 'PUT', '/api/vision/config', {
+      token: adminToken,
+      body: { gemini_api_key: rawGemKey, groq_api_key: rawGroqKey, test: false },
+    });
+    assert.strictEqual(cfgSave.status, 200, JSON.stringify(cfgSave.json));
+    assert.strictEqual(cfgSave.json.cloud_ai_ready, true);
+    assert.ok(cfgSave.json.store_gemini_masked && !cfgSave.json.store_gemini_masked.includes('SecretKey'));
+    assert.ok(cfgSave.json.store_groq_masked && !cfgSave.json.store_groq_masked.includes('SecretGroq'));
+
+    const capAfterCfg = await req(BASE, 'GET', '/api/vision/capabilities', { token: adminToken });
+    assert.strictEqual(capAfterCfg.json.cloud_ai_ready, true);
+    assert.strictEqual(capAfterCfg.json.gemini_source, 'store');
+    assert.strictEqual(capAfterCfg.json.groq_source, 'store');
+    assert.ok(!JSON.stringify(capAfterCfg.json).includes(rawGemKey), 'Raw Gemini key must NEVER leak');
+    assert.ok(!JSON.stringify(capAfterCfg.json).includes(rawGroqKey), 'Raw Groq key must NEVER leak');
+
+    // Clear keys
+    const cfgClear = await req(BASE, 'PUT', '/api/vision/config', {
+      token: adminToken,
+      body: { gemini_api_key: '', groq_api_key: '' },
+    });
+    assert.strictEqual(cfgClear.status, 200);
+    assert.strictEqual(cfgClear.json.store_gemini_masked, null);
+    assert.strictEqual(cfgClear.json.store_groq_masked, null);
+  });
 } finally {
   server.close();
   await pool.end().catch(() => {});
