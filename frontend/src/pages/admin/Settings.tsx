@@ -327,9 +327,9 @@ function AdminAccountSection({
   return (
     <div className="card overflow-hidden">
       <div className="flex items-center gap-2 px-4 sm:px-5 py-3.5 border-b border-black/5">
-        <User size={16} className="text-ink/40" />
-        <h2 className="font-display font-bold text-sm">{t('settings.accountSection')}</h2>
-        <span className="ml-auto text-xs font-semibold px-2.5 py-0.5 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300">
+        <User size={16} className="text-ink/40 shrink-0" />
+        <h2 className="font-display font-bold text-sm min-w-0 truncate">{t('settings.accountSection')}</h2>
+        <span className="ml-auto text-xs font-semibold px-2.5 py-0.5 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300 truncate max-w-[45%]">
           {isGuest ? t('settings.guestModeTitle') : user?.name}
         </span>
       </div>
@@ -366,7 +366,7 @@ function AdminAccountSection({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-emerald-200/40">
+            <div className="flex flex-wrap items-center gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-emerald-200/40">
               <button
                 type="button"
                 onClick={() => setShowPasswordModal(true)}
