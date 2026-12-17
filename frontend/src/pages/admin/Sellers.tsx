@@ -103,8 +103,8 @@ export default function Sellers() {
 
   return (
     <div className="space-y-3 max-w-3xl">
-      <div className="flex items-center justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
           <h1 className="font-display font-extrabold text-xl sm:text-2xl">{t('staff.title')}</h1>
           <p className="text-xs text-ink/40 mt-0.5">
             {t('staff.summary', { count: staff.filter((s) => s.active).length })}
@@ -264,9 +264,9 @@ export default function Sellers() {
 
 function Metric({ label, value }: { label: string; value: string }) {
   return (
-    <div>
-      <div className="text-[11px] text-ink/40">{label}</div>
-      <div className="font-semibold text-sm tabular-nums">{value}</div>
+    <div className="min-w-0">
+      <div className="text-[11px] text-ink/40 truncate">{label}</div>
+      <div className="font-semibold text-sm tabular-nums truncate">{value}</div>
     </div>
   );
 }
@@ -395,7 +395,7 @@ function AddStaffModal({ onClose, onAdded }: { onClose: () => void; onAdded: (na
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 xs:grid-cols-2 gap-2">
             <div>
               <label className="label">Quick PIN (4 digits)</label>
               <input
@@ -526,7 +526,7 @@ function PermissionsModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 xs:grid-cols-2 gap-2">
             <div>
               <label className="label">Update PIN</label>
               <input
@@ -760,7 +760,7 @@ function SellerActivityModal({
               {seller.name.slice(0, 2).toUpperCase()}
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="font-display font-bold text-lg truncate leading-tight">{seller.name}</h2>
                 <span
                   className={`text-[10px] font-bold uppercase rounded-full px-2 py-0.5 ${
