@@ -167,8 +167,8 @@ export default function Inventory() {
 
   return (
     <div className="space-y-4 max-w-5xl">
-      <div className="flex items-start justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
           <h1 className="font-display font-extrabold text-xl sm:text-2xl">{t('inv.title')}</h1>
           <p className="text-xs text-ink/40 mt-0.5">
             {t('inv.summary', { products: summary.product_count, units: formatNumber(summary.total_units, 0) })}
