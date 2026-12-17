@@ -171,6 +171,55 @@ await check('PWA manifest shortcut points to valid /pos/my-sales route', () => {
   assert.ok(!/url:\s*'\/pos\/sales'/.test(viteCfg), 'Broken /pos/sales shortcut must be fixed');
 });
 
+await check('Stale-token 401 replays with newer token and never invokes authErrorHandler', async () => {
+  localStorage.clear();
+  apiMod.setToken('token_v1');
+  let authErrors = 0;
+  let refreshes = 0;
+  apiMod.onAuthError(() => authErrors++);
+  apiMod.onTokenRefresh(async () => {
+    refreshes++;
+    return false;
+  });
+
+  let callCount = 0;
+  globalThis.fetch = async (_url, init) => {
+    callCount++;
+    const auth = init?.headers?.Authorization;
+    if (callCount === 1) {
+      assert.strictEqual(auth, 'Bearer token_v1');
+      // Simulate token rotation happening while this request was in flight
+      apiMod.setToken('token_v2');
+      return new Response(JSON.stringify({ error: 'Session has been revoked' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    assert.strictEqual(auth, 'Bearer token_v2');
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const res = await apiMod.api.get('/auth/me');
+  assert.deepStrictEqual(res, { ok: true });
+  assert.strictEqual(callCount, 2, 'Request must replay once with rotated token');
+  assert.strictEqual(authErrors, 0, 'Stale-token 401 must never trigger logout');
+  assert.strictEqual(refreshes, 0, 'Should replay directly with newer stored token');
+  apiMod.onAuthError(null);
+  apiMod.onTokenRefresh(null);
+});
+
+await check('SetupWizard uses resilient timeout, preserves setupTokenRef, and stacks Step 3 header on mobile', () => {
+  const wizardSrc = fs.readFileSync(path.join(SRC, 'pages/SetupWizard.tsx'), 'utf8');
+  const timeoutMatch = wizardSrc.match(/\/setup\/init[\s\S]*?timeout:\s*(\d+)/);
+  assert.ok(timeoutMatch, 'SetupWizard /setup/init call must specify a timeout');
+  assert.ok(Number(timeoutMatch[1]) >= 15000, `SetupWizard /setup/init timeout must be >= 15000ms (got ${timeoutMatch[1]})`);
+  assert.match(wizardSrc, /setupTokenRef/, 'SetupWizard must preserve setupTokenRef across steps');
+  assert.match(wizardSrc, /flex-col sm:flex-row[\s\S]*?Add Cashiers & Staff/, 'Step 3 header must stack on mobile');
+});
+
 console.log('\n===============================================================');
 if (failed === 0) {
   console.log(`\x1b[32m ALL ${passed} FRONTEND AUTH HARDENING CHECKS PASSED\x1b[0m`);
