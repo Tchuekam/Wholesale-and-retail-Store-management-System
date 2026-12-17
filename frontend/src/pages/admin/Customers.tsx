@@ -215,7 +215,7 @@ export default function Customers() {
 
       {/* At-risk nudge with a one-tap action — the retention opportunity */}
       {summary && summary.at_risk > 0 && (
-        <div className="card p-4 flex items-center gap-3 bg-amber-400/[0.06] border-amber-400/20">
+        <div className="card p-4 flex flex-wrap sm:flex-nowrap items-center gap-3 bg-amber-400/[0.06] border-amber-400/20">
           <span className="w-9 h-9 rounded-xl bg-amber-400/15 text-amber-600 flex items-center justify-center shrink-0">
             <MessageCircle size={18} />
           </span>
@@ -424,7 +424,7 @@ function CustomerDetail({ id, onClose, onChanged }: { id: number; onClose: () =>
           <div className="p-6"><SkeletonList rows={3} /></div>
         ) : (
           <div className="p-4 space-y-4">
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
               <MiniStat label={t('customers.statSpent')} value={formatMoney(data.total_spent)} />
               <MiniStat label={t('customers.statVisits')} value={String(data.visit_count)} />
               <MiniStat label={t('customers.statPoints')} value={formatNumber(data.loyalty_points, 0)} />
