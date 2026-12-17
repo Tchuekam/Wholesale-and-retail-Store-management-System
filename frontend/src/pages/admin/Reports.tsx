@@ -181,7 +181,7 @@ export default function Reports() {
               {from} → {to}
             </span>
           </summary>
-          <div className="px-4 pb-4 grid grid-cols-2 gap-3 border-t border-black/5 pt-3">
+          <div className="px-4 pb-4 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-black/5 pt-3">
             <div>
               <label className="label">From</label>
               <input
@@ -208,7 +208,7 @@ export default function Reports() {
                 }}
               />
             </div>
-            <div className="col-span-2">
+            <div className="sm:col-span-2">
               <label className="label">Group by</label>
               <div className="grid grid-cols-3 gap-1.5">
                 {(['day', 'week', 'month'] as Group[]).map((g) => (
