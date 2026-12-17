@@ -185,7 +185,10 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   // just work locally. A genuinely empty body (204/empty 200, no content-type)
   // is not caught here and still resolves to `null`, exactly as before.
   if (parseFailed && contentType && !looksJson) {
-    if (res.status === 401 && token && !isCredentialCheckFailure(path)) authErrorHandler?.();
+    if (res.status === 401 && token && !isCredentialCheckFailure(path)) {
+      const currentToken = getToken();
+      if (!currentToken || currentToken === token) authErrorHandler?.();
+    }
     throw new ApiError('The store server is not reachable from this address.', 0, true);
   }
 
@@ -198,11 +201,18 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       }).catch(() => {});
     }
     const credentialFailure = isCredentialCheckFailure(path, body?.error);
-    if (res.status === 401 && !noRetry && !credentialFailure) {
-      const refreshed = await refreshToken();
-      if (refreshed) return request<T>(path, { ...options, noRetry: true });
+    if (res.status === 401 && !credentialFailure) {
+      const currentToken = getToken();
+      if (currentToken && currentToken !== token) {
+        if (!noRetry) return request<T>(path, { ...options, noRetry: true });
+        throw new ApiError(body?.error || `Store request could not be completed (${res.status})`, res.status);
+      }
+      if (!noRetry) {
+        const refreshed = await refreshToken();
+        if (refreshed) return request<T>(path, { ...options, noRetry: true });
+      }
+      authErrorHandler?.();
     }
-    if (res.status === 401 && !credentialFailure) authErrorHandler?.();
     throw new ApiError(body?.error || `Store request could not be completed (${res.status})`, res.status);
   }
 
