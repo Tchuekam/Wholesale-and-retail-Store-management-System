@@ -41,6 +41,7 @@ class AIFallbackPool {
     this.geminiModel = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
     this.geminiVisionModel = process.env.GEMINI_VISION_MODEL || this.geminiModel;
     this.groqModel = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+    this.groqVisionModel = process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
 
     // Key states: { key, provider, index, failures, cooldownUntil, lastUsed, lastError }
     this.geminiState = this.geminiKeys.map((key, index) => ({
@@ -377,9 +378,28 @@ ${JSON.stringify(resultData, null, 2)}`;
   }
 
   /**
+   * Robustly extract JSON object from model text (handles markdown code fences or preamble).
+   */
+  _parseJsonText(rawText) {
+    let cleaned = String(rawText || '').trim();
+    if (cleaned.startsWith('```json')) cleaned = cleaned.replace(/^```json/, '').replace(/```$/, '').trim();
+    else if (cleaned.startsWith('```')) cleaned = cleaned.replace(/^```/, '').replace(/```$/, '').trim();
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      const start = cleaned.indexOf('{');
+      const end = cleaned.lastIndexOf('}');
+      if (start >= 0 && end > start) {
+        return JSON.parse(cleaned.slice(start, end + 1));
+      }
+      throw new Error('Model did not return valid JSON');
+    }
+  }
+
+  /**
    * Execute a multimodal image+text request against Gemini API with a specific key.
    */
-  async _callGeminiVision(keyState, { prompt, systemPrompt, imageBase64, mimeType = 'image/jpeg', temperature = 0.1, maxTokens = 1400 }) {
+  async _callGeminiVision(keyState, { prompt, systemPrompt, imageBase64, mimeType = 'image/jpeg', temperature = 0.1, maxTokens = 2048 }) {
     const model = this.geminiVisionModel || this.geminiModel;
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const parts = [];
@@ -411,7 +431,7 @@ ${JSON.stringify(resultData, null, 2)}`;
         'x-goog-api-key': keyState.key,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(22000),
+      signal: AbortSignal.timeout(25000),
     });
 
     const data = await res.json();
@@ -426,44 +446,192 @@ ${JSON.stringify(resultData, null, 2)}`;
   }
 
   /**
-   * Vision-based retail product recognition, counting & categorization from a camera frame.
-   * Returns null gracefully when no healthy Gemini keys exist so clients fall back to on-device CV.
+   * Execute a multimodal image+text request against Groq Vision API (Llama 4 Scout).
    */
-  async aiAnalyzeProductImage({ imageBase64, mimeType = 'image/jpeg', catalog = [], categories = [], language = 'en' }) {
-    if (this.geminiState.length === 0) return null;
+  async _callGroqVision(keyState, { prompt, systemPrompt, imageBase64, mimeType = 'image/jpeg', temperature = 0.1, maxTokens = 2048 }) {
+    const url = 'https://api.groq.com/openai/v1/chat/completions';
+    const messages = [];
+    if (systemPrompt) {
+      messages.push({ role: 'system', content: systemPrompt });
+    }
+    messages.push({
+      role: 'user',
+      content: [
+        { type: 'text', text: prompt },
+        {
+          type: 'image_url',
+          image_url: {
+            url: `data:${mimeType};base64,${imageBase64}`,
+          },
+        },
+      ],
+    });
 
-    const systemPrompt = `You are MAGIDA Retail Visual Counter — an expert retail computer-vision assistant for supermarkets and wholesale/retail shops.
-Examine the image carefully, identify every visible retail product or SKU group, COUNT the exact visible units accurately, match against the store's catalog when possible, and assign the best retail category.
+    const body = {
+      model: this.groqVisionModel,
+      messages,
+      temperature,
+      max_tokens: maxTokens,
+      response_format: { type: 'json_object' },
+    };
 
-CRITICAL RULES:
-1. Count ONLY clearly visible units in the frame. Never hallucinate items that are not in the photo.
-2. Group identical items together and provide their accurate integer "count".
-3. If an item matches one in the store catalog, set "matched_product_id" to that exact integer ID and use its name.
-4. Assign "category_name" using an existing store category whenever it fits; otherwise suggest a clean retail category (e.g., Beverages, Groceries, Dairy, Hygiene, Household, Snacks, Bakery, Electronics).
-5. Provide normalized bounding box "bbox": { "x", "y", "w", "h" } in range 0..1 around the group of items.
-6. Respond with strict JSON only (language for scene_summary/notes: ${language === 'fr' ? 'French' : 'English'}):
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${keyState.key}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(25000),
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      const isRateLimit = res.status === 429 || data?.error?.code === 'rate_limit_exceeded';
+      const msg = data?.error?.message || `HTTP ${res.status}`;
+      throw { status: res.status, message: msg, isRateLimit };
+    }
+
+    const text = data?.choices?.[0]?.message?.content || '';
+    return text.trim();
+  }
+
+  /**
+   * Lightweight validation ping for a store-supplied Gemini or Groq API key.
+   */
+  async testVisionKey(provider, apiKey) {
+    const cleanKey = String(apiKey || '').trim();
+    if (!cleanKey) return { ok: false, error: 'API key is empty' };
+    try {
+      if (provider === 'gemini') {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.geminiVisionModel}:generateContent`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
+            generationConfig: { maxOutputTokens: 8, temperature: 0 },
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) return { ok: false, error: data?.error?.message || `Gemini returned HTTP ${res.status}` };
+        return { ok: true, model: this.geminiVisionModel };
+      }
+      if (provider === 'groq') {
+        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cleanKey}` },
+          body: JSON.stringify({
+            model: this.groqVisionModel,
+            messages: [{ role: 'user', content: 'Reply OK' }],
+            max_tokens: 8,
+            temperature: 0,
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) return { ok: false, error: data?.error?.message || `Groq returned HTTP ${res.status}` };
+        return { ok: true, model: this.groqVisionModel };
+      }
+      return { ok: false, error: 'Unsupported provider' };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Network check failed' };
+    }
+  }
+
+  /**
+   * Vision-based retail product recognition, OCR brand reading, shelf counting & categorization.
+   * Cascades across:
+   *   1. Store-configured & Env Google Gemini Vision keys (gemini-4-hydrogen)
+   *   2. Store-configured & Env Groq Vision keys (meta-llama/llama-4-scout-17b-16e-instruct)
+   * Returns null gracefully when no healthy cloud vision keys exist so clients rely on the
+   * on-device MediaPipe Neural Engine + Visual Memory.
+   */
+  async aiAnalyzeProductImage({
+    imageBase64,
+    mimeType = 'image/jpeg',
+    catalog = [],
+    categories = [],
+    language = 'en',
+    extraGeminiKeys = [],
+    extraGroqKeys = [],
+  }) {
+    const storeGemini = (Array.isArray(extraGeminiKeys) ? extraGeminiKeys : [])
+      .map((k) => String(k || '').trim())
+      .filter(Boolean)
+      .map((key, i) => ({
+        key,
+        provider: 'gemini',
+        index: `Store-${i + 1}`,
+        masked: `${key.slice(0, 8)}...${key.slice(-4)}`,
+        ephemeral: true,
+        cooldownUntil: 0,
+        failures: 0,
+        lastUsed: 0,
+      }));
+
+    const storeGroq = (Array.isArray(extraGroqKeys) ? extraGroqKeys : [])
+      .map((k) => String(k || '').trim())
+      .filter(Boolean)
+      .map((key, i) => ({
+        key,
+        provider: 'groq',
+        index: `Store-${i + 1}`,
+        masked: `${key.slice(0, 7)}...${key.slice(-4)}`,
+        ephemeral: true,
+        cooldownUntil: 0,
+        failures: 0,
+        lastUsed: 0,
+      }));
+
+    const geminiCandidates = [
+      ...storeGemini,
+      ...[...this.geminiState].sort((a, b) => a.cooldownUntil - b.cooldownUntil),
+    ];
+    const groqCandidates = [
+      ...storeGroq,
+      ...[...this.groqState].sort((a, b) => a.cooldownUntil - b.cooldownUntil),
+    ];
+
+    if (geminiCandidates.length === 0 && groqCandidates.length === 0) return null;
+
+    const systemPrompt = `You are MAGIDA Retail Visual Counter Pro — a world-class computer-vision shelf auditing & product recognition specialist for retail stores, supermarkets, pharmacies, and wholesale depots.
+
+YOUR MISSION:
+1. Scan the image systematically left-to-right, top-to-bottom (shelf by shelf, row by row).
+2. Read visible packaging text via OCR: brand name, product type, flavor/variant, and size/volume/weight (e.g. "Coca-Cola 50cl Bottle", "Nido Milk Powder 400g", "Omo Detergent 200g").
+3. COUNT every clearly visible physical unit accurately — do NOT guess hidden items behind a shelf, and do NOT undercount stacked or lined-up bottles/cans/boxes.
+4. Group identical SKUs together and report the exact integer "count" PLUS approximate normalized center coordinates "unit_points": [{"x":0..1,"y":0..1}] for each visible unit (up to 30 points per SKU).
+5. Match against the provided Store Catalog whenever possible: set "matched_product_id" to that exact integer ID and keep the store's product name. Read any visible barcode digits into "barcode" if legible.
+6. Assign "category_name" using an existing Store Category when it fits; otherwise use a clean retail category (Beverages, Dairy & Breakfast, Groceries & Staples, Snacks & Bakery, Personal Care & Hygiene, Household & Cleaning, Fresh Produce, Electronics & Accessories, Fashion & Footwear, Stationery & Office).
+7. Provide tight normalized bounding box "bbox": { "x", "y", "w", "h" } in range 0..1 enclosing the SKU group.
+8. Ignore non-product background clutter (shelves, price rails, walls, hands, tables).
+9. Respond with STRICT JSON ONLY (language for scene_summary/notes: ${language === 'fr' ? 'French' : 'English'}):
 {
-  "scene_summary": "Brief 1-sentence description of what was counted",
+  "scene_summary": "Brief 1-sentence retail audit summary of total items and shelf/counter contents",
   "items": [
     {
-      "label": "Product name",
+      "label": "Brand + Product + Size",
       "matched_product_id": 12 or null,
       "category_name": "Category",
-      "count": 3,
+      "barcode": null,
+      "count": 4,
       "unit": "pcs",
-      "confidence": 0.92,
+      "confidence": 0.94,
       "estimated_price": 0,
       "bbox": { "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4 },
-      "notes": "Short visual note"
+      "unit_points": [{ "x": 0.18, "y": 0.4 }, { "x": 0.28, "y": 0.4 }],
+      "notes": "OCR / packaging detail"
     }
   ]
 }`;
 
     const prompt = `Store Categories: ${JSON.stringify(categories.slice(0, 60))}
-Store Catalog Sample (id, name, category, unit): ${JSON.stringify(catalog.slice(0, 150))}
-Count, recognize, and categorize all visible products in this camera frame.`;
+Store Catalog Sample (id, name, category, unit, barcode): ${JSON.stringify(catalog.slice(0, 180))}
+Perform a precision visual product audit: recognize every brand/SKU, count every visible unit carefully, read any packaging labels, and categorize them.`;
 
-    const geminiCandidates = [...this.geminiState].sort((a, b) => a.cooldownUntil - b.cooldownUntil);
+    // Tier 1: Google Gemini Vision
     for (const keyState of geminiCandidates) {
       try {
         const text = await this._callGeminiVision(keyState, {
@@ -472,22 +640,44 @@ Count, recognize, and categorize all visible products in this camera frame.`;
           imageBase64,
           mimeType,
         });
-        this._recordSuccess(keyState);
+        if (!keyState.ephemeral) this._recordSuccess(keyState);
         this.stats.geminiSuccess += 1;
         this.stats.totalRequests += 1;
 
-        let cleaned = text.trim();
-        if (cleaned.startsWith('```json')) cleaned = cleaned.replace(/^```json/, '').replace(/```$/, '').trim();
-        else if (cleaned.startsWith('```')) cleaned = cleaned.replace(/^```/, '').replace(/```$/, '').trim();
-
-        const parsed = JSON.parse(cleaned);
+        const parsed = this._parseJsonText(text);
         return {
           items: Array.isArray(parsed.items) ? parsed.items : [],
           scene_summary: typeof parsed.scene_summary === 'string' ? parsed.scene_summary : null,
-          provider: `Gemini Vision (${this.geminiVisionModel}) [Key #${keyState.index}]`,
+          provider: `Gemini Vision (${this.geminiVisionModel}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
         };
       } catch (err) {
-        this._recordFailure(keyState, err, err.isRateLimit);
+        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit);
+        else console.warn(`[ai-fallback] Store Gemini vision key failed: ${err?.message || err}`);
+      }
+    }
+
+    // Tier 2: Groq Vision (Llama 4 Scout)
+    for (const keyState of groqCandidates) {
+      try {
+        const text = await this._callGroqVision(keyState, {
+          systemPrompt,
+          prompt,
+          imageBase64,
+          mimeType,
+        });
+        if (!keyState.ephemeral) this._recordSuccess(keyState);
+        this.stats.groqSuccess += 1;
+        this.stats.totalRequests += 1;
+
+        const parsed = this._parseJsonText(text);
+        return {
+          items: Array.isArray(parsed.items) ? parsed.items : [],
+          scene_summary: typeof parsed.scene_summary === 'string' ? parsed.scene_summary : null,
+          provider: `Groq Vision (${this.groqVisionModel}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
+        };
+      } catch (err) {
+        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit);
+        else console.warn(`[ai-fallback] Store Groq vision key failed: ${err?.message || err}`);
       }
     }
 

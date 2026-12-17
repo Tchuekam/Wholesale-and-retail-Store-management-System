@@ -793,3 +793,25 @@ CREATE TABLE IF NOT EXISTS platform_audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_platform_audit_created ON platform_audit_logs(created_at DESC);
 
+-- =============================================================================
+-- VISUAL COUNTER NEURAL MEMORY & OPTIONAL PER-STORE CLOUD VISION KEYS (v1.7.0)
+-- =============================================================================
+
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS vision_gemini_key TEXT;
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS vision_groq_key TEXT;
+
+CREATE TABLE IF NOT EXISTS product_visual_signatures (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  embedding JSONB NOT NULL,
+  thumbnail_url TEXT,
+  label TEXT,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_visual_signatures_store_product
+  ON product_visual_signatures(store_id, product_id, created_at DESC);
+
+

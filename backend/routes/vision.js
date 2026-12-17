@@ -1,17 +1,21 @@
 /**
- * MAGIDA VISUAL COUNTER — Camera Product Recognition, Counting & Categorization API
+ * MAGIDA VISUAL COUNTER — Camera Product Recognition, Counting, Visual Memory & Categorization API
  *
  * Routes:
- *   GET  /api/vision/capabilities  — Reports Cloud AI Vision readiness + store catalog summary
- *   POST /api/vision/analyze       — Analyzes a captured camera frame (Cloud AI Vision when keys configured,
- *                                    structured fallback metadata for on-device CV otherwise)
- *   POST /api/vision/apply         — Atomically applies counted stock / new products / category updates
+ *   GET    /api/vision/capabilities               — Reports Cloud AI Vision readiness, models & visual memory summary
+ *   PUT    /api/vision/config                     — Admin-only per-store optional Gemini / Groq Vision API key config
+ *   GET    /api/vision/signatures                 — Lists store's learned visual embeddings for few-shot neural recognition
+ *   POST   /api/vision/signatures                 — Stores a 1024-dim MobileNetV3 visual fingerprint for a catalog product
+ *   DELETE /api/vision/signatures/:id             — Deletes a single visual signature
+ *   DELETE /api/vision/signatures/product/:pid    — Deletes all visual signatures for a product
+ *   POST   /api/vision/analyze                    — Analyzes a captured camera frame (Gemini 4 Hydrogen -> Groq Llama 4 Vision)
+ *   POST   /api/vision/apply                      — Atomically applies counted stock / new products / category updates
  */
 
 const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
-const { requireAuth, requireManager } = require('../middleware/auth');
+const { requireAuth, requireAdmin, requireManager } = require('../middleware/auth');
 const { applyStockMovement } = require('../lib/stock');
 const { aiPool } = require('../lib/aiFallbackPool');
 const { wrapRouter, parsePositiveInt, isSafeImageUrl } = require('../middleware/asyncHandler');
@@ -20,6 +24,48 @@ const router = express.Router();
 
 const MAX_IMAGE_BASE64_LEN = 7 * 1024 * 1024; // ~5 MB binary image
 const MAX_MONEY = 999999999.99;
+const MAX_SIGNATURES_PER_PRODUCT = 8;
+const MAX_SIGNATURES_PER_STORE = 600;
+const MAX_THUMBNAIL_LEN = 160 * 1024;
+
+function maskApiKey(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return null;
+  if (s.length <= 10) return '••••••••';
+  return `${s.slice(0, 6)}••••${s.slice(-4)}`;
+}
+
+async function getStoreVisionKeys(storeId) {
+  try {
+    const r = await pool.query(
+      `SELECT vision_gemini_key, vision_groq_key FROM stores WHERE id = $1`,
+      [storeId]
+    );
+    const row = r.rows[0] || {};
+    return {
+      geminiKey: typeof row.vision_gemini_key === 'string' && row.vision_gemini_key.trim() ? row.vision_gemini_key.trim() : null,
+      groqKey: typeof row.vision_groq_key === 'string' && row.vision_groq_key.trim() ? row.vision_groq_key.trim() : null,
+    };
+  } catch (err) {
+    if (err?.code === '42703') return { geminiKey: null, groqKey: null };
+    throw err;
+  }
+}
+
+function normalizeAndValidateEmbedding(raw) {
+  if (!Array.isArray(raw) || raw.length < 32 || raw.length > 2048) return null;
+  let normSq = 0;
+  const nums = new Array(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    const n = Number(raw[i]);
+    if (!Number.isFinite(n)) return null;
+    nums[i] = n;
+    normSq += n * n;
+  }
+  const norm = Math.sqrt(normSq);
+  if (norm < 1e-6) return null;
+  return nums.map((n) => Math.round((n / norm) * 100000) / 100000);
+}
 
 function normalizeToken(str) {
   return String(str || '')
@@ -52,7 +98,7 @@ function matchCatalogProduct(detected, products) {
     if (byCode) return byCode;
   }
 
-  // 3. Token overlap score against product name
+  // 3. Token overlap + brand substring score against product name
   const queryNorm = normalizeToken(detected.label || detected.name);
   if (!queryNorm) return null;
   const queryTokens = new Set(queryNorm.split(' ').filter((w) => w.length >= 2));
@@ -69,13 +115,18 @@ function matchCatalogProduct(detected, products) {
     for (const tok of queryTokens) {
       if (pTokens.has(tok)) overlap++;
     }
-    const score = overlap / Math.max(queryTokens.size, pTokens.size);
+    const jaccard = overlap / Math.max(queryTokens.size, pTokens.size);
+    const containment =
+      nameNorm.length >= 4 && queryNorm.length >= 4 && (queryNorm.includes(nameNorm) || nameNorm.includes(queryNorm))
+        ? 0.72
+        : 0;
+    const score = Math.max(jaccard, containment);
     if (score > bestScore) {
       bestScore = score;
       best = p;
     }
   }
-  return bestScore >= 0.5 ? best : null;
+  return bestScore >= 0.45 ? best : null;
 }
 
 /**
@@ -96,20 +147,229 @@ function matchCategory(categoryName, categories) {
 // GET /api/vision/capabilities
 router.get('/capabilities', requireAuth, requireManager, async (req, res) => {
   const storeId = req.user.store_id;
-  const [cats, prods] = await Promise.all([
+  const [cats, prods, storeKeys, sigStats] = await Promise.all([
     pool.query(`SELECT id, name FROM categories WHERE store_id = $1 ORDER BY name ASC`, [storeId]),
     pool.query(`SELECT COUNT(*) AS count FROM products WHERE store_id = $1 AND active = true`, [storeId]),
+    getStoreVisionKeys(storeId),
+    pool
+      .query(
+        `SELECT COUNT(*) AS total, COUNT(DISTINCT product_id) AS products
+         FROM product_visual_signatures WHERE store_id = $1`,
+        [storeId]
+      )
+      .catch((err) => (err?.code === '42P01' ? { rows: [{ total: 0, products: 0 }] } : Promise.reject(err))),
   ]);
 
   const poolStatus = aiPool.getPoolStatus();
-  const cloudReady = (poolStatus.gemini?.healthyKeys || 0) > 0;
+  const envGeminiReady = (poolStatus.gemini?.healthyKeys || 0) > 0;
+  const envGroqReady = (poolStatus.groq?.healthyKeys || 0) > 0;
+  const geminiConfigured = envGeminiReady || Boolean(storeKeys.geminiKey);
+  const groqConfigured = envGroqReady || Boolean(storeKeys.groqKey);
+  const cloudReady = geminiConfigured || groqConfigured;
+
+  let provider = 'On-Device Neural Vision (MediaPipe)';
+  if (geminiConfigured && groqConfigured) {
+    provider = `Gemini Vision (${aiPool.geminiVisionModel}) + Groq Vision`;
+  } else if (geminiConfigured) {
+    provider = `Gemini Vision (${aiPool.geminiVisionModel})`;
+  } else if (groqConfigured) {
+    provider = `Groq Vision (${aiPool.groqVisionModel})`;
+  }
 
   res.json({
     cloud_ai_ready: cloudReady,
-    provider: cloudReady ? `Gemini Vision (${aiPool.geminiVisionModel || aiPool.geminiModel})` : 'On-Device Local Vision',
+    provider,
+    gemini_configured: geminiConfigured,
+    groq_configured: groqConfigured,
+    gemini_source: storeKeys.geminiKey ? 'store' : envGeminiReady ? 'server' : 'none',
+    groq_source: storeKeys.groqKey ? 'store' : envGroqReady ? 'server' : 'none',
+    store_gemini_masked: maskApiKey(storeKeys.geminiKey),
+    store_groq_masked: maskApiKey(storeKeys.groqKey),
+    gemini_model: aiPool.geminiVisionModel,
+    groq_vision_model: aiPool.groqVisionModel,
+    signatures_count: Number(sigStats.rows[0]?.total || 0),
+    trained_products_count: Number(sigStats.rows[0]?.products || 0),
     catalog_products: Number(prods.rows[0]?.count || 0),
     categories: cats.rows,
   });
+});
+
+// PUT /api/vision/config — Admin-only per-store optional Gemini / Groq Vision API keys
+router.put('/config', requireAuth, requireAdmin, async (req, res) => {
+  const storeId = req.user.store_id;
+  const { gemini_api_key, groq_api_key, test = false } = req.body || {};
+
+  const updates = [];
+  const params = [];
+  const testResults = {};
+
+  if (gemini_api_key !== undefined) {
+    const clean = typeof gemini_api_key === 'string' ? gemini_api_key.trim() : '';
+    if (clean.length > 256) return res.status(400).json({ error: 'Gemini API key is too long' });
+    if (clean && test) {
+      const check = await aiPool.testVisionKey('gemini', clean);
+      testResults.gemini = check;
+      if (!check.ok) {
+        return res.status(400).json({ error: `Gemini key check failed: ${check.error}`, test_results: testResults });
+      }
+    }
+    params.push(clean || null);
+    updates.push(`vision_gemini_key = $${params.length}`);
+  }
+
+  if (groq_api_key !== undefined) {
+    const clean = typeof groq_api_key === 'string' ? groq_api_key.trim() : '';
+    if (clean.length > 256) return res.status(400).json({ error: 'Groq API key is too long' });
+    if (clean && test) {
+      const check = await aiPool.testVisionKey('groq', clean);
+      testResults.groq = check;
+      if (!check.ok) {
+        return res.status(400).json({ error: `Groq key check failed: ${check.error}`, test_results: testResults });
+      }
+    }
+    params.push(clean || null);
+    updates.push(`vision_groq_key = $${params.length}`);
+  }
+
+  if (updates.length === 0) {
+    return res.status(400).json({ error: 'Provide gemini_api_key and/or groq_api_key to update' });
+  }
+
+  params.push(storeId);
+  await pool.query(`UPDATE stores SET ${updates.join(', ')} WHERE id = $${params.length}`, params);
+
+  await pool
+    .query(`INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, $3, $4)`, [
+      storeId,
+      req.user.id,
+      'vision_config_updated',
+      JSON.stringify({
+        gemini_updated: gemini_api_key !== undefined,
+        groq_updated: groq_api_key !== undefined,
+        tested: Boolean(test),
+      }),
+    ])
+    .catch(() => {});
+
+  const freshKeys = await getStoreVisionKeys(storeId);
+  const poolStatus = aiPool.getPoolStatus();
+  const geminiConfigured = (poolStatus.gemini?.healthyKeys || 0) > 0 || Boolean(freshKeys.geminiKey);
+  const groqConfigured = (poolStatus.groq?.healthyKeys || 0) > 0 || Boolean(freshKeys.groqKey);
+
+  res.json({
+    ok: true,
+    cloud_ai_ready: geminiConfigured || groqConfigured,
+    gemini_configured: geminiConfigured,
+    groq_configured: groqConfigured,
+    store_gemini_masked: maskApiKey(freshKeys.geminiKey),
+    store_groq_masked: maskApiKey(freshKeys.groqKey),
+    test_results: testResults,
+  });
+});
+
+// GET /api/vision/signatures — Fetch all trained visual fingerprints for on-device matching
+router.get('/signatures', requireAuth, requireManager, async (req, res) => {
+  const storeId = req.user.store_id;
+  try {
+    const r = await pool.query(
+      `SELECT s.id, s.product_id, s.embedding, s.thumbnail_url, s.label, s.created_at,
+              p.name AS product_name, p.price, p.cost, p.stock_quantity, p.unit, p.barcode,
+              p.category_id, c.name AS category_name
+       FROM product_visual_signatures s
+       JOIN products p ON p.id = s.product_id AND p.store_id = s.store_id AND p.active = true
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE s.store_id = $1
+       ORDER BY s.created_at DESC
+       LIMIT $2`,
+      [storeId, MAX_SIGNATURES_PER_STORE]
+    );
+    res.json({ signatures: r.rows });
+  } catch (err) {
+    if (err?.code === '42P01') return res.json({ signatures: [] });
+    throw err;
+  }
+});
+
+// POST /api/vision/signatures — Teach AI a product's visual fingerprint from camera crop
+router.post('/signatures', requireAuth, requireManager, async (req, res) => {
+  const storeId = req.user.store_id;
+  const userId = req.user.id;
+  const { product_id, embedding, thumbnail_url, label } = req.body || {};
+
+  const productId = parsePositiveInt(product_id);
+  if (!productId) return res.status(400).json({ error: 'Valid product_id is required' });
+
+  const normalized = normalizeAndValidateEmbedding(embedding);
+  if (!normalized) {
+    return res.status(400).json({ error: 'Valid numeric neural embedding array (32..2048 floats) is required' });
+  }
+
+  const prodRes = await pool.query(
+    `SELECT p.id, p.name, p.category_id, c.name AS category_name
+     FROM products p
+     LEFT JOIN categories c ON c.id = p.category_id
+     WHERE p.id = $1 AND p.store_id = $2 AND p.active = true`,
+    [productId, storeId]
+  );
+  const product = prodRes.rows[0];
+  if (!product) return res.status(404).json({ error: 'Product not found in store' });
+
+  const safeThumb =
+    typeof thumbnail_url === 'string' && thumbnail_url.length <= MAX_THUMBNAIL_LEN && isSafeImageUrl(thumbnail_url)
+      ? thumbnail_url
+      : null;
+  const safeLabel = typeof label === 'string' && label.trim() ? label.trim().slice(0, 120) : product.name;
+
+  // Keep at most MAX_SIGNATURES_PER_PRODUCT angles per product (evict oldest)
+  await pool.query(
+    `DELETE FROM product_visual_signatures
+     WHERE id IN (
+       SELECT id FROM product_visual_signatures
+       WHERE store_id = $1 AND product_id = $2
+       ORDER BY created_at DESC
+       OFFSET $3
+     )`,
+    [storeId, productId, MAX_SIGNATURES_PER_PRODUCT - 1]
+  );
+
+  const inserted = await pool.query(
+    `INSERT INTO product_visual_signatures (store_id, product_id, embedding, thumbnail_url, label, created_by)
+     VALUES ($1, $2, $3::jsonb, $4, $5, $6)
+     RETURNING id, product_id, embedding, thumbnail_url, label, created_at`,
+    [storeId, productId, JSON.stringify(normalized), safeThumb, safeLabel, userId]
+  );
+
+  res.status(201).json({
+    signature: {
+      ...inserted.rows[0],
+      product_name: product.name,
+      category_id: product.category_id,
+      category_name: product.category_name,
+    },
+  });
+});
+
+// DELETE /api/vision/signatures/product/:productId — Clear all learned angles for a product
+router.delete('/signatures/product/:productId', requireAuth, requireManager, async (req, res) => {
+  const productId = parsePositiveInt(req.params.productId);
+  if (!productId) return res.status(400).json({ error: 'Invalid product id' });
+  const r = await pool.query(
+    `DELETE FROM product_visual_signatures WHERE store_id = $1 AND product_id = $2`,
+    [req.user.store_id, productId]
+  );
+  res.json({ ok: true, deleted: r.rowCount });
+});
+
+// DELETE /api/vision/signatures/:id — Delete a single visual signature
+router.delete('/signatures/:id', requireAuth, requireManager, async (req, res) => {
+  const sigId = parsePositiveInt(req.params.id);
+  if (!sigId) return res.status(400).json({ error: 'Invalid signature id' });
+  const r = await pool.query(
+    `DELETE FROM product_visual_signatures WHERE id = $1 AND store_id = $2`,
+    [sigId, req.user.store_id]
+  );
+  if (r.rowCount === 0) return res.status(404).json({ error: 'Visual signature not found' });
+  res.json({ ok: true });
 });
 
 // POST /api/vision/analyze
@@ -133,7 +393,7 @@ router.post('/analyze', requireAuth, requireManager, async (req, res) => {
   }
 
   const storeId = req.user.store_id;
-  const [productsRes, categoriesRes] = await Promise.all([
+  const [productsRes, categoriesRes, storeKeys] = await Promise.all([
     pool.query(
       `SELECT p.id, p.name, p.sku, p.barcode, p.price, p.cost, p.stock_quantity, p.unit, p.category_id,
               c.name AS category_name
@@ -145,6 +405,7 @@ router.post('/analyze', requireAuth, requireManager, async (req, res) => {
       [storeId]
     ),
     pool.query(`SELECT id, name FROM categories WHERE store_id = $1 ORDER BY name ASC`, [storeId]),
+    getStoreVisionKeys(storeId),
   ]);
 
   const products = productsRes.rows;
@@ -162,13 +423,15 @@ router.post('/analyze', requireAuth, requireManager, async (req, res) => {
     })),
     categories: categories.map((c) => c.name),
     language: language || 'en',
+    extraGeminiKeys: storeKeys.geminiKey ? [storeKeys.geminiKey] : [],
+    extraGroqKeys: storeKeys.groqKey ? [storeKeys.groqKey] : [],
   });
 
   if (!aiResult) {
     return res.json({
       mode: 'local_fallback',
       cloud_ai_ready: false,
-      provider: 'On-Device Local Vision',
+      provider: 'On-Device Neural Vision',
       scene_summary: null,
       items: [],
       total_count: 0,
@@ -182,7 +445,7 @@ router.post('/analyze', requireAuth, requireManager, async (req, res) => {
       : matchCategory(raw.category_name, categories);
 
     const count = Math.max(1, Math.min(9999, Math.round(Number(raw.count) || 1)));
-    const confidence = Math.max(0.1, Math.min(1, Number(raw.confidence) || 0.75));
+    const confidence = Math.max(0.1, Math.min(1, Number(raw.confidence) || 0.78));
 
     const bbox =
       raw.bbox &&
@@ -198,6 +461,16 @@ router.post('/analyze', requireAuth, requireManager, async (req, res) => {
           }
         : null;
 
+    const unitPoints = Array.isArray(raw.unit_points)
+      ? raw.unit_points
+          .filter((pt) => pt && Number.isFinite(Number(pt.x)) && Number.isFinite(Number(pt.y)))
+          .slice(0, 30)
+          .map((pt) => ({
+            x: Math.max(0.02, Math.min(0.98, Number(pt.x))),
+            y: Math.max(0.02, Math.min(0.98, Number(pt.y))),
+          }))
+      : null;
+
     return {
       detection_id: `ai-${Date.now()}-${idx}`,
       label: String(raw.label || matchedProd?.name || 'Product').trim().slice(0, 120),
@@ -211,7 +484,9 @@ router.post('/analyze', requireAuth, requireManager, async (req, res) => {
       cost: matchedProd ? Number(matchedProd.cost) : 0,
       category_id: matchedCat ? Number(matchedCat.id) : null,
       category_name: matchedCat ? matchedCat.name : String(raw.category_name || 'General').trim().slice(0, 60),
+      barcode: raw.barcode ? String(raw.barcode).trim().slice(0, 80) : matchedProd?.barcode || null,
       bbox,
+      unit_points: unitPoints,
       notes: raw.notes ? String(raw.notes).trim().slice(0, 180) : null,
       source: 'cloud_ai',
     };
