@@ -179,6 +179,62 @@ export default function POS() {
     setTimeout(() => setNotice((current) => (current === message ? null : current)), 2200);
   }, []);
 
+  // Consume items handed off from the Visual Counter ("Send to POS Cart") once
+  // the persisted cart and catalog are loaded, merging safely into the active cart.
+  useEffect(() => {
+    if (!cartRestored || list.length === 0) return;
+    let raw: string | null = null;
+    try {
+      raw = sessionStorage.getItem('magida_vision_cart_handoff');
+      if (!raw) return;
+      sessionStorage.removeItem('magida_vision_cart_handoff');
+    } catch {
+      return;
+    }
+    try {
+      const incoming = JSON.parse(raw) as Array<{ product_id: number; quantity: number }>;
+      if (!Array.isArray(incoming) || incoming.length === 0) return;
+      let addedUnits = 0;
+      setCart((prev) => {
+        const next = [...(prev || [])];
+        for (const entry of incoming) {
+          const prod = list.find((p) => p && p.id === Number(entry.product_id) && p.active);
+          if (!prod || prod.stock_quantity <= 0) continue;
+          const reqQty = Math.max(1, Math.round(Number(entry.quantity) || 1));
+          const existingIdx = next.findIndex((l) => l && l.product_id === prod.id);
+          if (existingIdx >= 0) {
+            const cur = next[existingIdx];
+            const newQty = Math.min(Number(prod.stock_quantity), cur.quantity + reqQty);
+            addedUnits += Math.max(0, newQty - cur.quantity);
+            next[existingIdx] = { ...cur, quantity: newQty, max_stock: Number(prod.stock_quantity) };
+          } else {
+            const qty = Math.min(Number(prod.stock_quantity), reqQty);
+            addedUnits += qty;
+            const shelf = Number(prod.price) || 0;
+            next.push({
+              product_id: prod.id,
+              product_name: prod.name,
+              category_name: prod.category_name,
+              unit_price: shelf,
+              list_price: shelf,
+              min_price: priceFloor(shelf, prod.min_price),
+              cost_price: Number(prod.cost) || 0,
+              quantity: qty,
+              unit: prod.unit,
+              max_stock: Number(prod.stock_quantity),
+            });
+          }
+        }
+        return next;
+      });
+      if (addedUnits > 0) {
+        flash(t('vision.sentToPos', { count: addedUnits }));
+      }
+    } catch {
+      // ignore malformed handoff payload
+    }
+  }, [cartRestored, list, flash, t]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (list || []).filter((p) => {
