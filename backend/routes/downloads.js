@@ -129,7 +129,7 @@ router.get('/manifest', async (req, res) => {
   const localManifestPath = path.join(RELEASES_DIR, 'latest.json');
   if (fs.existsSync(localManifestPath)) {
     try {
-      const localManifest = JSON.parse(fs.readFileSync(localManifestPath, 'utf8'));
+      const localManifest = JSON.parse(fs.readFileSync(localManifestPath, 'utf8').replace(/^\uFEFF/, ''));
       return res.json({ ...localManifest, channel });
     } catch {
       // fall through

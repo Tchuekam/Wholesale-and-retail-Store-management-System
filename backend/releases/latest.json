@@ -1,11 +1,11 @@
-﻿{
-    "url":  "/downloads/MAGIDA-latest.apk",
-    "minAndroid":  "5.1",
-    "size":  "3.56 MB",
-    "notes":  "MAGIDA v1.6.0 — Business Predictions, Visual Counter camera recognition, Daily Z-Report \u0026 Expenses, Bulk CSV Import, Share QR, and full offline-first POS.",
-    "versionCode":  10600,
-    "sha256":  "6bf0a18bbb41fbd8ab7e472df0609e01c79f72bda38eb02b2cede186fc2be2fa",
-    "bytes":  3737877,
-    "releasedAt":  "2026-12-17T08:18:15Z",
-    "versionName":  "1.6.0"
+{
+  "url": "/downloads/MAGIDA-latest.apk",
+  "minAndroid": "5.1",
+  "size": "3.56 MB",
+  "notes": "MAGIDA v1.6.0 — Business Predictions, Visual Counter camera recognition, Daily Z-Report & Expenses, Bulk CSV Import, Share QR, and full offline-first POS.",
+  "versionCode": 10600,
+  "sha256": "6bf0a18bbb41fbd8ab7e472df0609e01c79f72bda38eb02b2cede186fc2be2fa",
+  "bytes": 3737877,
+  "releasedAt": "2026-12-17T08:18:15Z",
+  "versionName": "1.6.0"
 }
