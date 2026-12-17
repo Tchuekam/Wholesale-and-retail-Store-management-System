@@ -14,11 +14,14 @@ function tokenPayload(user) {
   // normal state for a real owner who set an Admin PIN and typed their own name
   // — flagging them as a guest put the "claim your account" banner in front of
   // someone who had just finished doing exactly that.
-  const isGuest = Boolean(
-    user.is_guest ||
-      user.email === 'guest@store.local' ||
-      (user.email === 'admin@store.local' && user.name === 'Administrateur')
-  );
+  const isGuest =
+    user.is_guest === false
+      ? false
+      : Boolean(
+          user.is_guest ||
+            user.email === 'guest@store.local' ||
+            (user.email === 'admin@store.local' && user.name === 'Administrateur')
+        );
   return {
     id: user.id,
     store_id: user.store_id,
@@ -93,6 +96,7 @@ router.post('/init', async (req, res) => {
     await client.query('BEGIN');
 
     // Security check: If setup has already been completed, only a verified active admin may reconfigure
+    let authenticatedAdmin = null;
     const statusCheck = await client.query('SELECT setup_completed FROM stores WHERE setup_completed = true');
     const adminCheck = await client.query("SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = true");
     if (statusCheck.rows[0] && Number(adminCheck.rows[0].count) > 0) {
@@ -115,6 +119,7 @@ router.post('/init', async (req, res) => {
         await client.query('ROLLBACK');
         return res.status(403).json({ error: 'Only administrators can reconfigure store settings.' });
       }
+      authenticatedAdmin = verified.user;
     }
 
     // 1. Create or update store
@@ -184,25 +189,73 @@ router.post('/init', async (req, res) => {
     await ensurePresetAccounts(client, storeId);
 
     // Upsert owner user (explicitly setting is_preset = false so the owner is never overwritten on boot)
-    const ownerRes = await client.query(
-      `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, active, is_passwordless, is_preset, pin_set_at)
-       VALUES ($1, $2, $3, $4, $5, 'admin', 100, true, $6, false, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END)
-       ON CONFLICT (email) DO UPDATE SET
-         name = EXCLUDED.name,
-         password_hash = CASE WHEN NOT EXCLUDED.is_passwordless THEN EXCLUDED.password_hash ELSE users.password_hash END,
-         -- Re-running setup without a PIN must not wipe one the owner already
-         -- has; only an explicitly supplied PIN replaces it.
-         pin_hash = COALESCE(EXCLUDED.pin_hash, users.pin_hash),
-         pin_set_at = CASE WHEN EXCLUDED.pin_hash IS NULL THEN users.pin_set_at ELSE now() END,
-         role = 'admin',
-         max_discount_percent = 100,
-         active = true,
-         is_preset = false,
-         is_passwordless = CASE WHEN NOT EXCLUDED.is_passwordless THEN false ELSE users.is_passwordless END
-       RETURNING *`,
-      [storeId, String(ownerData.name).trim().slice(0, 120), ownerEmail, ownerPasswordHash, ownerPinHash, isPasswordless]
-    );
-    const owner = ownerRes.rows[0];
+    let owner = null;
+    if (authenticatedAdmin?.id) {
+      const existingAdminRes = await client.query('SELECT id, email, is_preset FROM users WHERE id = $1', [
+        authenticatedAdmin.id,
+      ]);
+      const existingAdmin = existingAdminRes.rows[0];
+      if (existingAdmin && !existingAdmin.is_preset) {
+        if (ownerEmail !== String(existingAdmin.email || '').toLowerCase()) {
+          const emailTaken = await client.query('SELECT id FROM users WHERE lower(email) = lower($1) AND id <> $2', [
+            ownerEmail,
+            existingAdmin.id,
+          ]);
+          if (emailTaken.rows[0]) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ error: 'This email is already in use by another account' });
+          }
+        }
+        const updatedOwnerRes = await client.query(
+          `UPDATE users SET
+             store_id = $2,
+             name = $3,
+             email = $4,
+             password_hash = CASE WHEN NOT $7::boolean THEN $5 ELSE users.password_hash END,
+             pin_hash = COALESCE($6, users.pin_hash),
+             pin_set_at = CASE WHEN $6::text IS NULL THEN users.pin_set_at ELSE now() END,
+             role = 'admin',
+             max_discount_percent = 100,
+             active = true,
+             is_preset = false,
+             is_passwordless = CASE WHEN NOT $7::boolean THEN false ELSE users.is_passwordless END
+           WHERE id = $1
+           RETURNING *`,
+          [
+            existingAdmin.id,
+            storeId,
+            String(ownerData.name).trim().slice(0, 120),
+            ownerEmail,
+            ownerPasswordHash,
+            ownerPinHash,
+            isPasswordless,
+          ]
+        );
+        owner = updatedOwnerRes.rows[0] || null;
+      }
+    }
+
+    if (!owner) {
+      const ownerRes = await client.query(
+        `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, active, is_passwordless, is_preset, pin_set_at)
+         VALUES ($1, $2, $3, $4, $5, 'admin', 100, true, $6, false, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END)
+         ON CONFLICT (email) DO UPDATE SET
+           name = EXCLUDED.name,
+           password_hash = CASE WHEN NOT EXCLUDED.is_passwordless THEN EXCLUDED.password_hash ELSE users.password_hash END,
+           -- Re-running setup without a PIN must not wipe one the owner already
+           -- has; only an explicitly supplied PIN replaces it.
+           pin_hash = COALESCE(EXCLUDED.pin_hash, users.pin_hash),
+           pin_set_at = CASE WHEN EXCLUDED.pin_hash IS NULL THEN users.pin_set_at ELSE now() END,
+           role = 'admin',
+           max_discount_percent = 100,
+           active = true,
+           is_preset = false,
+           is_passwordless = CASE WHEN NOT EXCLUDED.is_passwordless THEN false ELSE users.is_passwordless END
+         RETURNING *`,
+        [storeId, String(ownerData.name).trim().slice(0, 120), ownerEmail, ownerPasswordHash, ownerPinHash, isPasswordless]
+      );
+      owner = ownerRes.rows[0];
+    }
 
     // 3. Create staff members if provided or default presets
     const defaultPresets = [
@@ -258,7 +311,7 @@ router.post('/init', async (req, res) => {
 
     await client.query('COMMIT');
 
-    const payload = tokenPayload(owner);
+    const payload = tokenPayload({ ...owner, is_guest: false });
     const token = signUserToken(payload, { tokenVersion: owner.token_version, expiresIn: '30d' });
 
     const storeResFinal = await client.query(
