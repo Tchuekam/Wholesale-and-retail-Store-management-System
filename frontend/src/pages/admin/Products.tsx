@@ -150,8 +150,8 @@ export default function Products() {
 
   return (
     <div className="space-y-3 max-w-6xl">
-      <div className="flex items-center justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
           <h1 className="font-display font-extrabold text-xl sm:text-2xl">{t('products.title')}</h1>
           <p className="text-xs text-ink/40 mt-0.5">
             {t('products.activeCount', { shown: filtered.length, total: products.filter((p) => p.active).length })}
@@ -585,7 +585,7 @@ function ProductModal({
             <input className="input" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 xs:grid-cols-2 gap-3">
             <div>
               <label className="label">SKU</label>
               <input className="input" value={sku} onChange={(e) => setSku(e.target.value)} placeholder="Optional" />
@@ -636,7 +636,7 @@ function ProductModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 xs:grid-cols-2 gap-3">
             <div>
               <label className="label">Selling price</label>
               <input
@@ -665,7 +665,7 @@ function ProductModal({
             </p>
           )}
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 xs:grid-cols-3 gap-3">
             <div>
               <label className="label">Stock</label>
               <input
