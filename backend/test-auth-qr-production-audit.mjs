@@ -831,12 +831,25 @@ try {
     assert.strictEqual(res.status, 200);
 
     const apk = await request('GET', '/api/downloads/magida.apk?channel=../../etc/passwd&version=../../evil');
-    assert.strictEqual(apk.status, 302, `Expected 302 redirect from /magida.apk, got ${apk.status}`);
-    assert.strictEqual(
-      apk.headers.location,
-      'https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System/releases/latest/download/MAGIDA-latest.apk',
-      'Path traversal in channel/version must be neutralized to production/latest'
-    );
+    if (apk.status === 200) {
+      assert.strictEqual(
+        apk.headers['content-type'],
+        'application/vnd.android.package-archive',
+        'Local APK download must serve Android package MIME type'
+      );
+      assert.match(
+        String(apk.headers['content-disposition'] || ''),
+        /filename="MAGIDA-latest\.apk"/,
+        'Path traversal in version must be neutralized to MAGIDA-latest.apk'
+      );
+    } else {
+      assert.strictEqual(apk.status, 302, `Expected 200 or 302 from /magida.apk, got ${apk.status}`);
+      assert.match(
+        String(apk.headers.location || ''),
+        /\/MAGIDA-latest\.apk$/,
+        'Path traversal in channel/version must be neutralized to production/latest'
+      );
+    }
   });
 } finally {
   if (server) {

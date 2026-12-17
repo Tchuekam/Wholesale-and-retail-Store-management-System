@@ -20,12 +20,6 @@
 
 import { isNativeApp, getApiBase } from './serverUrl';
 
-/**
- * Where releases are published (GitHub Releases CDN — zero third-party quota limits).
- */
-const MANIFEST_URL =
-  'https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System/releases/latest/download/latest.json';
-
 const LAST_CHECK_KEY = 'magida_update_checked_at';
 const DISMISSED_KEY = 'magida_update_dismissed';
 
@@ -96,14 +90,12 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo | null> 
     if (last && Date.now() - last < CHECK_INTERVAL_MS) return null;
   }
 
-  // 1. Fetch release manifest via same-origin hub proxy on web (avoids cross-origin CORS errors),
-  //    or directly from distribution host on native Android Capacitor builds.
+  // 1. Fetch release manifest via the configured Store Hub / Railway backend
+  //    (zero external CORS or private-repo auth issues on web & Android).
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const manifestEndpoint = isNativeApp()
-      ? `${MANIFEST_URL}?t=${Date.now()}`
-      : `${getApiBase()}/downloads/manifest?t=${Date.now()}`;
+    const manifestEndpoint = `${getApiBase()}/downloads/manifest?t=${Date.now()}`;
     const res = await fetch(manifestEndpoint, {
       cache: 'no-store',
       signal: controller.signal,

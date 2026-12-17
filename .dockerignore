@@ -16,6 +16,7 @@ scripts
 *.log
 *.zip
 *.apk
+!backend/releases/*.apk
 *.jks
 *.keystore
 .env

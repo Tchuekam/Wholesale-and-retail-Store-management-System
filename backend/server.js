@@ -157,18 +157,15 @@ app.get('/api/version', async (req, res) => {
 app.get('/api/mobile/version', (req, res) => {
   const version = getAppVersion();
   const versionCode = getVersionCode(version);
-  const apkBase = (
-    process.env.APK_BASE_URL ||
-    'https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System/releases/latest/download'
-  ).replace(/\/+$/, '');
+  const origin = `${req.protocol}://${req.get('host')}`;
   res.json({
     latestVersion: version,
     latestVersionCode: versionCode,
     minimumSupportedVersionCode: 10000,
     updateRequired: false,
-    downloadUrl: `${apkBase}/MAGIDA-${version}.apk`,
-    latestApkUrl: `${apkBase}/MAGIDA-latest.apk`,
-    manifestUrl: `${apkBase}/latest.json`,
+    downloadUrl: `${origin}/downloads/MAGIDA-latest.apk`,
+    latestApkUrl: `${origin}/downloads/MAGIDA-latest.apk`,
+    manifestUrl: `${origin}/downloads/latest.json`,
     releasedAt: BUILD_TIME,
     releaseNotes: `MAGIDA v${version} release — Business Predictions, Visual Counter camera recognition, Daily Z-Report, Bulk CSV import, and offline-first sync.`,
   });

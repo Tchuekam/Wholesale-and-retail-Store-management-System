@@ -12,6 +12,8 @@
 
 const express = require('express');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const pool = require('../db');
 const { getAppVersion, getVersionCode, BUILD_TIME } = require('../lib/version');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
@@ -19,6 +21,7 @@ const { wrapRouter } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
+const RELEASES_DIR = path.resolve(__dirname, '../releases');
 const DEFAULT_APK_BASE =
   'https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System/releases/latest/download';
 const APK_BASE = (process.env.APK_BASE_URL || DEFAULT_APK_BASE).replace(/\/+$/, '');
@@ -83,12 +86,6 @@ router.get('/magida.apk', async (req, res) => {
   const referrer = String(req.headers.referer || '').slice(0, 200) || null;
 
   const apkName = version === 'latest' ? 'MAGIDA-latest.apk' : `MAGIDA-${version}.apk`;
-  const isDefaultGithub = APK_BASE === DEFAULT_APK_BASE;
-  const channelPath = !isDefaultGithub && channel !== 'production' ? `/${channel}` : '';
-  const redirectUrl =
-    isDefaultGithub && version !== 'latest'
-      ? `${GITHUB_RELEASES_BASE}/download/v${version}/${apkName}`
-      : `${APK_BASE}${channelPath}/${apkName}`;
 
   pool
     .query(
@@ -100,13 +97,45 @@ router.get('/magida.apk', async (req, res) => {
       console.error('[downloads] Failed to record download:', err.message);
     });
 
+  // Prefer streaming the signed APK bundled in backend/releases/ directly (same-origin,
+  // zero external CDN dependency, works on Railway AND offline local Store Hubs).
+  const candidateFiles =
+    version === 'latest' ? ['MAGIDA-latest.apk'] : [path.basename(apkName), 'MAGIDA-latest.apk'];
+  for (const filename of candidateFiles) {
+    const localPath = path.join(RELEASES_DIR, filename);
+    if (localPath.startsWith(RELEASES_DIR) && fs.existsSync(localPath)) {
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', `attachment; filename="${path.basename(apkName)}"`);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      return res.sendFile(localPath);
+    }
+  }
+
+  const isDefaultGithub = APK_BASE === DEFAULT_APK_BASE;
+  const channelPath = !isDefaultGithub && channel !== 'production' ? `/${channel}` : '';
+  const redirectUrl =
+    isDefaultGithub && version !== 'latest'
+      ? `${GITHUB_RELEASES_BASE}/download/v${version}/${apkName}`
+      : `${APK_BASE}${channelPath}/${apkName}`;
+
   res.redirect(302, redirectUrl);
 });
 
-// GET /api/downloads/manifest — returns latest.json with per-channel caching
+// GET /api/downloads/manifest — returns latest.json (local bundled release first, then remote fallback)
 router.get('/manifest', async (req, res) => {
   const channel = sanitizeChannel(req.query.channel);
   const now = Date.now();
+
+  const localManifestPath = path.join(RELEASES_DIR, 'latest.json');
+  if (fs.existsSync(localManifestPath)) {
+    try {
+      const localManifest = JSON.parse(fs.readFileSync(localManifestPath, 'utf8'));
+      return res.json({ ...localManifest, channel });
+    } catch {
+      // fall through
+    }
+  }
+
   const cached = manifestCache.get(channel);
 
   if (cached && now - cached.fetched_at < MANIFEST_CACHE_MS) {
