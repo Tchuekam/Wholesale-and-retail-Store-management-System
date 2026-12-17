@@ -59,9 +59,9 @@ export default function POSLayout() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <SyncIndicator />
-            <LanguageToggle />
+            <LanguageToggle compact />
             {isManagerOrAdmin && (
               <button
                 onClick={() => navigate('/admin')}
@@ -106,14 +106,14 @@ export default function POSLayout() {
         role="navigation"
         className="shrink-0 bg-white/90 dark:bg-stone-900/90 backdrop-blur-md border-t border-stone-200/70 dark:border-stone-800 px-3 pt-2 pb-safe"
       >
-        <div className="max-w-md mx-auto flex items-center gap-2">
+        <div className="max-w-md mx-auto flex items-center gap-1.5 sm:gap-2">
           {TABS.map(({ to, end, icon: Icon, labelKey }) => (
             <NavLink
               key={to}
               to={to}
               end={end}
               className={({ isActive }) =>
-                `flex-1 flex items-center justify-center gap-2 min-h-[46px] px-3 rounded-full
+                `flex-1 min-w-0 flex items-center justify-center gap-1.5 sm:gap-2 min-h-[46px] px-2 sm:px-3 rounded-full
                  text-xs font-semibold transition-all duration-150 active:scale-[0.97] ${
                    isActive
                      ? 'bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 shadow-sm'
