@@ -9,6 +9,8 @@
  * online with AI keys configured, and seamlessly takes over when offline.
  */
 
+import jsQR from 'jsqr';
+
 export interface VisionBBox {
   x: number; // normalized 0..1
   y: number;
@@ -59,9 +61,17 @@ export interface VisualDetectionItem {
   pins: VisionPin[];
   thumbnail_url?: string | null;
   notes?: string | null;
-  source: 'cloud_ai' | 'barcode' | 'local_cv' | 'manual';
+  source: 'cloud_ai' | 'visual_memory' | 'neural_ai' | 'barcode' | 'local_cv' | 'manual';
   create_if_new?: boolean;
   color_hex?: string;
+  embedding?: number[] | null;
+  similarity?: number | null;
+}
+
+export interface DetectedBarcodeHit {
+  code: string;
+  format: string;
+  bbox: VisionBBox | null;
 }
 
 export interface CapturedFrame {
@@ -73,6 +83,75 @@ export interface CapturedFrame {
 }
 
 const BARCODE_FORMATS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'itf', 'qr_code'];
+
+/**
+ * Universal Barcode + QR detector:
+ * Uses hardware BarcodeDetector when supported (Android Chrome / Desktop Chrome / Edge)
+ * AND automatically supplements with jsQR so QR codes decode reliably on iOS Safari & Firefox!
+ */
+export async function detectBarcodesInCanvas(canvas: HTMLCanvasElement): Promise<DetectedBarcodeHit[]> {
+  const hits: DetectedBarcodeHit[] = [];
+  const seen = new Set<string>();
+
+  if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+    try {
+      // @ts-expect-error BarcodeDetector is Chromium/Android native
+      const detector = new window.BarcodeDetector({ formats: BARCODE_FORMATS });
+      const found = await detector.detect(canvas);
+      for (const hit of found || []) {
+        const raw = String(hit.rawValue || '').trim();
+        if (!raw) continue;
+        const bb = hit.boundingBox;
+        const normBox: VisionBBox | null =
+          bb && canvas.width > 0 && canvas.height > 0
+            ? {
+                x: Math.max(0, Math.min(1, bb.x / canvas.width)),
+                y: Math.max(0, Math.min(1, bb.y / canvas.height)),
+                w: Math.max(0.04, Math.min(1, bb.width / canvas.width)),
+                h: Math.max(0.04, Math.min(1, bb.height / canvas.height)),
+              }
+            : null;
+        seen.add(raw.toLowerCase());
+        hits.push({ code: raw, format: String(hit.format || 'barcode'), bbox: normBox });
+      }
+    } catch {
+      // Fall through cleanly to jsQR
+    }
+  }
+
+  // Universal jsQR pass (works on every browser including iOS Safari & Firefox)
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (ctx && canvas.width > 0 && canvas.height > 0) {
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const qr = jsQR(imgData.data, canvas.width, canvas.height, { inversionAttempts: 'dontInvert' });
+      const raw = qr?.data?.trim();
+      if (raw && !seen.has(raw.toLowerCase())) {
+        const loc = qr?.location;
+        let bbox: VisionBBox | null = null;
+        if (loc) {
+          const xs = [loc.topLeftCorner.x, loc.topRightCorner.x, loc.bottomLeftCorner.x, loc.bottomRightCorner.x];
+          const ys = [loc.topLeftCorner.y, loc.topRightCorner.y, loc.bottomLeftCorner.y, loc.bottomRightCorner.y];
+          const minX = Math.max(0, Math.min(...xs) / canvas.width);
+          const minY = Math.max(0, Math.min(...ys) / canvas.height);
+          const maxX = Math.min(1, Math.max(...xs) / canvas.width);
+          const maxY = Math.min(1, Math.max(...ys) / canvas.height);
+          bbox = {
+            x: minX,
+            y: minY,
+            w: Math.max(0.04, maxX - minX),
+            h: Math.max(0.04, maxY - minY),
+          };
+        }
+        hits.push({ code: raw, format: 'qr_code', bbox });
+      }
+    }
+  } catch {
+    // ignore jsQR read error
+  }
+
+  return hits;
+}
 
 /** Capture a video or image element into a size-capped JPEG canvas + base64 payload. */
 export function captureFrameAsJpeg(
@@ -212,73 +291,54 @@ export async function analyzeFrameLocally(
   const detections: VisualDetectionItem[] = [];
   const usedBarcodes = new Set<string>();
 
-  // 1. Hardware Barcode / QR detection on the captured frame
-  if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
-    try {
-      // @ts-expect-error BarcodeDetector is Chromium/Android native
-      const detector = new window.BarcodeDetector({ formats: BARCODE_FORMATS });
-      const found = await detector.detect(canvas);
-      const codeCounts = new Map<string, { count: number; boxes: VisionBBox[]; pins: VisionPin[] }>();
-
-      for (const hit of found || []) {
-        const raw = String(hit.rawValue || '').trim();
-        if (!raw) continue;
-        const bb = hit.boundingBox;
-        const normBox: VisionBBox | null =
-          bb && canvas.width > 0 && canvas.height > 0
-            ? {
-                x: Math.max(0, Math.min(1, bb.x / canvas.width)),
-                y: Math.max(0, Math.min(1, bb.y / canvas.height)),
-                w: Math.max(0.04, Math.min(1, bb.width / canvas.width)),
-                h: Math.max(0.04, Math.min(1, bb.height / canvas.height)),
-              }
-            : null;
-        const entry = codeCounts.get(raw) || { count: 0, boxes: [], pins: [] };
-        entry.count += 1;
-        if (normBox) {
-          entry.boxes.push(normBox);
-          entry.pins.push({
-            id: `pin-bc-${raw}-${entry.count}`,
-            x: normBox.x + normBox.w / 2,
-            y: normBox.y + normBox.h / 2,
-          });
-        }
-        codeCounts.set(raw, entry);
-      }
-
-      let idx = 0;
-      for (const [code, info] of codeCounts.entries()) {
-        usedBarcodes.add(code.toLowerCase());
-        const prod = catalog.find(
-          (p) =>
-            (p.barcode && p.barcode.trim().toLowerCase() === code.toLowerCase()) ||
-            (p.sku && p.sku.trim().toLowerCase() === code.toLowerCase())
-        );
-        const primaryBox = info.boxes[0] || null;
-        detections.push({
-          detection_id: `bc-${Date.now()}-${idx++}`,
-          label: prod ? prod.name : `Barcode ${code}`,
-          count: info.count,
-          confidence: prod ? 0.99 : 0.9,
-          unit: prod?.unit || 'pcs',
-          matched_product_id: prod ? prod.id : null,
-          matched_product_name: prod ? prod.name : null,
-          current_stock: prod ? Number(prod.stock_quantity) : null,
-          price: prod ? Number(prod.price) : 0,
-          cost: prod ? Number(prod.cost) : 0,
-          category_id: prod?.category_id ?? null,
-          category_name: prod?.category_name || categories[0]?.name || 'General',
-          barcode: code,
-          bbox: primaryBox,
-          pins: info.pins,
-          thumbnail_url: prod?.image_url || cropThumbnail(canvas, primaryBox),
-          notes: prod ? 'Recognized via barcode' : 'Unregistered barcode — ready to add to catalog',
-          source: 'barcode',
-          create_if_new: !prod,
+  // 1. Hardware Barcode + jsQR detection on the captured frame
+  const detectedCodes = await detectBarcodesInCanvas(canvas);
+  if (detectedCodes.length > 0) {
+    const codeCounts = new Map<string, { count: number; boxes: VisionBBox[]; pins: VisionPin[] }>();
+    for (const hit of detectedCodes) {
+      const entry = codeCounts.get(hit.code) || { count: 0, boxes: [], pins: [] };
+      entry.count += 1;
+      if (hit.bbox) {
+        entry.boxes.push(hit.bbox);
+        entry.pins.push({
+          id: `pin-bc-${hit.code}-${entry.count}`,
+          x: hit.bbox.x + hit.bbox.w / 2,
+          y: hit.bbox.y + hit.bbox.h / 2,
         });
       }
-    } catch {
-      // Fall through cleanly to visual segmentation
+      codeCounts.set(hit.code, entry);
+    }
+
+    let idx = 0;
+    for (const [code, info] of codeCounts.entries()) {
+      usedBarcodes.add(code.toLowerCase());
+      const prod = catalog.find(
+        (p) =>
+          (p.barcode && p.barcode.trim().toLowerCase() === code.toLowerCase()) ||
+          (p.sku && p.sku.trim().toLowerCase() === code.toLowerCase())
+      );
+      const primaryBox = info.boxes[0] || null;
+      detections.push({
+        detection_id: `bc-${Date.now()}-${idx++}`,
+        label: prod ? prod.name : `Barcode ${code}`,
+        count: info.count,
+        confidence: prod ? 0.99 : 0.9,
+        unit: prod?.unit || 'pcs',
+        matched_product_id: prod ? prod.id : null,
+        matched_product_name: prod ? prod.name : null,
+        current_stock: prod ? Number(prod.stock_quantity) : null,
+        price: prod ? Number(prod.price) : 0,
+        cost: prod ? Number(prod.cost) : 0,
+        category_id: prod?.category_id ?? null,
+        category_name: prod?.category_name || categories[0]?.name || 'General',
+        barcode: code,
+        bbox: primaryBox,
+        pins: info.pins,
+        thumbnail_url: prod?.image_url || cropThumbnail(canvas, primaryBox),
+        notes: prod ? 'Recognized via barcode' : 'Unregistered barcode — ready to add to catalog',
+        source: 'barcode',
+        create_if_new: !prod,
+      });
     }
   }
 

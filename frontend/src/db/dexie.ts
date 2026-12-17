@@ -171,6 +171,19 @@ export interface CachedBroadcast {
   last_shown_at?: string;
 }
 
+export interface LocalVisualSignature {
+  id: string; // server id as string or local uuid
+  server_id?: number | null;
+  product_id: number;
+  product_name?: string | null;
+  category_id?: number | null;
+  category_name?: string | null;
+  embedding: number[];
+  thumbnail_url?: string | null;
+  label?: string | null;
+  created_at: string;
+}
+
 /**
  * Local database for one device.
  *
@@ -191,6 +204,7 @@ class MarketDB extends Dexie {
   sessions!: Table<SessionRecord, string>;
   errorEvents!: Table<LocalErrorEvent, string>;
   perfEvents!: Table<PerfEvent, string>;
+  visualSignatures!: Table<LocalVisualSignature, string>;
 
   constructor() {
     super('SupermarketPOS');
@@ -271,6 +285,23 @@ class MarketDB extends Dexie {
       sessions: 'id, install_id, started_at, ended_at',
       errorEvents: 'id, session_id, fingerprint, created_at, synced',
       perfEvents: 'id, session_id, name, created_at',
+    });
+
+    // v6 adds offline neural visual product memory (1024-dim MobileNetV3 embeddings)
+    this.version(6).stores({
+      products: 'id, local_id, name, sku, barcode, category_id',
+      categories: 'id, name',
+      customers: 'id, local_id, name, phone, created_at',
+      expenses: 'id, local_id, category, amount, created_at, seller_id',
+      outboxQueue: 'id, entity_type, action, status, created_at',
+      salesQueue: 'local_id, status, created_at, seller_id',
+      meta: 'key',
+      telemetryEvents: 'id, event, status, created_at',
+      cachedBroadcasts: 'id, type, start_at, expires_at, dismissed',
+      sessions: 'id, install_id, started_at, ended_at',
+      errorEvents: 'id, session_id, fingerprint, created_at, synced',
+      perfEvents: 'id, session_id, name, created_at',
+      visualSignatures: 'id, product_id, created_at',
     });
   }
 }

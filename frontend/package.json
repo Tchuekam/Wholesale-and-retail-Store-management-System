@@ -17,6 +17,7 @@
   "dependencies": {
     "@capacitor/android": "^6.2.1",
     "@capacitor/core": "^6.2.1",
+    "@mediapipe/tasks-vision": "^1.4.0",
     "dexie": "^4.0.8",
     "dexie-react-hooks": "^1.1.7",
     "jsqr": "^1.4.0",

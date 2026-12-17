@@ -86,6 +86,17 @@ export default defineConfig({
               cacheableResponse: { statuses: [0, 200] },
             },
           },
+          {
+            // Cache MediaPipe neural vision models & WASM runtime forever after first load so
+            // on-device AI product detection/recognition works 100% offline.
+            urlPattern: /^https:\/\/(storage\.googleapis\.com\/mediapipe-models|cdn\.jsdelivr\.net\/npm\/@mediapipe\/tasks-vision)/,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'magida-vision-models',
+              expiration: { maxEntries: 20, maxAgeSeconds: 60 * 60 * 24 * 365 },
+              cacheableResponse: { statuses: [0, 200] },
+            },
+          },
         ],
       },
     }),
@@ -100,6 +111,7 @@ export default defineConfig({
           }
           if (id.includes('dexie')) return 'vendor-dexie';
           if (id.includes('qrcode.react') || id.includes('jsqr')) return 'vendor-qr';
+          if (id.includes('@mediapipe/tasks-vision')) return 'vendor-vision';
           if (id.includes('lucide-react')) return 'vendor-icons';
           return undefined;
         },
