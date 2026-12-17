@@ -48,9 +48,11 @@ export function InstallAppBanner() {
     setDismissed(true);
   }
 
+  const hasBottomNav = location.pathname.startsWith('/admin') || location.pathname.startsWith('/pos');
+
   return (
     <div
-      className="fixed inset-x-0 bottom-3 z-40 px-3 pb-safe pointer-events-none"
+      className={`fixed inset-x-0 ${hasBottomNav ? 'bottom-24 md:bottom-3' : 'bottom-3'} z-40 px-3 pb-safe pointer-events-none`}
       role="region"
       aria-label={t('download.bannerTitle')}
     >
