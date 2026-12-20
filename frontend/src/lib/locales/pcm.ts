@@ -1,9 +1,11 @@
-import type { en } from './en';
+import { en } from './en';
 
 /**
  * Cameroonian Pidjin English (Kamtok) locale dictionary.
+ * Spreads `en` as regional base so every key in `en` is guaranteed present and typed.
  */
 export const pcm: Record<keyof typeof en, string> = {
+  ...en,
   'common.save': 'Save-am',
   'common.saving': 'De save-am…',
   'common.cancel': 'Cancel',

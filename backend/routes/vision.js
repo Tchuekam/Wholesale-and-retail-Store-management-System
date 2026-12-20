@@ -18,7 +18,7 @@ const pool = require('../db');
 const { requireAuth, requireAdmin, requireManager } = require('../middleware/auth');
 const { applyStockMovement } = require('../lib/stock');
 const { aiPool } = require('../lib/aiFallbackPool');
-const { wrapRouter, parsePositiveInt, isSafeImageUrl } = require('../middleware/asyncHandler');
+const { wrapRouter, parsePositiveInt, isSafeImageUrl, isValidIsoDate } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
@@ -144,9 +144,10 @@ function matchCategory(categoryName, categories) {
   return null;
 }
 
-// GET /api/vision/capabilities
-router.get('/capabilities', requireAuth, requireManager, async (req, res) => {
+// GET /api/vision/capabilities (open to all authenticated staff so POS sellers can check Digitalizer readiness)
+router.get('/capabilities', requireAuth, async (req, res) => {
   const storeId = req.user.store_id;
+  const isPrivileged = req.user.role === 'admin' || req.user.role === 'manager';
   const [cats, prods, storeKeys, sigStats] = await Promise.all([
     pool.query(`SELECT id, name FROM categories WHERE store_id = $1 ORDER BY name ASC`, [storeId]),
     pool.query(`SELECT COUNT(*) AS count FROM products WHERE store_id = $1 AND active = true`, [storeId]),
@@ -181,10 +182,10 @@ router.get('/capabilities', requireAuth, requireManager, async (req, res) => {
     provider,
     gemini_configured: geminiConfigured,
     groq_configured: groqConfigured,
-    gemini_source: storeKeys.geminiKey ? 'store' : envGeminiReady ? 'server' : 'none',
-    groq_source: storeKeys.groqKey ? 'store' : envGroqReady ? 'server' : 'none',
-    store_gemini_masked: maskApiKey(storeKeys.geminiKey),
-    store_groq_masked: maskApiKey(storeKeys.groqKey),
+    gemini_source: isPrivileged ? (storeKeys.geminiKey ? 'store' : envGeminiReady ? 'server' : 'none') : undefined,
+    groq_source: isPrivileged ? (storeKeys.groqKey ? 'store' : envGroqReady ? 'server' : 'none') : undefined,
+    store_gemini_masked: isPrivileged ? maskApiKey(storeKeys.geminiKey) : null,
+    store_groq_masked: isPrivileged ? maskApiKey(storeKeys.groqKey) : null,
     gemini_model: aiPool.geminiVisionModel,
     groq_vision_model: aiPool.groqVisionModel,
     signatures_count: Number(sigStats.rows[0]?.total || 0),
@@ -268,7 +269,7 @@ router.put('/config', requireAuth, requireAdmin, async (req, res) => {
 });
 
 // GET /api/vision/signatures — Fetch all trained visual fingerprints for on-device matching
-router.get('/signatures', requireAuth, requireManager, async (req, res) => {
+router.get('/signatures', requireAuth, async (req, res) => {
   const storeId = req.user.store_id;
   try {
     const r = await pool.query(
@@ -291,7 +292,7 @@ router.get('/signatures', requireAuth, requireManager, async (req, res) => {
 });
 
 // POST /api/vision/signatures — Teach AI a product's visual fingerprint from camera crop
-router.post('/signatures', requireAuth, requireManager, async (req, res) => {
+router.post('/signatures', requireAuth, async (req, res) => {
   const storeId = req.user.store_id;
   const userId = req.user.id;
   const { product_id, embedding, thumbnail_url, label } = req.body || {};
@@ -664,6 +665,1251 @@ router.post('/apply', requireAuth, requireManager, async (req, res) => {
     res.status(err.status || 500).json({ error: err.status ? err.message : 'Failed to apply visual count session' });
   } finally {
     client.release();
+  }
+});
+
+// =============================================================================
+// ULTRA-FAST PRODUCT DIGITALIZER (Point Camera -> Auto-Extract & Commit)
+// =============================================================================
+
+function parseBase64Image(image_base64, mime_type) {
+  if (typeof image_base64 !== 'string' || image_base64.trim().length < 64) {
+    return { error: 'Valid base64 camera image is required', status: 400 };
+  }
+  if (image_base64.length > MAX_IMAGE_BASE64_LEN) {
+    return { error: 'Image is too large. Please capture a smaller frame (max 5 MB).', status: 413 };
+  }
+  let cleanBase64 = image_base64.trim();
+  let detectedMime =
+    typeof mime_type === 'string' && /^image\/(jpeg|jpg|png|webp)$/i.test(mime_type) ? mime_type : 'image/jpeg';
+  const dataUrlMatch = cleanBase64.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,(.+)$/i);
+  if (dataUrlMatch) {
+    detectedMime = dataUrlMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataUrlMatch[1].toLowerCase();
+    cleanBase64 = dataUrlMatch[2];
+  }
+  return { cleanBase64, detectedMime };
+}
+
+function clampMoney(v, fallback = 0) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(Math.round(n * 100) / 100, MAX_MONEY));
+}
+
+function cleanStr(v, max) {
+  if (typeof v !== 'string') return null;
+  const s = v.replace(/\s+/g, ' ').trim().slice(0, max);
+  return s || null;
+}
+
+function computeReceiptFingerprint({ vendor_name, receipt_number, receipt_date, total_amount }) {
+  const parts = [
+    normalizeToken(vendor_name || ''),
+    normalizeToken(receipt_number || ''),
+    String(receipt_date || '').trim(),
+    String(Math.round((Number(total_amount) || 0) * 100)),
+  ];
+  if (!parts[0] && !parts[1] && Number(total_amount || 0) <= 0) return null;
+  return crypto.createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 32);
+}
+
+function matchPartyByNameOrPhone(name, phone, list) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const cleanPhone = String(phone || '').replace(/\D+/g, '');
+  if (cleanPhone.length >= 6) {
+    const byPhone = list.find((p) => {
+      const pPhone = String(p.phone || '').replace(/\D+/g, '');
+      return pPhone.length >= 6 && (pPhone.endsWith(cleanPhone.slice(-8)) || cleanPhone.endsWith(pPhone.slice(-8)));
+    });
+    if (byPhone) return byPhone;
+  }
+  const norm = normalizeToken(name);
+  if (!norm) return null;
+  for (const p of list) {
+    const pNorm = normalizeToken(p.name);
+    if (!pNorm) continue;
+    if (pNorm === norm || (norm.length >= 4 && (pNorm.includes(norm) || norm.includes(pNorm)))) {
+      return p;
+    }
+  }
+  return null;
+}
+
+// POST /api/vision/digitize — Point at an article -> instant AI catalog extraction
+router.post('/digitize', requireAuth, async (req, res) => {
+  const { image_base64, mime_type, barcode_hint, language } = req.body || {};
+  const img = parseBase64Image(image_base64, mime_type);
+  if (img.error) return res.status(img.status).json({ error: img.error });
+
+  const storeId = req.user.store_id;
+  const [storeRes, productsRes, categoriesRes, storeKeys] = await Promise.all([
+    pool.query(`SELECT currency FROM stores WHERE id = $1`, [storeId]),
+    pool.query(
+      `SELECT p.id, p.name, p.sku, p.barcode, p.price, p.min_price, p.cost, p.stock_quantity, p.unit,
+              p.category_id, p.image_url, c.name AS category_name
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.store_id = $1 AND p.active = true
+       ORDER BY p.name ASC
+       LIMIT 300`,
+      [storeId]
+    ),
+    pool.query(`SELECT id, name FROM categories WHERE store_id = $1 ORDER BY name ASC`, [storeId]),
+    getStoreVisionKeys(storeId),
+  ]);
+
+  const currency = storeRes.rows[0]?.currency || 'XAF';
+  const products = productsRes.rows;
+  const categories = categoriesRes.rows;
+  const cleanBarcodeHint = cleanStr(barcode_hint, 80);
+
+  // Fast exact barcode lookup before even waiting on Cloud AI if a barcode was decoded
+  const barcodeMatch = cleanBarcodeHint
+    ? products.find(
+        (p) =>
+          (p.barcode && String(p.barcode).trim().toLowerCase() === cleanBarcodeHint.toLowerCase()) ||
+          (p.sku && String(p.sku).trim().toLowerCase() === cleanBarcodeHint.toLowerCase())
+      )
+    : null;
+
+  const aiResult = await aiPool.aiDigitizeProductImage({
+    imageBase64: img.cleanBase64,
+    mimeType: img.detectedMime,
+    catalog: products.map((p) => ({
+      id: p.id,
+      name: p.name,
+      category: p.category_name || 'Uncategorised',
+      unit: p.unit,
+      barcode: p.barcode || undefined,
+    })),
+    categories: categories.map((c) => c.name),
+    currency,
+    language: language || 'en',
+    barcodeHint: cleanBarcodeHint,
+    extraGeminiKeys: storeKeys.geminiKey ? [storeKeys.geminiKey] : [],
+    extraGroqKeys: storeKeys.groqKey ? [storeKeys.groqKey] : [],
+  });
+
+  if (!aiResult || !aiResult.product) {
+    return res.json({
+      mode: 'local_fallback',
+      cloud_ai_ready: false,
+      provider: 'On-Device Neural Vision',
+      existing_product: barcodeMatch
+        ? {
+            id: Number(barcodeMatch.id),
+            name: barcodeMatch.name,
+            price: Number(barcodeMatch.price),
+            cost: Number(barcodeMatch.cost),
+            stock_quantity: Number(barcodeMatch.stock_quantity),
+            unit: barcodeMatch.unit,
+            category_id: barcodeMatch.category_id ? Number(barcodeMatch.category_id) : null,
+            category_name: barcodeMatch.category_name || null,
+            barcode: barcodeMatch.barcode,
+            image_url: barcodeMatch.image_url,
+          }
+        : null,
+      product: null,
+    });
+  }
+
+  const raw = aiResult.product;
+  const effectiveBarcode = cleanStr(raw.barcode, 80) || cleanBarcodeHint || null;
+  const matchedProd =
+    barcodeMatch ||
+    matchCatalogProduct(
+      {
+        matched_product_id: raw.matched_product_id,
+        barcode: effectiveBarcode,
+        name: raw.name,
+        label: raw.name,
+      },
+      products
+    );
+
+  const matchedCat = matchedProd?.category_id
+    ? { id: Number(matchedProd.category_id), name: matchedProd.category_name }
+    : matchCategory(raw.category_name, categories);
+
+  const bbox =
+    raw.bbox &&
+    Number.isFinite(Number(raw.bbox.x)) &&
+    Number.isFinite(Number(raw.bbox.y)) &&
+    Number.isFinite(Number(raw.bbox.w)) &&
+    Number.isFinite(Number(raw.bbox.h))
+      ? {
+          x: Math.max(0, Math.min(1, Number(raw.bbox.x))),
+          y: Math.max(0, Math.min(1, Number(raw.bbox.y))),
+          w: Math.max(0.05, Math.min(1, Number(raw.bbox.w))),
+          h: Math.max(0.05, Math.min(1, Number(raw.bbox.h))),
+        }
+      : null;
+
+  const visiblePrice =
+    raw.visible_price_tag !== null && raw.visible_price_tag !== undefined && Number(raw.visible_price_tag) > 0
+      ? clampMoney(raw.visible_price_tag, 0)
+      : null;
+
+  const detectedCount = Math.max(1, Math.min(9999, Math.round(Number(raw.detected_count) || 1)));
+  const unitsPerPack = Math.max(1, Math.min(1000, Math.round(Number(raw.units_per_pack) || 1)));
+  const packagingType = ['retail_unit', 'multi_pack', 'wholesale_carton', 'bulk'].includes(raw.packaging_type)
+    ? raw.packaging_type
+    : 'retail_unit';
+
+  const suggestedLowStock = Math.max(
+    1,
+    Math.min(500, Math.round(Number(raw.suggested_low_stock_threshold) || (packagingType === 'wholesale_carton' ? 2 : 5)))
+  );
+
+  res.json({
+    mode: 'cloud_ai',
+    cloud_ai_ready: true,
+    provider: aiResult.provider,
+    already_in_catalog: Boolean(matchedProd),
+    existing_product: matchedProd
+      ? {
+          id: Number(matchedProd.id),
+          name: matchedProd.name,
+          price: Number(matchedProd.price),
+          min_price: Number(matchedProd.min_price ?? matchedProd.price),
+          cost: Number(matchedProd.cost),
+          stock_quantity: Number(matchedProd.stock_quantity),
+          unit: matchedProd.unit,
+          category_id: matchedProd.category_id ? Number(matchedProd.category_id) : null,
+          category_name: matchedProd.category_name || null,
+          barcode: matchedProd.barcode,
+          image_url: matchedProd.image_url,
+        }
+      : null,
+    product: {
+      name: cleanStr(raw.name, 120) || matchedProd?.name || 'New Article',
+      brand: cleanStr(raw.brand, 80),
+      size_label: cleanStr(raw.size_label, 40),
+      unit: cleanStr(raw.unit, 20) || matchedProd?.unit || 'pcs',
+      packaging_type: packagingType,
+      units_per_pack: unitsPerPack,
+      category_id: matchedCat ? Number(matchedCat.id) : null,
+      category_name: matchedCat ? matchedCat.name : cleanStr(raw.category_name, 60) || 'General',
+      is_new_category: !matchedCat && Boolean(cleanStr(raw.category_name, 60)),
+      barcode: effectiveBarcode || matchedProd?.barcode || null,
+      sku: cleanStr(raw.sku_suggestion, 40),
+      description: cleanStr(raw.description, 260),
+      price: matchedProd ? Number(matchedProd.price) : visiblePrice ?? 0,
+      cost: matchedProd ? Number(matchedProd.cost) : 0,
+      visible_price_tag: visiblePrice,
+      low_stock_threshold: suggestedLowStock,
+      detected_count: detectedCount,
+      confidence: Number(Math.max(0.1, Math.min(1, Number(raw.confidence) || 0.85)).toFixed(2)),
+      tags: Array.isArray(raw.tags)
+        ? raw.tags.map((x) => cleanStr(String(x || ''), 40)).filter(Boolean).slice(0, 6)
+        : [],
+      bbox,
+      notes: cleanStr(raw.notes, 200),
+    },
+  });
+});
+
+// POST /api/vision/digitize/commit — Atomically publish 1 or a batch of digitized products + auto-learn visual memory
+router.post('/digitize/commit', requireAuth, async (req, res) => {
+  const rawItems = Array.isArray(req.body?.items) ? req.body.items : req.body?.item ? [req.body.item] : [];
+  if (rawItems.length === 0) {
+    return res.status(400).json({ error: 'Provide at least one digitized article to save' });
+  }
+  if (rawItems.length > 100) {
+    return res.status(400).json({ error: 'Maximum 100 digitized articles per batch' });
+  }
+
+  const storeId = req.user.store_id;
+  const userId = req.user.id;
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const existingCats = await client.query(`SELECT id, name FROM categories WHERE store_id = $1`, [storeId]);
+    const catByLower = new Map(existingCats.rows.map((c) => [c.name.toLowerCase(), Number(c.id)]));
+
+    async function ensureCategory(categoryId, categoryName) {
+      if (categoryId) {
+        const parsedId = parsePositiveInt(categoryId);
+        if (parsedId) {
+          const check = await client.query(`SELECT id FROM categories WHERE id = $1 AND store_id = $2`, [parsedId, storeId]);
+          if (check.rows[0]) return parsedId;
+        }
+      }
+      const cleanName = cleanStr(categoryName, 60);
+      if (!cleanName) return null;
+      const lower = cleanName.toLowerCase();
+      if (catByLower.has(lower)) return catByLower.get(lower);
+
+      const ins = await client.query(
+        `INSERT INTO categories (store_id, name) VALUES ($1, $2)
+         ON CONFLICT (store_id, lower(name)) DO NOTHING
+         RETURNING id`,
+        [storeId, cleanName]
+      );
+      let id = ins.rows[0]?.id;
+      if (!id) {
+        const sel = await client.query(`SELECT id FROM categories WHERE store_id = $1 AND lower(name) = lower($2)`, [
+          storeId,
+          cleanName,
+        ]);
+        id = sel.rows[0]?.id;
+      }
+      if (id) catByLower.set(lower, Number(id));
+      return id ? Number(id) : null;
+    }
+
+    const savedProducts = [];
+    let createdCount = 0;
+    let updatedCount = 0;
+    let signaturesSaved = 0;
+
+    for (const item of rawItems) {
+      const name = cleanStr(item.name, 120);
+      if (!name) continue;
+
+      const resolvedCatId = await ensureCategory(item.category_id, item.category_name);
+      const price = clampMoney(item.price, 0);
+      const cost = clampMoney(item.cost, 0);
+      const minPrice = item.min_price !== undefined && item.min_price !== null && item.min_price !== ''
+        ? Math.min(clampMoney(item.min_price, price), price)
+        : price;
+      const wholesalePrice =
+        item.wholesale_price !== undefined && item.wholesale_price !== null && Number(item.wholesale_price) > 0
+          ? clampMoney(item.wholesale_price, 0)
+          : null;
+      const unitsPerPack = Math.max(1, Math.min(1000, Math.round(Number(item.units_per_pack) || 1)));
+      const unit = cleanStr(item.unit, 20) || 'pcs';
+      const lowStockThreshold = Math.max(0, Math.min(9999, Number(item.low_stock_threshold ?? 5) || 5));
+      const barcode = cleanStr(item.barcode, 80);
+      const rawSku = cleanStr(item.sku, 40);
+      const brand = cleanStr(item.brand, 80);
+      const sizeLabel = cleanStr(item.size_label, 40);
+      const description = cleanStr(item.description, 260);
+      const supplier = cleanStr(item.supplier, 120);
+      const imageUrl = isSafeImageUrl(item.image_url) ? item.image_url || null : null;
+      const stockQty = Math.max(0, Math.min(999999, Number(item.stock_quantity ?? item.add_stock ?? 0) || 0));
+
+      let productRow = null;
+
+      if (item.action === 'update_existing' && item.existing_product_id) {
+        const existingId = parsePositiveInt(item.existing_product_id);
+        if (existingId) {
+          const existingRes = await client.query(
+            `SELECT * FROM products WHERE id = $1 AND store_id = $2 FOR UPDATE`,
+            [existingId, storeId]
+          );
+          const existing = existingRes.rows[0];
+          if (existing) {
+            const nextPrice = price > 0 ? price : Number(existing.price);
+            const nextCost = cost > 0 ? cost : Number(existing.cost);
+            const nextMin = item.min_price !== undefined && item.min_price !== null ? minPrice : Number(existing.min_price ?? nextPrice);
+            const upd = await client.query(
+              `UPDATE products SET
+                 name = COALESCE($1, name),
+                 category_id = COALESCE($2, category_id),
+                 barcode = COALESCE($3, barcode),
+                 price = $4,
+                 min_price = $5,
+                 cost = $6,
+                 unit = COALESCE($7, unit),
+                 brand = COALESCE($8, brand),
+                 size_label = COALESCE($9, size_label),
+                 description = COALESCE($10, description),
+                 image_url = COALESCE($11, image_url),
+                 wholesale_price = COALESCE($12, wholesale_price),
+                 units_per_pack = GREATEST(1, COALESCE($13, units_per_pack)),
+                 updated_at = now()
+               WHERE id = $14 AND store_id = $15
+               RETURNING *`,
+              [
+                name,
+                resolvedCatId,
+                barcode,
+                nextPrice,
+                Math.min(nextMin, nextPrice),
+                nextCost,
+                unit,
+                brand,
+                sizeLabel,
+                description,
+                imageUrl,
+                wholesalePrice,
+                unitsPerPack,
+                existingId,
+                storeId,
+              ]
+            );
+            productRow = upd.rows[0];
+            if (stockQty > 0) {
+              const mv = await applyStockMovement(client, {
+                productId: existingId,
+                storeId,
+                type: 'restock',
+                quantity: stockQty,
+                note: 'Camera Product Digitalizer restock',
+                userId,
+              });
+              productRow.stock_quantity = mv.balance_after;
+            }
+            updatedCount++;
+          }
+        }
+      }
+
+      if (!productRow) {
+        // Ensure auto-suggested SKU doesn't collide with an existing SKU in this store
+        let safeSku = rawSku;
+        if (safeSku) {
+          const dupSku = await client.query(
+            `SELECT id FROM products WHERE store_id = $1 AND lower(sku) = lower($2) LIMIT 1`,
+            [storeId, safeSku]
+          );
+          if (dupSku.rows[0]) {
+            safeSku = `${safeSku.slice(0, 32)}-${Math.floor(100 + Math.random() * 900)}`;
+          }
+        }
+
+        const localId = cleanStr(item.local_id, 128) || crypto.randomUUID();
+        const ins = await client.query(
+          `INSERT INTO products
+             (local_id, store_id, name, sku, barcode, category_id, price, min_price, cost,
+              wholesale_price, units_per_pack, stock_quantity, unit, low_stock_threshold,
+              supplier, brand, size_label, description, image_url)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0,$12,$13,$14,$15,$16,$17,$18)
+           RETURNING *`,
+          [
+            localId,
+            storeId,
+            name,
+            safeSku,
+            barcode,
+            resolvedCatId,
+            price,
+            minPrice,
+            cost,
+            wholesalePrice,
+            unitsPerPack,
+            unit,
+            lowStockThreshold,
+            supplier,
+            brand,
+            sizeLabel,
+            description,
+            imageUrl,
+          ]
+        );
+        productRow = ins.rows[0];
+        if (stockQty > 0) {
+          const mv = await applyStockMovement(client, {
+            productId: productRow.id,
+            storeId,
+            type: 'initial',
+            quantity: stockQty,
+            note: 'Camera Product Digitalizer initial stock',
+            userId,
+          });
+          productRow.stock_quantity = mv.balance_after;
+        }
+        createdCount++;
+      }
+
+      // Auto-learn on-device MediaPipe visual fingerprint in the same transaction
+      const normalizedEmb = normalizeAndValidateEmbedding(item.embedding);
+      if (normalizedEmb && productRow?.id) {
+        const safeThumb =
+          typeof imageUrl === 'string' && imageUrl.length <= MAX_THUMBNAIL_LEN && isSafeImageUrl(imageUrl)
+            ? imageUrl
+            : null;
+        await client
+          .query(
+            `INSERT INTO product_visual_signatures (store_id, product_id, embedding, thumbnail_url, label, created_by)
+             VALUES ($1, $2, $3::jsonb, $4, $5, $6)`,
+            [storeId, productRow.id, JSON.stringify(normalizedEmb), safeThumb, productRow.name, userId]
+          )
+          .then(() => {
+            signaturesSaved++;
+          })
+          .catch(() => {});
+      }
+
+      // Attach resolved category_name for immediate Dexie hydration on the client
+      const catNameRes = resolvedCatId
+        ? await client.query(`SELECT name FROM categories WHERE id = $1`, [resolvedCatId])
+        : null;
+      savedProducts.push({
+        ...productRow,
+        category_name: catNameRes?.rows[0]?.name || null,
+      });
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, $3, $4)`,
+      [
+        storeId,
+        userId,
+        'products_digitized',
+        JSON.stringify({ created: createdCount, updated: updatedCount, signatures_saved: signaturesSaved }),
+      ]
+    );
+
+    await client.query('COMMIT');
+    res.status(201).json({
+      ok: true,
+      created: createdCount,
+      updated: updatedCount,
+      signatures_saved: signaturesSaved,
+      products: savedProducts,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('[vision] Digitize commit failed:', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Failed to save digitized product(s)' });
+  } finally {
+    client.release();
+  }
+});
+
+// =============================================================================
+// SMART RECEIPT & INVOICE SCANNER (Snap Receipt -> Auto-Route Stock, Accounting & Dues)
+// =============================================================================
+
+// POST /api/vision/receipt/scan — AI OCR & smart accounting/stock/dues classification
+router.post('/receipt/scan', requireAuth, requireManager, async (req, res) => {
+  const { image_base64, mime_type, language } = req.body || {};
+  const img = parseBase64Image(image_base64, mime_type);
+  if (img.error) return res.status(img.status).json({ error: img.error });
+
+  const storeId = req.user.store_id;
+  const [storeRes, productsRes, categoriesRes, suppliersRes, customersRes, storeKeys] = await Promise.all([
+    pool.query(`SELECT currency FROM stores WHERE id = $1`, [storeId]),
+    pool.query(
+      `SELECT p.id, p.name, p.sku, p.barcode, p.price, p.cost, p.stock_quantity, p.unit, p.category_id,
+              c.name AS category_name
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.store_id = $1 AND p.active = true
+       ORDER BY p.name ASC
+       LIMIT 300`,
+      [storeId]
+    ),
+    pool.query(`SELECT id, name FROM categories WHERE store_id = $1 ORDER BY name ASC`, [storeId]),
+    pool.query(`SELECT id, name, phone FROM suppliers WHERE store_id = $1 AND active = true ORDER BY name ASC LIMIT 120`, [
+      storeId,
+    ]),
+    pool.query(`SELECT id, name, phone FROM customers WHERE store_id = $1 AND active = true ORDER BY name ASC LIMIT 120`, [
+      storeId,
+    ]),
+    getStoreVisionKeys(storeId),
+  ]);
+
+  const currency = storeRes.rows[0]?.currency || 'XAF';
+  const products = productsRes.rows;
+  const categories = categoriesRes.rows;
+  const suppliers = suppliersRes.rows;
+  const customers = customersRes.rows;
+
+  const aiResult = await aiPool.aiScanReceiptImage({
+    imageBase64: img.cleanBase64,
+    mimeType: img.detectedMime,
+    catalog: products.map((p) => ({
+      id: p.id,
+      name: p.name,
+      category: p.category_name || 'Uncategorised',
+      unit: p.unit,
+      cost: Number(p.cost),
+      price: Number(p.price),
+    })),
+    categories: categories.map((c) => c.name),
+    suppliers,
+    customers,
+    currency,
+    language: language || 'en',
+    extraGeminiKeys: storeKeys.geminiKey ? [storeKeys.geminiKey] : [],
+    extraGroqKeys: storeKeys.groqKey ? [storeKeys.groqKey] : [],
+  });
+
+  if (!aiResult || !aiResult.receipt) {
+    return res.json({
+      mode: 'manual_fallback',
+      cloud_ai_ready: false,
+      provider: 'Manual Entry (Cloud AI Vision key not configured)',
+      receipt: null,
+    });
+  }
+
+  const raw = aiResult.receipt;
+  const docType = ['supplier_purchase', 'operational_expense', 'mixed', 'customer_credit'].includes(raw.document_type)
+    ? raw.document_type
+    : 'supplier_purchase';
+
+  const vendorName = cleanStr(raw.vendor_name, 120);
+  const vendorPhone = cleanStr(raw.vendor_phone, 40);
+  const matchedSupplier =
+    docType !== 'customer_credit'
+      ? (raw.matched_supplier_id
+          ? suppliers.find((s) => Number(s.id) === Number(raw.matched_supplier_id))
+          : null) || matchPartyByNameOrPhone(vendorName, vendorPhone, suppliers)
+      : null;
+  const matchedCustomer =
+    docType === 'customer_credit'
+      ? (raw.matched_customer_id
+          ? customers.find((c) => Number(c.id) === Number(raw.matched_customer_id))
+          : null) || matchPartyByNameOrPhone(vendorName, vendorPhone, customers)
+      : null;
+
+  const rawLines = Array.isArray(raw.lines) ? raw.lines : [];
+  const enrichedLines = rawLines.map((line, idx) => {
+    const routeTo = ['stock', 'expense', 'ignore'].includes(line.route_to)
+      ? line.route_to
+      : docType === 'operational_expense'
+      ? 'expense'
+      : 'stock';
+    const qty = Math.max(0.01, Math.min(999999, Number(line.quantity) || 1));
+    let lineTotal = clampMoney(line.line_total, 0);
+    let unitCost = clampMoney(line.unit_cost, 0);
+    if (lineTotal <= 0 && unitCost > 0) lineTotal = clampMoney(qty * unitCost, 0);
+    if (unitCost <= 0 && lineTotal > 0 && qty > 0) unitCost = clampMoney(lineTotal / qty, 0);
+
+    const matchedProd =
+      routeTo === 'stock'
+        ? matchCatalogProduct(
+            {
+              matched_product_id: line.matched_product_id,
+              name: line.product_name || line.raw_description,
+              label: line.product_name || line.raw_description,
+            },
+            products
+          )
+        : null;
+
+    const matchedCat =
+      routeTo === 'stock'
+        ? matchedProd?.category_id
+          ? { id: Number(matchedProd.category_id), name: matchedProd.category_name }
+          : matchCategory(line.category_name, categories)
+        : null;
+
+    const suggestedRetail = matchedProd
+      ? Number(matchedProd.price)
+      : clampMoney(line.suggested_retail_price, 0) || (unitCost > 0 ? Math.ceil((unitCost * 1.2) / 25) * 25 : 0);
+
+    return {
+      line_id: `rline-${Date.now()}-${idx}`,
+      route_to: routeTo,
+      raw_description: cleanStr(line.raw_description, 160) || cleanStr(line.product_name, 160) || `Line ${idx + 1}`,
+      product_name: cleanStr(line.product_name, 120) || matchedProd?.name || cleanStr(line.raw_description, 120) || `Item ${idx + 1}`,
+      matched_product_id: matchedProd ? Number(matchedProd.id) : null,
+      matched_product_name: matchedProd ? matchedProd.name : null,
+      current_stock: matchedProd ? Number(matchedProd.stock_quantity) : null,
+      current_cost: matchedProd ? Number(matchedProd.cost) : null,
+      create_if_new: routeTo === 'stock' && !matchedProd,
+      category_id: matchedCat ? Number(matchedCat.id) : null,
+      category_name:
+        matchedCat?.name ||
+        cleanStr(line.category_name, 60) ||
+        (routeTo === 'expense' ? 'General' : categories[0]?.name || 'General'),
+      quantity: qty,
+      unit: cleanStr(line.unit, 20) || matchedProd?.unit || 'pcs',
+      unit_cost: unitCost,
+      line_total: lineTotal,
+      suggested_retail_price: suggestedRetail,
+      notes: cleanStr(line.notes, 180),
+    };
+  });
+
+  const linesSum = enrichedLines.reduce((s, l) => s + (l.route_to !== 'ignore' ? l.line_total : 0), 0);
+  const tax = clampMoney(raw.tax, 0);
+  const discount = clampMoney(raw.discount, 0);
+  const subtotal = clampMoney(raw.subtotal, 0) || clampMoney(linesSum, 0);
+  const totalAmount = clampMoney(raw.total_amount, 0) || clampMoney(Math.max(0, subtotal + tax - discount), 0);
+
+  let paymentStatus = ['paid', 'partial', 'unpaid'].includes(raw.payment_status) ? raw.payment_status : 'paid';
+  let amountPaid = clampMoney(raw.amount_paid, 0);
+  let balanceDue = clampMoney(raw.balance_due, 0);
+
+  if (paymentStatus === 'unpaid') {
+    amountPaid = 0;
+    balanceDue = totalAmount;
+  } else if (paymentStatus === 'partial') {
+    if (balanceDue <= 0 && amountPaid > 0 && amountPaid < totalAmount) {
+      balanceDue = clampMoney(totalAmount - amountPaid, 0);
+    } else if (amountPaid <= 0 && balanceDue > 0 && balanceDue < totalAmount) {
+      amountPaid = clampMoney(totalAmount - balanceDue, 0);
+    }
+    if (balanceDue <= 0) paymentStatus = 'paid';
+  } else {
+    if (balanceDue > 0 && balanceDue < totalAmount) {
+      paymentStatus = 'partial';
+      amountPaid = clampMoney(totalAmount - balanceDue, 0);
+    } else if (balanceDue >= totalAmount && totalAmount > 0) {
+      paymentStatus = 'unpaid';
+      amountPaid = 0;
+      balanceDue = totalAmount;
+    } else {
+      amountPaid = totalAmount;
+      balanceDue = 0;
+    }
+  }
+
+  const receiptDate = isValidIsoDate(raw.receipt_date) ? String(raw.receipt_date).trim() : new Date().toISOString().slice(0, 10);
+  const dueDate = isValidIsoDate(raw.due_date) ? String(raw.due_date).trim() : null;
+  const receiptNumber = cleanStr(raw.receipt_number, 80);
+
+  const fingerprint = computeReceiptFingerprint({
+    vendor_name: matchedSupplier?.name || matchedCustomer?.name || vendorName,
+    receipt_number: receiptNumber,
+    receipt_date: receiptDate,
+    total_amount: totalAmount,
+  });
+
+  let duplicateWarning = null;
+  if (fingerprint) {
+    const dupRes = await pool
+      .query(
+        `SELECT id, vendor_name, receipt_number, total_amount, created_at
+         FROM scanned_receipts
+         WHERE store_id = $1 AND fingerprint = $2
+         ORDER BY created_at DESC LIMIT 1`,
+        [storeId, fingerprint]
+      )
+      .catch(() => ({ rows: [] }));
+    if (dupRes.rows[0]) {
+      duplicateWarning = dupRes.rows[0];
+    }
+  }
+
+  res.json({
+    mode: 'cloud_ai',
+    cloud_ai_ready: true,
+    provider: aiResult.provider,
+    duplicate_warning: duplicateWarning,
+    receipt: {
+      document_type: docType,
+      confidence: Number(Math.max(0.1, Math.min(1, Number(raw.confidence) || 0.85)).toFixed(2)),
+      summary: cleanStr(raw.summary, 280),
+      vendor_name: matchedSupplier?.name || matchedCustomer?.name || vendorName || '',
+      vendor_phone: vendorPhone || matchedSupplier?.phone || matchedCustomer?.phone || null,
+      vendor_address: cleanStr(raw.vendor_address, 200),
+      matched_supplier_id: matchedSupplier ? Number(matchedSupplier.id) : null,
+      matched_customer_id: matchedCustomer ? Number(matchedCustomer.id) : null,
+      receipt_number: receiptNumber,
+      receipt_date: receiptDate,
+      due_date: dueDate,
+      currency: cleanStr(raw.currency, 10) || currency,
+      subtotal,
+      tax,
+      discount,
+      total_amount: totalAmount,
+      amount_paid: amountPaid,
+      balance_due: balanceDue,
+      payment_status: paymentStatus,
+      payment_method: ['cash', 'momo', 'om', 'card', 'credit', 'other'].includes(raw.payment_method)
+        ? raw.payment_method
+        : paymentStatus === 'unpaid'
+        ? 'credit'
+        : 'cash',
+      accounting_notes: Array.isArray(raw.accounting_notes)
+        ? raw.accounting_notes.map((n) => cleanStr(String(n || ''), 200)).filter(Boolean).slice(0, 6)
+        : [],
+      lines: enrichedLines,
+    },
+  });
+});
+
+// POST /api/vision/receipt/commit — Atomically route scanned receipt into Stock, Catalog, POs, Expenses & Dues
+router.post('/receipt/commit', requireAuth, requireManager, async (req, res) => {
+  const body = req.body || {};
+  const storeId = req.user.store_id;
+  const userId = req.user.id;
+
+  const docType = ['supplier_purchase', 'operational_expense', 'mixed', 'customer_credit'].includes(body.document_type)
+    ? body.document_type
+    : 'supplier_purchase';
+  const vendorName = cleanStr(body.vendor_name, 120) || (docType === 'customer_credit' ? 'Credit Customer' : 'Supplier');
+  const vendorPhone = cleanStr(body.vendor_phone, 40);
+  const vendorAddress = cleanStr(body.vendor_address, 200);
+  const receiptNumber = cleanStr(body.receipt_number, 80);
+  const receiptDate = isValidIsoDate(body.receipt_date) ? String(body.receipt_date).trim() : new Date().toISOString().slice(0, 10);
+  const dueDate = isValidIsoDate(body.due_date) ? String(body.due_date).trim() : null;
+  const paymentMethod = ['cash', 'momo', 'om', 'card', 'credit', 'other'].includes(body.payment_method)
+    ? body.payment_method
+    : 'cash';
+  const costUpdateStrategy = body.cost_strategy === 'weighted_average' ? 'weighted_average' : 'latest';
+  const recordStockAsExpense = Boolean(body.record_stock_as_expense);
+  const note = cleanStr(body.note, 300);
+  const imageThumb =
+    typeof body.image_thumbnail === 'string' && body.image_thumbnail.length <= 220 * 1024 && isSafeImageUrl(body.image_thumbnail)
+      ? body.image_thumbnail
+      : null;
+
+  const lines = Array.isArray(body.lines) ? body.lines.slice(0, 200) : [];
+  const tax = clampMoney(body.tax, 0);
+  const discount = clampMoney(body.discount, 0);
+  const totalAmount = clampMoney(body.total_amount, 0);
+  const rawPaid = clampMoney(body.amount_paid, 0);
+  let paymentStatus = ['paid', 'partial', 'unpaid'].includes(body.payment_status) ? body.payment_status : 'paid';
+  let amountPaid = rawPaid;
+  let balanceDue = clampMoney(body.balance_due, 0);
+
+  if (paymentStatus === 'paid') {
+    amountPaid = totalAmount;
+    balanceDue = 0;
+  } else if (paymentStatus === 'unpaid') {
+    amountPaid = 0;
+    balanceDue = totalAmount;
+  } else {
+    amountPaid = Math.min(rawPaid, totalAmount);
+    balanceDue = clampMoney(Math.max(0, totalAmount - amountPaid), 0);
+    if (balanceDue <= 0) paymentStatus = 'paid';
+    else if (amountPaid <= 0) paymentStatus = 'unpaid';
+  }
+
+  if (totalAmount <= 0 && lines.length === 0) {
+    return res.status(400).json({ error: 'Receipt must have a positive total or at least one line item' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // 1. Resolve or auto-create Supplier / Customer
+    let supplierId = parsePositiveInt(body.matched_supplier_id);
+    let customerId = parsePositiveInt(body.matched_customer_id);
+    let supplierCreated = false;
+    let customerCreated = false;
+
+    if (docType === 'customer_credit') {
+      if (customerId) {
+        const chk = await client.query(`SELECT id FROM customers WHERE id = $1 AND store_id = $2`, [customerId, storeId]);
+        if (!chk.rows[0]) customerId = null;
+      }
+      if (!customerId && vendorName) {
+        if (vendorPhone) {
+          const byPhone = await client.query(`SELECT id FROM customers WHERE store_id = $1 AND phone = $2 LIMIT 1`, [
+            storeId,
+            vendorPhone,
+          ]);
+          customerId = byPhone.rows[0]?.id || null;
+        }
+        if (!customerId) {
+          const insC = await client.query(
+            `INSERT INTO customers (store_id, name, phone, notes) VALUES ($1, $2, $3, $4) RETURNING id`,
+            [storeId, vendorName, vendorPhone, 'Created via Smart Receipt Scanner']
+          );
+          customerId = insC.rows[0].id;
+          customerCreated = true;
+        }
+      }
+    } else {
+      if (supplierId) {
+        const chk = await client.query(`SELECT id FROM suppliers WHERE id = $1 AND store_id = $2`, [supplierId, storeId]);
+        if (!chk.rows[0]) supplierId = null;
+      }
+      if (!supplierId && vendorName && (docType === 'supplier_purchase' || docType === 'mixed' || balanceDue > 0)) {
+        const existingSup = await client.query(
+          `SELECT id FROM suppliers WHERE store_id = $1 AND lower(name) = lower($2) LIMIT 1`,
+          [storeId, vendorName]
+        );
+        if (existingSup.rows[0]) {
+          supplierId = existingSup.rows[0].id;
+        } else {
+          const insS = await client.query(
+            `INSERT INTO suppliers (store_id, name, phone, address, notes)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (store_id, lower(name)) DO NOTHING
+             RETURNING id`,
+            [storeId, vendorName, vendorPhone, vendorAddress, 'Created via Smart Receipt Scanner']
+          );
+          if (insS.rows[0]) {
+            supplierId = insS.rows[0].id;
+            supplierCreated = true;
+          } else {
+            const selS = await client.query(
+              `SELECT id FROM suppliers WHERE store_id = $1 AND lower(name) = lower($2) LIMIT 1`,
+              [storeId, vendorName]
+            );
+            supplierId = selS.rows[0]?.id || null;
+          }
+        }
+      }
+    }
+
+    // Category lookup cache
+    const existingCats = await client.query(`SELECT id, name FROM categories WHERE store_id = $1`, [storeId]);
+    const catByLower = new Map(existingCats.rows.map((c) => [c.name.toLowerCase(), Number(c.id)]));
+
+    async function ensureCategory(categoryId, categoryName) {
+      if (categoryId) {
+        const parsedId = parsePositiveInt(categoryId);
+        if (parsedId) {
+          const check = await client.query(`SELECT id FROM categories WHERE id = $1 AND store_id = $2`, [parsedId, storeId]);
+          if (check.rows[0]) return parsedId;
+        }
+      }
+      const cleanName = cleanStr(categoryName, 60);
+      if (!cleanName) return null;
+      const lower = cleanName.toLowerCase();
+      if (catByLower.has(lower)) return catByLower.get(lower);
+      const ins = await client.query(
+        `INSERT INTO categories (store_id, name) VALUES ($1, $2)
+         ON CONFLICT (store_id, lower(name)) DO NOTHING
+         RETURNING id`,
+        [storeId, cleanName]
+      );
+      let id = ins.rows[0]?.id;
+      if (!id) {
+        const sel = await client.query(`SELECT id FROM categories WHERE store_id = $1 AND lower(name) = lower($2)`, [
+          storeId,
+          cleanName,
+        ]);
+        id = sel.rows[0]?.id;
+      }
+      if (id) catByLower.set(lower, Number(id));
+      return id ? Number(id) : null;
+    }
+
+    // 2. Route STOCK lines (restock existing or create new + record received Purchase Order)
+    const stockLines = lines.filter((l) => l && l.route_to === 'stock' && docType !== 'customer_credit');
+    const expenseLines = lines.filter((l) => l && l.route_to === 'expense');
+
+    let productsRestocked = 0;
+    let productsCreated = 0;
+    let totalUnitsAdded = 0;
+    let stockCostTotal = 0;
+    const poItemsToInsert = [];
+
+    for (const line of stockLines) {
+      const qty = Math.max(0, Math.min(999999, Number(line.quantity) || 0));
+      if (qty <= 0) continue;
+      const lineTotal = clampMoney(line.line_total, 0);
+      const unitCost = clampMoney(line.unit_cost, 0) || (lineTotal > 0 ? clampMoney(lineTotal / qty, 0) : 0);
+      const effectiveLineTotal = lineTotal > 0 ? lineTotal : clampMoney(qty * unitCost, 0);
+      stockCostTotal += effectiveLineTotal;
+
+      const resolvedCatId = await ensureCategory(line.category_id, line.category_name);
+      const matchedProdId = parsePositiveInt(line.matched_product_id);
+
+      if (matchedProdId) {
+        const prodRes = await client.query(
+          `SELECT id, name, stock_quantity, cost, price, supplier_id FROM products WHERE id = $1 AND store_id = $2 FOR UPDATE`,
+          [matchedProdId, storeId]
+        );
+        const prod = prodRes.rows[0];
+        if (prod) {
+          const oldQty = Math.max(0, Number(prod.stock_quantity) || 0);
+          const oldCost = Math.max(0, Number(prod.cost) || 0);
+          let nextCost = oldCost;
+          if (unitCost > 0) {
+            nextCost =
+              costUpdateStrategy === 'weighted_average' && oldQty > 0 && oldCost > 0
+                ? Math.round(((oldQty * oldCost + qty * unitCost) / (oldQty + qty)) * 100) / 100
+                : unitCost;
+          }
+          await client.query(
+            `UPDATE products SET
+               cost = $1,
+               supplier_id = COALESCE($2, supplier_id),
+               supplier = COALESCE($3, supplier),
+               category_id = COALESCE(category_id, $4),
+               updated_at = now()
+             WHERE id = $5 AND store_id = $6`,
+            [nextCost, supplierId, vendorName, resolvedCatId, prod.id, storeId]
+          );
+
+          await applyStockMovement(client, {
+            productId: prod.id,
+            storeId,
+            type: 'restock',
+            quantity: qty,
+            note: `Receipt ${receiptNumber || receiptDate} (${vendorName})`,
+            userId,
+          });
+
+          productsRestocked++;
+          totalUnitsAdded += qty;
+          poItemsToInsert.push({
+            product_id: prod.id,
+            product_name: prod.name,
+            quantity: qty,
+            unit_cost: unitCost,
+          });
+          continue;
+        }
+      }
+
+      if (line.create_if_new !== false) {
+        const prodName = cleanStr(line.product_name, 120) || cleanStr(line.raw_description, 120);
+        if (!prodName) continue;
+        const unit = cleanStr(line.unit, 20) || 'pcs';
+        const retailPrice =
+          clampMoney(line.suggested_retail_price, 0) || (unitCost > 0 ? Math.ceil((unitCost * 1.2) / 25) * 25 : 0);
+        const localId = crypto.randomUUID();
+        const insP = await client.query(
+          `INSERT INTO products
+             (local_id, store_id, name, category_id, price, min_price, cost, stock_quantity, unit, supplier, supplier_id)
+           VALUES ($1,$2,$3,$4,$5,$5,$6,0,$7,$8,$9)
+           RETURNING id, name`,
+          [localId, storeId, prodName, resolvedCatId, retailPrice, unitCost, unit, vendorName, supplierId]
+        );
+        const createdProd = insP.rows[0];
+        await applyStockMovement(client, {
+          productId: createdProd.id,
+          storeId,
+          type: 'initial',
+          quantity: qty,
+          note: `New from receipt ${receiptNumber || receiptDate} (${vendorName})`,
+          userId,
+        });
+        productsCreated++;
+        totalUnitsAdded += qty;
+        poItemsToInsert.push({
+          product_id: createdProd.id,
+          product_name: createdProd.name,
+          quantity: qty,
+          unit_cost: unitCost,
+        });
+      }
+    }
+
+    // Create a received Purchase Order record if any stock items arrived
+    let purchaseOrderId = null;
+    if (poItemsToInsert.length > 0) {
+      const poRef = receiptNumber || `RCP-${receiptDate.replace(/-/g, '')}-${Math.floor(100 + Math.random() * 900)}`;
+      const poIns = await client.query(
+        `INSERT INTO purchase_orders (store_id, supplier_id, reference, status, note, expected_total, created_by, received_at)
+         VALUES ($1, $2, $3, 'received', $4, $5, $6, now())
+         RETURNING id`,
+        [
+          storeId,
+          supplierId,
+          poRef,
+          note || `Auto-created from scanned receipt (${vendorName})`,
+          clampMoney(stockCostTotal || totalAmount, 0),
+          userId,
+        ]
+      );
+      purchaseOrderId = poIns.rows[0].id;
+      for (const poi of poItemsToInsert) {
+        await client.query(
+          `INSERT INTO purchase_order_items (purchase_order_id, product_id, product_name, quantity_ordered, quantity_received, unit_cost)
+           VALUES ($1, $2, $3, $4, $4, $5)`,
+          [purchaseOrderId, poi.product_id, poi.product_name, poi.quantity, poi.unit_cost]
+        );
+      }
+    }
+
+    // 3. Route ACCOUNTING / EXPENSE lines
+    let expensesCreated = 0;
+    let expensesTotal = 0;
+
+    for (const expLine of expenseLines) {
+      const amt = clampMoney(expLine.line_total || (Number(expLine.quantity) || 1) * (Number(expLine.unit_cost) || 0), 0);
+      if (amt <= 0) continue;
+      const expCat = cleanStr(expLine.category_name, 60) || 'General';
+      const expDesc = `${cleanStr(expLine.product_name || expLine.raw_description, 180) || expCat} — ${vendorName}${
+        receiptNumber ? ` (#${receiptNumber})` : ''
+      }`.slice(0, 300);
+
+      await client.query(
+        `INSERT INTO expenses (local_id, store_id, category, amount, description, seller_id, created_at, synced_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, now())`,
+        [crypto.randomUUID(), storeId, expCat, amt, expDesc, userId, `${receiptDate}T12:00:00Z`]
+      );
+      expensesCreated++;
+      expensesTotal += amt;
+    }
+
+    // If operational_expense receipt had no separate lines, log the total as one expense
+    if (docType === 'operational_expense' && expensesCreated === 0 && totalAmount > 0) {
+      const expDesc = `${vendorName}${receiptNumber ? ` (#${receiptNumber})` : ''}${note ? ` — ${note}` : ''}`.slice(0, 300);
+      await client.query(
+        `INSERT INTO expenses (local_id, store_id, category, amount, description, seller_id, created_at, synced_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, now())`,
+        [crypto.randomUUID(), storeId, cleanStr(body.expense_category, 60) || 'Operational', totalAmount, expDesc, userId, `${receiptDate}T12:00:00Z`]
+      );
+      expensesCreated++;
+      expensesTotal += totalAmount;
+    }
+
+    // Optional cash-basis expense mirror for stock purchases (off by default to avoid COGS double-counting)
+    if (recordStockAsExpense && stockCostTotal > 0) {
+      const cashStockOutlay = Math.min(stockCostTotal, amountPaid > 0 ? amountPaid : stockCostTotal);
+      if (cashStockOutlay > 0) {
+        await client.query(
+          `INSERT INTO expenses (local_id, store_id, category, amount, description, seller_id, created_at, synced_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, now())`,
+          [
+            crypto.randomUUID(),
+            storeId,
+            'Stock Purchase',
+            cashStockOutlay,
+            `Stock purchase: ${vendorName}${receiptNumber ? ` (#${receiptNumber})` : ''}`.slice(0, 300),
+            userId,
+            `${receiptDate}T12:00:00Z`,
+          ]
+        );
+        expensesCreated++;
+        expensesTotal += cashStockOutlay;
+      }
+    }
+
+    // 4. Route DUES / PAYABLES or CUSTOMER RECEIVABLES when balance_due > 0
+    let dueId = null;
+    if (balanceDue > 0) {
+      const dueType = docType === 'customer_credit' ? 'receivable' : 'payable';
+      const dueStatus = amountPaid > 0 ? 'partial' : 'unpaid';
+      const dueIns = await client.query(
+        `INSERT INTO dues
+           (local_id, store_id, due_type, party_name, party_phone, supplier_id, customer_id,
+            purchase_order_id, reference, total_amount, amount_paid, balance_due, status,
+            due_date, note, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+         RETURNING id`,
+        [
+          crypto.randomUUID(),
+          storeId,
+          dueType,
+          vendorName,
+          vendorPhone,
+          supplierId,
+          customerId,
+          purchaseOrderId,
+          receiptNumber || `RCP-${receiptDate}`,
+          totalAmount,
+          amountPaid,
+          balanceDue,
+          dueStatus,
+          dueDate,
+          note || `Auto-logged from scanned ${docType.replace('_', ' ')}`,
+          userId,
+        ]
+      );
+      dueId = dueIns.rows[0].id;
+
+      // Record initial deposit in due_payments for a complete audit trail
+      if (amountPaid > 0) {
+        await client.query(
+          `INSERT INTO due_payments (store_id, due_id, amount, payment_method, reference, note, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [storeId, dueId, amountPaid, paymentMethod, receiptNumber, 'Initial payment on receipt', userId]
+        );
+      }
+    }
+
+    // 5. Archive the scanned receipt + fingerprint for duplicate prevention & history
+    const fingerprint = computeReceiptFingerprint({
+      vendor_name: vendorName,
+      receipt_number: receiptNumber,
+      receipt_date: receiptDate,
+      total_amount: totalAmount,
+    });
+
+    const appliedSummary = {
+      products_restocked: productsRestocked,
+      products_created: productsCreated,
+      total_units_added: totalUnitsAdded,
+      stock_cost_total: clampMoney(stockCostTotal, 0),
+      purchase_order_id: purchaseOrderId,
+      expenses_created: expensesCreated,
+      expenses_total: clampMoney(expensesTotal, 0),
+      due_id: dueId,
+      due_type: dueId ? (docType === 'customer_credit' ? 'receivable' : 'payable') : null,
+      balance_due: balanceDue,
+      supplier_created: supplierCreated,
+      customer_created: customerCreated,
+    };
+
+    const scanIns = await client.query(
+      `INSERT INTO scanned_receipts
+         (store_id, document_type, supplier_id, customer_id, vendor_name, vendor_phone,
+          receipt_number, receipt_date, fingerprint, currency, subtotal, tax, discount,
+          total_amount, amount_paid, balance_due, payment_status, payment_method,
+          purchase_order_id, due_id, image_thumbnail, extracted_payload, applied_summary, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22::jsonb,$23::jsonb,$24)
+       RETURNING id, created_at`,
+      [
+        storeId,
+        docType,
+        supplierId,
+        customerId,
+        vendorName,
+        vendorPhone,
+        receiptNumber,
+        receiptDate,
+        fingerprint,
+        cleanStr(body.currency, 10) || 'XAF',
+        clampMoney(body.subtotal, totalAmount),
+        tax,
+        discount,
+        totalAmount,
+        amountPaid,
+        balanceDue,
+        paymentStatus,
+        paymentMethod,
+        purchaseOrderId,
+        dueId,
+        imageThumb,
+        JSON.stringify({ lines }),
+        JSON.stringify(appliedSummary),
+        userId,
+      ]
+    );
+
+    await client.query(
+      `INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, $3, $4)`,
+      [
+        storeId,
+        userId,
+        'receipt_scanned_and_applied',
+        JSON.stringify({
+          scanned_receipt_id: scanIns.rows[0].id,
+          document_type: docType,
+          vendor_name: vendorName,
+          total_amount: totalAmount,
+          ...appliedSummary,
+        }),
+      ]
+    );
+
+    await client.query('COMMIT');
+    res.status(201).json({
+      ok: true,
+      scanned_receipt_id: scanIns.rows[0].id,
+      created_at: scanIns.rows[0].created_at,
+      summary: appliedSummary,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('[vision] Receipt commit failed:', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Failed to apply scanned receipt' });
+  } finally {
+    client.release();
+  }
+});
+
+// GET /api/vision/receipts — Scanned receipt history archive
+router.get('/receipts', requireAuth, requireManager, async (req, res) => {
+  const storeId = req.user.store_id;
+  const limit = Math.max(1, Math.min(Number(req.query.limit) || 40, 100));
+  try {
+    const { rows } = await pool.query(
+      `SELECT r.id, r.document_type, r.vendor_name, r.vendor_phone, r.receipt_number, r.receipt_date,
+              r.currency, r.total_amount, r.amount_paid, r.balance_due, r.payment_status, r.payment_method,
+              r.purchase_order_id, r.due_id, r.image_thumbnail, r.applied_summary, r.created_at,
+              u.name AS created_by_name
+       FROM scanned_receipts r
+       LEFT JOIN users u ON u.id = r.created_by
+       WHERE r.store_id = $1
+       ORDER BY r.created_at DESC
+       LIMIT $2`,
+      [storeId, limit]
+    );
+    res.json({ receipts: rows });
+  } catch (err) {
+    if (err?.code === '42P01') return res.json({ receipts: [] });
+    throw err;
   }
 });
 

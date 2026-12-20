@@ -686,6 +686,320 @@ Perform a precision visual product audit: recognize every brand/SKU, count every
   }
 
   /**
+   * Internal helper: build prioritized Gemini & Groq candidate key lists (store keys first, then env keys).
+   */
+  _buildVisionCandidates(extraGeminiKeys = [], extraGroqKeys = []) {
+    const storeGemini = (Array.isArray(extraGeminiKeys) ? extraGeminiKeys : [])
+      .map((k) => String(k || '').trim())
+      .filter(Boolean)
+      .map((key, i) => ({
+        key,
+        provider: 'gemini',
+        index: `Store-${i + 1}`,
+        masked: `${key.slice(0, 8)}...${key.slice(-4)}`,
+        ephemeral: true,
+        cooldownUntil: 0,
+        failures: 0,
+        lastUsed: 0,
+      }));
+
+    const storeGroq = (Array.isArray(extraGroqKeys) ? extraGroqKeys : [])
+      .map((k) => String(k || '').trim())
+      .filter(Boolean)
+      .map((key, i) => ({
+        key,
+        provider: 'groq',
+        index: `Store-${i + 1}`,
+        masked: `${key.slice(0, 7)}...${key.slice(-4)}`,
+        ephemeral: true,
+        cooldownUntil: 0,
+        failures: 0,
+        lastUsed: 0,
+      }));
+
+    return {
+      geminiCandidates: [
+        ...storeGemini,
+        ...[...this.geminiState].sort((a, b) => a.cooldownUntil - b.cooldownUntil),
+      ],
+      groqCandidates: [
+        ...storeGroq,
+        ...[...this.groqState].sort((a, b) => a.cooldownUntil - b.cooldownUntil),
+      ],
+    };
+  }
+
+  /**
+   * Shared multimodal JSON vision runner cascading Gemini -> Groq with failover.
+   */
+  async _runVisionJson({
+    systemPrompt,
+    prompt,
+    imageBase64,
+    mimeType = 'image/jpeg',
+    temperature = 0.1,
+    maxTokens = 2048,
+    extraGeminiKeys = [],
+    extraGroqKeys = [],
+  }) {
+    const { geminiCandidates, groqCandidates } = this._buildVisionCandidates(extraGeminiKeys, extraGroqKeys);
+    if (geminiCandidates.length === 0 && groqCandidates.length === 0) return null;
+
+    // Tier 1: Google Gemini Vision
+    for (const keyState of geminiCandidates) {
+      try {
+        const text = await this._callGeminiVision(keyState, {
+          systemPrompt,
+          prompt,
+          imageBase64,
+          mimeType,
+          temperature,
+          maxTokens,
+        });
+        if (!keyState.ephemeral) this._recordSuccess(keyState);
+        this.stats.geminiSuccess += 1;
+        this.stats.totalRequests += 1;
+
+        const parsed = this._parseJsonText(text);
+        return {
+          parsed,
+          provider: `Gemini Vision (${this.geminiVisionModel}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
+        };
+      } catch (err) {
+        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit);
+        else console.warn(`[ai-fallback] Store Gemini vision key failed: ${err?.message || err}`);
+      }
+    }
+
+    // Tier 2: Groq Vision (Llama 4 Scout)
+    for (const keyState of groqCandidates) {
+      try {
+        const text = await this._callGroqVision(keyState, {
+          systemPrompt,
+          prompt,
+          imageBase64,
+          mimeType,
+          temperature,
+          maxTokens,
+        });
+        if (!keyState.ephemeral) this._recordSuccess(keyState);
+        this.stats.groqSuccess += 1;
+        this.stats.totalRequests += 1;
+
+        const parsed = this._parseJsonText(text);
+        return {
+          parsed,
+          provider: `Groq Vision (${this.groqVisionModel}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
+        };
+      } catch (err) {
+        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit);
+        else console.warn(`[ai-fallback] Store Groq vision key failed: ${err?.message || err}`);
+      }
+    }
+
+    this.stats.localFallback += 1;
+    return null;
+  }
+
+  /**
+   * ULTRA-FAST CAMERA PRODUCT DIGITALIZER:
+   * Point an article at the camera -> instantly captures clean product name, brand,
+   * size/volume, category, barcode, SKU, wholesale/retail packaging hints, price tag OCR,
+   * count in frame, tight crop bbox, and catalog duplicate match.
+   */
+  async aiDigitizeProductImage({
+    imageBase64,
+    mimeType = 'image/jpeg',
+    catalog = [],
+    categories = [],
+    currency = 'XAF',
+    language = 'en',
+    barcodeHint = null,
+    extraGeminiKeys = [],
+    extraGroqKeys = [],
+  }) {
+    const langName = language === 'fr' ? 'French' : 'English';
+    const systemPrompt = `You are MAGIDA Instant Product Digitalizer — an ultra-fast, precision retail & wholesale cataloguing AI for supermarkets, groceries, pharmacies, and depots (especially West/Central Africa & international FMCG brands).
+
+YOUR MISSION:
+The seller is pointing a camera at a product (or small stack/pack of the same product) to instantly add or match it in their POS catalog.
+1. READ ALL PACKAGING TEXT via OCR: exact Brand, Product Name, Flavor/Variant, Net Weight/Volume/Size (e.g. "Mayonnaise Délice 500g", "Eau en sachet Sahel 50cl", "Lait Nido 400g", "Savon Azur 200g").
+2. Keep the "name" concise, clear, and customer-ready for receipts (Brand + Product + Size, written naturally in ${langName} unless brand text is in another language).
+3. Detect "brand", "size_label" (e.g. "500g", "1.5L", "Pack x12"), and normalized "unit" (one of: "pcs", "btl", "can", "pack", "box", "carton", "sachet", "jar", "kg", "g", "L", "pair").
+4. Detect "packaging_type": "retail_unit" | "multi_pack" | "wholesale_carton" | "bulk", plus "units_per_pack" (e.g. 12 or 24 if a pack/carton label says x12/x24, otherwise 1).
+5. Categorize into the best matching existing Store Category whenever possible; otherwise propose a clean, reusable retail category name in ${langName}.
+6. Read any visible barcode digits (EAN-13 / UPC / Code128) into "barcode" (or keep barcode_hint if provided). Suggest a clean short "sku_suggestion" (6-14 uppercase alphanumeric chars, e.g. "DEL-MAY-500G").
+7. Check if a printed PRICE STICKER or SHELF PRICE TAG is visible in the photo: if yes, read the exact number into "visible_price_tag" (in ${currency}); otherwise set "visible_price_tag" to null. Never hallucinate fake prices.
+8. Count how many identical visible units of this hero article appear in the frame ("detected_count", integer >= 1).
+9. Match against the provided Store Catalog if this exact item already exists (set "matched_product_id" to its integer id, else null).
+10. Return a tight normalized bounding box "bbox": { "x", "y", "w", "h" } (0..1) around the main product so the app can crop a clean product thumbnail photo.
+11. Return 2-5 bilingual search "tags" and a brief 1-line "description" in ${langName}.
+12. Respond with STRICT JSON ONLY:
+{
+  "name": "Mayonnaise Délice 500g",
+  "brand": "Délice",
+  "size_label": "500g",
+  "unit": "jar",
+  "packaging_type": "retail_unit",
+  "units_per_pack": 1,
+  "category_name": "Mayonnaise",
+  "barcode": null,
+  "sku_suggestion": "DEL-MAY-500G",
+  "description": "Jar of fine creamy mayonnaise (500g).",
+  "visible_price_tag": null,
+  "suggested_low_stock_threshold": 5,
+  "detected_count": 1,
+  "matched_product_id": null,
+  "confidence": 0.94,
+  "tags": ["mayonnaise", "delice", "condiment", "500g"],
+  "bbox": { "x": 0.15, "y": 0.1, "w": 0.7, "h": 0.8 },
+  "notes": "Short OCR or packaging note"
+}`;
+
+    const prompt = `Currency: ${currency}
+Barcode detected by camera scanner: ${barcodeHint || 'none'}
+Existing Store Categories: ${JSON.stringify(categories.slice(0, 60))}
+Existing Store Catalog (id, name, category, unit, barcode): ${JSON.stringify(catalog.slice(0, 180))}
+Digitize the main retail/wholesale article in this image now.`;
+
+    const res = await this._runVisionJson({
+      systemPrompt,
+      prompt,
+      imageBase64,
+      mimeType,
+      temperature: 0.1,
+      maxTokens: 1100,
+      extraGeminiKeys,
+      extraGroqKeys,
+    });
+    if (!res) return null;
+    return {
+      product: res.parsed,
+      provider: res.provider,
+    };
+  }
+
+  /**
+   * SMART RECEIPT & SUPPLIER INVOICE SCANNER:
+   * Reads printed or handwritten wholesale receipts, delivery notes, operational expense bills,
+   * and credit slips — extracting vendor, totals, payment/due balance, and routing every line
+   * automatically to Stock (Restock / New Product), Operational Expenses, or Dues.
+   */
+  async aiScanReceiptImage({
+    imageBase64,
+    mimeType = 'image/jpeg',
+    catalog = [],
+    categories = [],
+    suppliers = [],
+    customers = [],
+    currency = 'XAF',
+    language = 'en',
+    extraGeminiKeys = [],
+    extraGroqKeys = [],
+  }) {
+    const langName = language === 'fr' ? 'French' : 'English';
+    const systemPrompt = `You are MAGIDA Smart Receipt & Accounting AI — an expert retail accountant and inventory intake specialist for wholesale & retail shops (fluent in French & English printed and handwritten receipts, invoices, bons de livraison, factures, and credit notes).
+
+YOUR MISSION:
+Analyze this receipt/invoice image and extract EVERY financial and inventory detail so MAGIDA can automatically route everything to the right modules (Stock, New Products, Purchase Orders, Operational Expenses, and Supplier/Customer Dues).
+
+CLASSIFICATION RULES:
+1. Determine "document_type":
+   - "supplier_purchase": Merchandise / stock bought from a wholesaler or supplier for resale.
+   - "operational_expense": Non-resale business expenses ONLY (electricity/ENEO, water/CDE, rent, transport/taxi/moto, fuel/generator, packaging bags, cleaning supplies, repairs, airtime/internet, staff food).
+   - "mixed": Contains BOTH merchandise for resale AND operational charges (e.g. wholesale food items + "Transport / Livraison / Manutention / Sachets" on the same receipt).
+   - "customer_credit": A credit slip / "Bon / Dette Client" where a CUSTOMER bought goods from the store on credit and owes money to the store.
+2. Read header & payment details accurately:
+   - "vendor_name", "vendor_phone", "vendor_address" (supplier name, or customer name if customer_credit). Match against Existing Suppliers (or Existing Customers) if clearly the same entity.
+   - "receipt_number" (invoice/facture/bon number if visible), "receipt_date" (YYYY-MM-DD if visible, else null).
+   - "currency" (default "${currency}").
+   - "subtotal", "tax", "discount", "total_amount".
+   - Payment detection — VERY IMPORTANT: look carefully for words like "Avance", "Payé", "Versé", "Acompte", "Reste à payer", "Solde", "Crédit", "Non payé", "Balance due", "Paid", "Due date / Échéance":
+     * If explicitly unpaid / credit / reste = total -> payment_status="unpaid", amount_paid=0, balance_due=total_amount.
+     * If partial payment / avance / acompte shown -> payment_status="partial", amount_paid=<paid>, balance_due=<remaining>.
+     * If fully paid / acquitté / cash receipt with no remaining balance -> payment_status="paid", amount_paid=total_amount, balance_due=0.
+   - "payment_method": "cash" | "momo" | "om" | "card" | "credit" | "other".
+   - "due_date": YYYY-MM-DD if an échéance/due date is written, else null.
+3. Extract EVERY line item accurately in "lines":
+   - For each line, decide smart "route_to":
+     * "stock": merchandise to add to store inventory (food, drinks, cosmetics, wholesale cartons, goods for resale).
+     * "expense": operational cost (transport, delivery, loading, bags, fuel, electricity, rent, fees, repairs).
+   - For "stock" lines:
+     * Match against Existing Store Catalog ("matched_product_id") if clearly the same item; otherwise null.
+     * Clean "product_name" (expand messy abbreviations cleanly, e.g. "Mayon. Delice 500g" -> "Mayonnaise Délice 500g").
+     * Assign "category_name" from Existing Store Categories if fitting, else a clean retail category in ${langName}.
+     * Extract numeric "quantity", "unit" ("pcs", "carton", "pack", "sachet", "btl", "kg", "L", "box"), "unit_cost", and "line_total". Verify quantity * unit_cost ≈ line_total! If only line_total and quantity are printed, compute unit_cost = line_total / quantity.
+     * Provide "suggested_retail_price": for unmatched new items, suggest a practical retail price (~20% markup rounded cleanly to nearest 25/50 in ${currency}) ONLY if unit_cost > 0; for matched products keep existing retail price or 0.
+   - For "expense" lines:
+     * Set "category_name" to a crisp expense category (e.g. "Transport", "Utilities", "Packaging", "Fuel", "Rent", "Maintenance", "Supplies", "General").
+     * Set quantity=1, unit="pcs", unit_cost=line_total, line_total=<amount>.
+4. Provide "summary" (1 concise sentence in ${langName}) and "accounting_notes" (1-4 short bullet insights in ${langName}, e.g. math reconciliation check, partial due detection, transport fee split).
+5. NEVER invent items that aren't on the receipt. If text is partially illegible, extract what is readable and lower "confidence".
+6. Respond with STRICT JSON ONLY:
+{
+  "document_type": "supplier_purchase",
+  "confidence": 0.92,
+  "summary": "Brief summary in ${langName}",
+  "vendor_name": "Ets Kamga Distribution",
+  "vendor_phone": "677001122",
+  "vendor_address": null,
+  "matched_supplier_id": null,
+  "matched_customer_id": null,
+  "receipt_number": "FAC-2026-041",
+  "receipt_date": "2026-12-20",
+  "currency": "${currency}",
+  "subtotal": 45000,
+  "tax": 0,
+  "discount": 0,
+  "total_amount": 45000,
+  "amount_paid": 30000,
+  "balance_due": 15000,
+  "payment_status": "partial",
+  "payment_method": "cash",
+  "due_date": null,
+  "accounting_notes": ["..."],
+  "lines": [
+    {
+      "route_to": "stock",
+      "raw_description": "Carton Mayonnaise Delice",
+      "product_name": "Mayonnaise Délice",
+      "matched_product_id": null,
+      "category_name": "Mayonnaise",
+      "quantity": 10,
+      "unit": "pcs",
+      "unit_cost": 1000,
+      "line_total": 10000,
+      "suggested_retail_price": 1200,
+      "notes": null
+    }
+  ]
+}`;
+
+    const prompt = `Store Currency: ${currency}
+Existing Suppliers (id, name, phone): ${JSON.stringify(suppliers.slice(0, 60))}
+Existing Customers (id, name, phone): ${JSON.stringify(customers.slice(0, 60))}
+Existing Categories: ${JSON.stringify(categories.slice(0, 60))}
+Existing Store Catalog (id, name, category, unit, cost, price): ${JSON.stringify(catalog.slice(0, 180))}
+Extract all receipt/invoice details and route every line item smartly.`;
+
+    const res = await this._runVisionJson({
+      systemPrompt,
+      prompt,
+      imageBase64,
+      mimeType,
+      temperature: 0.05,
+      maxTokens: 3200,
+      extraGeminiKeys,
+      extraGroqKeys,
+    });
+    if (!res) return null;
+    return {
+      receipt: res.parsed,
+      provider: res.provider,
+    };
+  }
+
+  /**
    * Generates a concise executive outlook narrative strictly grounded in computed forecast metrics.
    */
   async aiGenerateForecastOutlook({ predictionSummary, language = 'en' }) {

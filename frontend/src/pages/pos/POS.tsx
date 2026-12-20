@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   Search, Plus, Minus, Trash2, ShoppingCart, X, PackageX, ScanLine,
-  Percent, CircleAlert, Loader2, Camera, Pencil, ArrowUp, ArrowDown, ChevronRight, Check, FileText, QrCode,
+  Percent, CircleAlert, Loader2, Camera, Pencil, ArrowUp, ArrowDown, ChevronRight, Check, FileText, QrCode, Sparkles,
 } from 'lucide-react';
 import {
   db, getJsonMeta, setJsonMeta, getDeviceId, nextReceiptNumber, nextProformaNumber, META,
@@ -18,6 +18,7 @@ import { SkeletonTiles } from '../../components/ui/Skeleton';
 import { ProductImage } from '../../components/ui/ProductImage';
 import { EmptyState } from '../../components/ui/Surface';
 import { BarcodeScanner, scannerSupported } from '../../components/BarcodeScanner';
+import { ProductDigitalizer } from '../../components/ProductDigitalizer';
 import { proformaValidUntil, type ReceiptData } from '../../lib/receipt';
 import { MoMoQRCode } from '../../components/MoMoQRCode';
 import { trackEvent } from '../../lib/telemetry';
@@ -103,6 +104,7 @@ export default function POS() {
   const [notice, setNotice] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [digitizing, setDigitizing] = useState(false);
   const [priceEdit, setPriceEdit] = useState<PriceEdit | null>(null);
   const [maxDiscountPercent, setMaxDiscountPercent] = useState(user?.max_discount_percent ?? 0);
   const [qrModal, setQrModal] = useState<'momo' | 'om' | null>(null);
@@ -1007,6 +1009,15 @@ export default function POS() {
                 <Camera size={20} />
               </button>
             )}
+            <button
+              onClick={() => setDigitizing(true)}
+              className="shrink-0 w-12 h-12 rounded-2xl bg-emerald-600 text-white shadow-sm
+                         flex items-center justify-center transition active:scale-95 hover:bg-emerald-700"
+              title={t('digitalizer.posQuickBtn')}
+              aria-label={t('digitalizer.posQuickBtn')}
+            >
+              <Sparkles size={19} />
+            </button>
           </div>
 
           {(categories || []).length > 0 && (
@@ -1121,7 +1132,7 @@ export default function POS() {
         <button
           onClick={() => setCartOpen(true)}
           className="md:hidden fixed bottom-safe left-3 right-3 z-30 glass-royal rounded-2xl
-                     px-3.5 min-h-[60px] flex items-center justify-between gap-3
+                     px-3.5 min-h-[58px] flex items-center justify-between gap-3
                      transition active:scale-[0.99] animate-pop-in"
         >
           <span className="flex items-center gap-2.5 font-semibold text-sm min-w-0">
@@ -1156,6 +1167,36 @@ export default function POS() {
       )}
 
       {scanning && <BarcodeScanner onDetected={handleScan} onClose={() => setScanning(false)} />}
+
+      {digitizing && (
+        <ProductDigitalizer
+          fromPos
+          onClose={() => setDigitizing(false)}
+          onSaved={(savedProducts, intent) => {
+            if (intent === 'add_to_cart' && Array.isArray(savedProducts) && savedProducts[0]) {
+              const p = savedProducts[0];
+              addToCart({
+                id: Number(p.id),
+                local_id: p.local_id || `srv-${p.id}`,
+                name: p.name,
+                sku: p.sku ?? null,
+                barcode: p.barcode ?? null,
+                category_id: p.category_id ? Number(p.category_id) : null,
+                category_name: p.category_name ?? null,
+                price: Number(p.price) || 0,
+                min_price: Number(p.min_price ?? p.price) || 0,
+                cost: Number(p.cost) || 0,
+                stock_quantity: Math.max(1, Number(p.stock_quantity) || 1),
+                unit: p.unit || 'pcs',
+                low_stock_threshold: Number(p.low_stock_threshold ?? 5) || 5,
+                supplier: p.supplier ?? null,
+                image_url: p.image_url ?? null,
+                active: true,
+              });
+            }
+          }}
+        />
+      )}
 
       {qrModal && (
         <MoMoQRCode

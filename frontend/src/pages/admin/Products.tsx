@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  Plus, Pencil, PackagePlus, Search, X, Trash2, Loader2, PackageX, Filter, RotateCcw, FileSpreadsheet, ScanEye,
+  Plus, Pencil, PackagePlus, Search, X, Trash2, Loader2, PackageX, Filter, RotateCcw, FileSpreadsheet, ScanEye, Sparkles,
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../../lib/api';
 import {
@@ -18,6 +18,7 @@ import { SkeletonCards } from '../../components/ui/Skeleton';
 import { ProductImage } from '../../components/ui/ProductImage';
 import { ImageUploader } from '../../components/ImageUploader';
 import { ProductCsvModal } from '../../components/ProductCsvModal';
+import { ProductDigitalizer } from '../../components/ProductDigitalizer';
 import { useT } from '../../lib/i18n';
 
 export interface ProductRow {
@@ -60,6 +61,7 @@ export default function Products() {
   const [editing, setEditing] = useState<ProductRow | 'new' | null>(null);
   const [restocking, setRestocking] = useState<ProductRow | null>(null);
   const [csvOpen, setCsvOpen] = useState(false);
+  const [digitizerOpen, setDigitizerOpen] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -158,6 +160,15 @@ export default function Products() {
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setDigitizerOpen(true)}
+            className="btn-success !px-3"
+            title={t('digitalizer.title')}
+          >
+            <Sparkles size={15} />
+            <span className="hidden sm:inline">{t('vision.modeDigitize')}</span>
+          </button>
           <Link to="/admin/vision" className="btn-secondary !px-3" title={t('nav.visualCounter')}>
             <ScanEye size={15} />
             <span className="hidden sm:inline">{t('nav.visualCounter')}</span>
@@ -387,6 +398,14 @@ export default function Products() {
           products={products}
           onClose={() => setCsvOpen(false)}
           onImported={load}
+        />
+      )}
+      {digitizerOpen && (
+        <ProductDigitalizer
+          onClose={() => setDigitizerOpen(false)}
+          onSaved={() => {
+            load();
+          }}
         />
       )}
     </div>

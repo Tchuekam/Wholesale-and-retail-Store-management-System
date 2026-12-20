@@ -47,6 +47,7 @@ const Reports = lazy(() => import('./pages/admin/Reports'));
 const VisualCounter = lazy(() => import('./pages/admin/VisualCounter'));
 const Copilot = lazy(() => import('./pages/admin/Copilot'));
 const Purchasing = lazy(() => import('./pages/admin/Purchasing'));
+const Dues = lazy(() => import('./pages/admin/Dues'));
 const CustomersPage = lazy(() => import('./pages/admin/Customers'));
 const Settings = lazy(() => import('./pages/admin/Settings'));
 const POS = lazy(() => import('./pages/pos/POS'));
@@ -242,6 +243,7 @@ export default function App() {
                       <Route path="reports" element={<Reports />} />
                       <Route path="copilot" element={<Copilot />} />
                       <Route path="purchasing" element={<Purchasing />} />
+                      <Route path="dues" element={<Dues />} />
                       <Route path="customers" element={<CustomersPage />} />
                       <Route
                         path="sellers"

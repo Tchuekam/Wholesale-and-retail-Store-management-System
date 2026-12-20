@@ -52,7 +52,7 @@ const IN_RANGE = `s.store_id = $1 AND ${localDate('s.created_at')} BETWEEN $2 AN
 router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
   const storeId = req.user.store_id;
 
-  const [totals, cogs, lowStock, topProducts, bySeller, recentSales, inventory, payments, expensesRes, hourlyRes] =
+  const [totals, cogs, lowStock, topProducts, bySeller, recentSales, inventory, payments, expensesRes, hourlyRes, duesRes] =
     await Promise.all([
       pool.query(
         `SELECT COALESCE(SUM(total), 0) AS revenue,
@@ -123,6 +123,21 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
          GROUP BY slot ORDER BY slot ASC`,
         [storeId]
       ),
+      pool
+        .query(
+          `SELECT
+             COALESCE(SUM(balance_due) FILTER (WHERE due_type = 'payable' AND status IN ('unpaid', 'partial')), 0) AS open_payable,
+             COUNT(*) FILTER (WHERE due_type = 'payable' AND status IN ('unpaid', 'partial')) AS open_payable_count,
+             COALESCE(SUM(balance_due) FILTER (WHERE due_type = 'receivable' AND status IN ('unpaid', 'partial')), 0) AS open_receivable,
+             COUNT(*) FILTER (WHERE due_type = 'receivable' AND status IN ('unpaid', 'partial')) AS open_receivable_count,
+             COUNT(*) FILTER (WHERE status IN ('unpaid', 'partial') AND due_date IS NOT NULL AND due_date < CURRENT_DATE) AS overdue_count
+           FROM dues
+           WHERE store_id = $1 AND status <> 'cancelled'`,
+          [storeId]
+        )
+        .catch(() => ({
+          rows: [{ open_payable: 0, open_payable_count: 0, open_receivable: 0, open_receivable_count: 0, overdue_count: 0 }],
+        })),
     ]);
 
   const revenue = Number(totals.rows[0].revenue);
@@ -158,6 +173,13 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
     by_seller_today: bySeller.rows,
     payment_methods_today: payments.rows,
     recent_sales: recentSales.rows,
+    dues_summary: {
+      open_payable: Number(duesRes.rows[0]?.open_payable || 0),
+      open_payable_count: Number(duesRes.rows[0]?.open_payable_count || 0),
+      open_receivable: Number(duesRes.rows[0]?.open_receivable || 0),
+      open_receivable_count: Number(duesRes.rows[0]?.open_receivable_count || 0),
+      overdue_count: Number(duesRes.rows[0]?.overdue_count || 0),
+    },
   });
 });
 

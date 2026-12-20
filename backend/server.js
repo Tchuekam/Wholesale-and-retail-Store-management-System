@@ -23,6 +23,7 @@ const expenseRoutes = require('./routes/expenses');
 const downloadsRoutes = require('./routes/downloads');
 const telemetryRoutes = require('./routes/telemetry');
 const visionRoutes = require('./routes/vision');
+const duesRoutes = require('./routes/dues');
 const commandCenterRoutes = require('./routes/commandCenter');
 
 const pool = require('./db');
@@ -193,6 +194,7 @@ app.use('/api/expenses', expenseRoutes);
 app.use('/api/downloads', downloadsRoutes);
 app.use('/api/telemetry', telemetryRoutes);
 app.use('/api/vision', visionRoutes);
+app.use('/api/dues', duesRoutes);
 app.use('/api/command-center', commandCenterRoutes);
 
 // Serve the built Super-Admin Private Command Center at /command-center when present

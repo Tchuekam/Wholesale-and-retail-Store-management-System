@@ -1,9 +1,12 @@
 import type { en } from './en';
+import { fr } from './fr';
 
 /**
  * Bamiléké (Fe'efe'e / Ghomala' terms) locale dictionary.
+ * Spreads `fr` as regional base so every key in `en` is guaranteed present and typed.
  */
 export const nuf: Record<keyof typeof en, string> = {
+  ...fr,
   'common.save': 'Lō̄ / Enregistrer',
   'common.saving': 'É lō̄…',
   'common.cancel': 'Sá kō',

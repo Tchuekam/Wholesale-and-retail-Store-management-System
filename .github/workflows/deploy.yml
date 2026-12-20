@@ -66,6 +66,7 @@ jobs:
           node test-null-collection-regression.mjs
           node test-offline-architecture.mjs
           node test-predictions-and-vision.mjs
+          node test-digitalizer-and-receipts.mjs
           node backend/test-ai-fallback.mjs
           node backend/test-insights.mjs
           node backend/test-intelligence.mjs

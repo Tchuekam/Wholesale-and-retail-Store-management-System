@@ -3,7 +3,7 @@ import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom';
 import {
   Store, LogOut, LayoutDashboard, Package, Users, BarChart3, Boxes, ReceiptText, Settings as SettingsIcon,
   Smartphone, HardDrive, Sparkles, ShoppingCart, UsersRound, ShoppingBag, Plus, Menu, X, MoreHorizontal,
-  RefreshCw, CheckCircle2, ArrowUpCircle, ScanEye,
+  RefreshCw, CheckCircle2, ArrowUpCircle, ScanEye, CreditCard,
 } from 'lucide-react';
 import { useAuth } from '../../lib/auth';
 import { SyncIndicator } from '../../components/SyncIndicator';
@@ -45,6 +45,7 @@ const NAV: NavItem[] = [
   // Analytics & Growth
   { to: '/admin/reports', end: false, icon: BarChart3, labelKey: 'nav.reports', group: 'analytics', primary: true },
   { to: '/admin/purchasing', end: false, icon: ShoppingCart, labelKey: 'nav.purchasing', group: 'analytics', primary: false },
+  { to: '/admin/dues', end: false, icon: CreditCard, labelKey: 'nav.dues', group: 'analytics', primary: false },
   { to: '/admin/customers', end: false, icon: UsersRound, labelKey: 'nav.customers', group: 'analytics', primary: false },
 
   // System & Management

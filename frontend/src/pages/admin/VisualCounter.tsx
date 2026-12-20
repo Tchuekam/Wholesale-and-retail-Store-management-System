@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Camera,
   CameraOff,
@@ -30,7 +30,10 @@ import {
   Search,
   Check,
   X,
+  ReceiptText,
 } from 'lucide-react';
+import { ProductDigitalizer } from '../../components/ProductDigitalizer';
+import { ReceiptScanner } from '../../components/ReceiptScanner';
 import { api, shouldFallBackOffline } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { db, generateUuid } from '../../db/dexie';
@@ -61,7 +64,7 @@ import { formatMoney } from '../../lib/format';
 
 type CameraPhase = 'starting' | 'live' | 'frozen' | 'denied' | 'unavailable';
 type ApplyMode = 'set_stock' | 'add_stock' | 'categorize_only';
-type CounterMode = 'visual' | 'teach' | 'barcode_tally';
+type CounterMode = 'digitize' | 'receipt' | 'visual' | 'teach' | 'barcode_tally';
 
 interface VisionCapabilities {
   cloud_ai_ready: boolean;
@@ -86,6 +89,7 @@ export default function VisualCounter() {
   const { language } = useI18n();
   const { user } = useAuth();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const toast = useToast();
   const isAdmin = user?.role === 'admin';
 
@@ -120,7 +124,19 @@ export default function VisualCounter() {
   const [savingKeys, setSavingKeys] = useState(false);
 
   // Camera state
-  const [counterMode, setCounterMode] = useState<CounterMode>('visual');
+  const initialModeParam = searchParams.get('mode');
+  const [counterMode, setCounterMode] = useState<CounterMode>(
+    initialModeParam === 'digitize' || initialModeParam === 'receipt' || initialModeParam === 'visual' || initialModeParam === 'teach' || initialModeParam === 'barcode_tally'
+      ? initialModeParam
+      : 'digitize'
+  );
+
+  useEffect(() => {
+    const m = searchParams.get('mode');
+    if (m === 'digitize' || m === 'receipt' || m === 'visual' || m === 'teach' || m === 'barcode_tally') {
+      setCounterMode(m);
+    }
+  }, [searchParams]);
   const [cameraPhase, setCameraPhase] = useState<CameraPhase>('starting');
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [torchAvailable, setTorchAvailable] = useState(false);
@@ -278,10 +294,24 @@ export default function VisualCounter() {
     }
   }, [facingMode, stopCamera]);
 
+  // Sync camera stream cleanly: release VisualCounter's own stream when embedded
+  // ProductDigitalizer or ReceiptScanner owns the camera so Android/desktop cameras never collide.
   useEffect(() => {
+    if (counterMode === 'digitize' || counterMode === 'receipt') {
+      stopCamera();
+      return;
+    }
     startCamera();
     return () => stopCamera();
-  }, [startCamera, stopCamera]);
+  }, [counterMode, startCamera, stopCamera]);
+
+  function selectMode(next: CounterMode) {
+    setCounterMode(next);
+    setSearchParams(next === 'digitize' ? {} : { mode: next }, { replace: true });
+    if (next !== 'digitize' && next !== 'receipt' && cameraPhase === 'frozen') {
+      startCamera();
+    }
+  }
 
   // Real-Time AR Neural Detection Loop (~5 FPS) when live + visual mode + detector ready
   useEffect(() => {
@@ -1279,11 +1309,27 @@ export default function VisualCounter() {
           <p className="text-xs text-stone-500 dark:text-stone-400">{t('vision.subtitle')}</p>
         </div>
 
-        {/* 3 Mode Switcher Pills */}
+        {/* 5 Mode Switcher Pills */}
         <div className="flex items-center gap-1.5 flex-wrap">
           <button
             type="button"
-            onClick={() => setCounterMode('visual')}
+            onClick={() => selectMode('digitize')}
+            className={counterMode === 'digitize' ? 'chip-on' : 'chip-off'}
+            data-testid="vision-mode-digitize"
+          >
+            <Sparkles size={14} /> {t('vision.modeDigitize')}
+          </button>
+          <button
+            type="button"
+            onClick={() => selectMode('receipt')}
+            className={counterMode === 'receipt' ? 'chip-on' : 'chip-off'}
+            data-testid="vision-mode-receipt"
+          >
+            <ReceiptText size={14} /> {t('vision.modeReceipt')}
+          </button>
+          <button
+            type="button"
+            onClick={() => selectMode('visual')}
             className={counterMode === 'visual' ? 'chip-on' : 'chip-off'}
             data-testid="vision-mode-visual"
           >
@@ -1291,10 +1337,7 @@ export default function VisualCounter() {
           </button>
           <button
             type="button"
-            onClick={() => {
-              setCounterMode('teach');
-              if (cameraPhase === 'frozen') startCamera();
-            }}
+            onClick={() => selectMode('teach')}
             className={counterMode === 'teach' ? 'chip-on' : 'chip-off'}
             data-testid="vision-mode-teach"
           >
@@ -1302,10 +1345,7 @@ export default function VisualCounter() {
           </button>
           <button
             type="button"
-            onClick={() => {
-              setCounterMode('barcode_tally');
-              if (cameraPhase === 'frozen') startCamera();
-            }}
+            onClick={() => selectMode('barcode_tally')}
             className={counterMode === 'barcode_tally' ? 'chip-on' : 'chip-off'}
             data-testid="vision-mode-barcode"
           >
@@ -1413,7 +1453,28 @@ export default function VisualCounter() {
         </div>
       )}
 
+      {/* Embedded Ultra-Fast Product Digitalizer */}
+      {counterMode === 'digitize' && (
+        <ProductDigitalizer
+          embedded
+          onSaved={() => {
+            loadCatalogAndMemory();
+          }}
+        />
+      )}
+
+      {/* Embedded Smart Receipt & Invoice Scanner */}
+      {counterMode === 'receipt' && (
+        <ReceiptScanner
+          embedded
+          onCommitted={() => {
+            loadCatalogAndMemory();
+          }}
+        />
+      )}
+
       {/* Main 2-Column Split: Live AR Camera Viewfinder + Right Panel (Session Tally OR Teach AI Studio) */}
+      {counterMode !== 'digitize' && counterMode !== 'receipt' && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* LEFT: Live AR Camera / Frozen Annotated Frame */}
         <div className="lg:col-span-7 card p-3 sm:p-4 space-y-3">
@@ -2182,6 +2243,7 @@ export default function VisualCounter() {
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

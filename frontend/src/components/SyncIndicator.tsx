@@ -16,8 +16,8 @@ export function SyncIndicator() {
   if (!status) return null;
 
   const base =
-    'flex items-center justify-center gap-1.5 rounded-full px-3 py-2 text-xs font-semibold ' +
-    'min-h-[44px] min-w-[44px] whitespace-nowrap transition active:scale-95';
+    'flex items-center justify-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1.5 text-xs font-semibold ' +
+    'min-h-[38px] min-w-[38px] sm:min-h-[40px] whitespace-nowrap transition active:scale-95';
 
   if (!status.online) {
     const unsynced = status.pendingCount + status.failedCount;
@@ -29,7 +29,7 @@ export function SyncIndicator() {
         aria-label={t('sync.offline')}
       >
         <CloudOff size={14} />
-        <span className="hidden xs:inline">{t('sync.offline')}</span>
+        <span className="hidden sm:inline">{t('sync.offline')}</span>
         {unsynced > 0 && (
           <span className="bg-ink/60 text-white rounded-full px-1.5 min-w-[18px] text-center text-[10px] tabular-nums">
             {unsynced}
@@ -43,7 +43,7 @@ export function SyncIndicator() {
     return (
       <div className={`${base} bg-amber-400/15 text-amber-600`} role="status" aria-label={t('sync.syncing')}>
         <RefreshCw size={14} className="animate-spin" />
-        <span className="hidden xs:inline">{t('sync.syncing')}</span>
+        <span className="hidden sm:inline">{t('sync.syncing')}</span>
       </div>
     );
   }
@@ -58,7 +58,7 @@ export function SyncIndicator() {
         aria-label={status.lastError || t('sync.pending')}
       >
         <Lock size={14} />
-        <span className="hidden xs:inline">{t('auth.signIn')}</span>
+        <span className="hidden sm:inline">{t('auth.signIn')}</span>
         {unsynced > 0 && (
           <span className="bg-amber-600 text-white rounded-full px-1.5 min-w-[18px] text-center text-[10px] tabular-nums">
             {unsynced}
@@ -78,7 +78,7 @@ export function SyncIndicator() {
       >
         <AlertTriangle size={14} />
         <span className="tabular-nums">{status.failedCount}</span>
-        <span className="hidden xs:inline">{t('common.retry')}</span>
+        <span className="hidden sm:inline">{t('common.retry')}</span>
       </button>
     );
   }
@@ -94,7 +94,7 @@ export function SyncIndicator() {
       >
         {hasRetries ? <AlertTriangle size={14} /> : <CloudUpload size={14} />}
         <span className="tabular-nums">{status.pendingCount}</span>
-        <span className="hidden xs:inline">{t('sync.pending')}</span>
+        <span className="hidden sm:inline">{t('sync.pending')}</span>
       </button>
     );
   }
@@ -111,7 +111,7 @@ export function SyncIndicator() {
       aria-label={t('sync.synced')}
     >
       <CheckCircle2 size={14} />
-      <span className="hidden xs:inline">{t('sync.synced')}</span>
+      <span className="hidden sm:inline">{t('sync.synced')}</span>
     </button>
   );
 }

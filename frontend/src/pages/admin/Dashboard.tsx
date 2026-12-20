@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   TrendingUp, Receipt, AlertTriangle, RefreshCw, WifiOff, Wallet, Boxes,
-  ShoppingBag, ChevronRight, ArrowUpRight, Clock, Sparkles, User, ArrowRight
+  ShoppingBag, ChevronRight, ArrowUpRight, Clock, Sparkles, User, ArrowRight, Camera, CreditCard,
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../../lib/api';
 import { getOfflineDashboardMetrics, getUnsyncedTodaySales } from '../../lib/offlineData';
@@ -47,6 +47,13 @@ interface DashboardData {
     seller_name: string;
     item_count: string;
   }[];
+  dues_summary?: {
+    open_payable: number;
+    open_payable_count: number;
+    open_receivable: number;
+    open_receivable_count: number;
+    overdue_count: number;
+  };
 }
 
 export default function Dashboard() {
@@ -330,6 +337,64 @@ export default function Dashboard() {
         productCount={data.product_count}
         salesCount={data.today_sales_count + (data.recent_sales?.length || 0)}
       />
+
+      {/* Smart AI Vision & Dues Quick Action Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <Link
+          to="/admin/vision?mode=digitize"
+          className="card card-hover p-3.5 flex items-center gap-3 group"
+        >
+          <div className="w-10 h-10 rounded-2xl bg-royal-50 text-royal-600 flex items-center justify-center shrink-0">
+            <Sparkles size={18} />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{t('digitalizer.title')}</div>
+            <div className="text-[11px] text-stone-400 truncate">{t('vision.modeDigitize')}</div>
+          </div>
+          <ChevronRight size={15} className="text-stone-300 group-hover:translate-x-0.5 transition" />
+        </Link>
+
+        <Link
+          to="/admin/vision?mode=receipt"
+          className="card card-hover p-3.5 flex items-center gap-3 group"
+        >
+          <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+            <Camera size={18} />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{t('receiptScan.title')}</div>
+            <div className="text-[11px] text-stone-400 truncate">{t('dues.snapReceipt')}</div>
+          </div>
+          <ChevronRight size={15} className="text-stone-300 group-hover:translate-x-0.5 transition" />
+        </Link>
+
+        <Link
+          to="/admin/dues"
+          className="card card-hover p-3.5 flex items-center gap-3 group"
+        >
+          <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+            (data.dues_summary?.overdue_count || 0) > 0
+              ? 'bg-rose-50 text-rose-600'
+              : 'bg-amber-50 text-amber-700'
+          }`}>
+            <CreditCard size={18} />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-bold text-ink-900 dark:text-ink-50 flex items-center gap-1.5">
+              <span className="truncate">{t('nav.dues')}</span>
+              {(data.dues_summary?.overdue_count || 0) > 0 && (
+                <span className="badge-danger !px-1.5 !py-0 !text-[10px]">
+                  {data.dues_summary?.overdue_count}
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] text-stone-500 tabular-nums truncate">
+              {formatMoney(data.dues_summary?.open_payable || 0)} · {data.dues_summary?.open_payable_count || 0} {t('dues.openAccounts')}
+            </div>
+          </div>
+          <ChevronRight size={15} className="text-stone-300 group-hover:translate-x-0.5 transition" />
+        </Link>
+      </div>
 
       {/* 2. Hero Performance Card (Tactile Overview + Mini Sparkline Histogram) */}
       <div className="card p-5 sm:p-7 relative overflow-hidden">

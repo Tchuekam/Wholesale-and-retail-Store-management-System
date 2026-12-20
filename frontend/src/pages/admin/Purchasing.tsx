@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ShoppingCart, Truck, PackageX, Plus, Check, Loader2, RefreshCw,
-  ChevronRight, X, PackageCheck, Building2,
+  ChevronRight, X, PackageCheck, Building2, Camera,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { formatMoney, formatNumber, formatDate } from '../../lib/format';
@@ -9,6 +9,7 @@ import { PageHeader, EmptyState } from '../../components/ui/Surface';
 import { SkeletonList } from '../../components/ui/Skeleton';
 import { useToast } from '../../components/ui/Toast';
 import { useT, type TranslationKey } from '../../lib/i18n';
+import { ReceiptScanner } from '../../components/ReceiptScanner';
 
 /**
  * PROCUREMENT — from "you are running out" to a purchase order that has been
@@ -115,6 +116,7 @@ export default function Purchasing() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [openOrder, setOpenOrder] = useState<OrderDetail | null>(null);
+  const [receiptScanOpen, setReceiptScanOpen] = useState(false);
 
   // Quantities the merchant has overridden on the suggestions tab.
   const [edits, setEdits] = useState<Record<number, number>>({});
@@ -181,10 +183,16 @@ export default function Purchasing() {
         title={t('purchasing.title')}
         subtitle={t('purchasing.subtitle')}
         actions={
-          <button onClick={load} disabled={loading} className="btn-ghost !py-2 !px-3 !min-h-[40px] text-xs">
-            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
-            {t('common.refresh')}
-          </button>
+          <div className="flex items-center gap-2">
+            <button onClick={() => setReceiptScanOpen(true)} className="btn-success !py-2 !px-3 !min-h-[40px] text-xs">
+              <Camera size={14} />
+              {t('dues.snapReceipt')}
+            </button>
+            <button onClick={load} disabled={loading} className="btn-ghost !py-2 !px-3 !min-h-[40px] text-xs">
+              <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+              {t('common.refresh')}
+            </button>
+          </div>
         }
       />
 
@@ -362,6 +370,14 @@ export default function Purchasing() {
       )}
 
       {openOrder && <ReceiveModal order={openOrder} onClose={() => setOpenOrder(null)} onDone={load} />}
+      {receiptScanOpen && (
+        <ReceiptScanner
+          onClose={() => setReceiptScanOpen(false)}
+          onCommitted={() => {
+            load();
+          }}
+        />
+      )}
     </div>
   );
 }

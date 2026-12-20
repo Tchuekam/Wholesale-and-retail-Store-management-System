@@ -814,4 +814,112 @@ CREATE TABLE IF NOT EXISTS product_visual_signatures (
 CREATE INDEX IF NOT EXISTS idx_visual_signatures_store_product
   ON product_visual_signatures(store_id, product_id, created_at DESC);
 
+-- =============================================================================
+-- PRODUCT DIGITALIZER METADATA, SMART RECEIPT SCANNER & DUES LEDGER (v1.8.0)
+-- =============================================================================
+
+-- Optional enriched catalog metadata captured automatically by Camera Product Digitalizer
+ALTER TABLE products ADD COLUMN IF NOT EXISTS brand TEXT;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS size_label TEXT;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS description TEXT;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS wholesale_price NUMERIC(12,2);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS units_per_pack INTEGER NOT NULL DEFAULT 1;
+
+-- Unified Dues Ledger: tracks Supplier Payables (what the store owes suppliers)
+-- AND Customer Receivables (what credit customers owe the store).
+CREATE TABLE IF NOT EXISTS dues (
+  id SERIAL PRIMARY KEY,
+  local_id TEXT UNIQUE,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  due_type TEXT NOT NULL DEFAULT 'payable',
+  party_name TEXT NOT NULL,
+  party_phone TEXT,
+  supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL,
+  customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+  purchase_order_id INTEGER REFERENCES purchase_orders(id) ON DELETE SET NULL,
+  sale_id INTEGER REFERENCES sales(id) ON DELETE SET NULL,
+  reference TEXT,
+  total_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
+  amount_paid NUMERIC(14,2) NOT NULL DEFAULT 0,
+  balance_due NUMERIC(14,2) NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'unpaid',
+  due_date DATE,
+  note TEXT,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE dues DROP CONSTRAINT IF EXISTS dues_type_check;
+ALTER TABLE dues ADD CONSTRAINT dues_type_check
+  CHECK (due_type IN ('payable', 'receivable'));
+
+ALTER TABLE dues DROP CONSTRAINT IF EXISTS dues_status_check;
+ALTER TABLE dues ADD CONSTRAINT dues_status_check
+  CHECK (status IN ('unpaid', 'partial', 'paid', 'cancelled'));
+
+CREATE INDEX IF NOT EXISTS idx_dues_store_type_status ON dues(store_id, due_type, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dues_store_due_date ON dues(store_id, due_date) WHERE status IN ('unpaid', 'partial');
+CREATE INDEX IF NOT EXISTS idx_dues_supplier ON dues(supplier_id) WHERE supplier_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_dues_customer ON dues(customer_id) WHERE customer_id IS NOT NULL;
+
+-- Payment settlement ledger for every partial or full payment against a due.
+CREATE TABLE IF NOT EXISTS due_payments (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  due_id INTEGER NOT NULL REFERENCES dues(id) ON DELETE CASCADE,
+  amount NUMERIC(14,2) NOT NULL,
+  payment_method TEXT NOT NULL DEFAULT 'cash',
+  reference TEXT,
+  note TEXT,
+  paid_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_due_payments_due ON due_payments(due_id, paid_at DESC);
+CREATE INDEX IF NOT EXISTS idx_due_payments_store ON due_payments(store_id, paid_at DESC);
+
+-- Audit archive & duplicate-detection table for AI-scanned purchase receipts & bills.
+CREATE TABLE IF NOT EXISTS scanned_receipts (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  document_type TEXT NOT NULL DEFAULT 'supplier_purchase',
+  supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL,
+  customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+  vendor_name TEXT,
+  vendor_phone TEXT,
+  receipt_number TEXT,
+  receipt_date DATE,
+  fingerprint TEXT,
+  currency TEXT NOT NULL DEFAULT 'XAF',
+  subtotal NUMERIC(14,2) NOT NULL DEFAULT 0,
+  tax NUMERIC(14,2) NOT NULL DEFAULT 0,
+  discount NUMERIC(14,2) NOT NULL DEFAULT 0,
+  total_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
+  amount_paid NUMERIC(14,2) NOT NULL DEFAULT 0,
+  balance_due NUMERIC(14,2) NOT NULL DEFAULT 0,
+  payment_status TEXT NOT NULL DEFAULT 'paid',
+  payment_method TEXT NOT NULL DEFAULT 'cash',
+  purchase_order_id INTEGER REFERENCES purchase_orders(id) ON DELETE SET NULL,
+  due_id INTEGER REFERENCES dues(id) ON DELETE SET NULL,
+  image_thumbnail TEXT,
+  extracted_payload JSONB,
+  applied_summary JSONB,
+  status TEXT NOT NULL DEFAULT 'applied',
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE scanned_receipts DROP CONSTRAINT IF EXISTS scanned_receipts_doc_type_check;
+ALTER TABLE scanned_receipts ADD CONSTRAINT scanned_receipts_doc_type_check
+  CHECK (document_type IN ('supplier_purchase', 'operational_expense', 'mixed', 'customer_credit'));
+
+ALTER TABLE scanned_receipts DROP CONSTRAINT IF EXISTS scanned_receipts_payment_status_check;
+ALTER TABLE scanned_receipts ADD CONSTRAINT scanned_receipts_payment_status_check
+  CHECK (payment_status IN ('paid', 'partial', 'unpaid'));
+
+CREATE INDEX IF NOT EXISTS idx_scanned_receipts_store ON scanned_receipts(store_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_scanned_receipts_fingerprint ON scanned_receipts(store_id, fingerprint) WHERE fingerprint IS NOT NULL;
+
+
 
