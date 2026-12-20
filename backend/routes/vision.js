@@ -144,10 +144,21 @@ function matchCategory(categoryName, categories) {
   return null;
 }
 
-// GET /api/vision/capabilities (open to all authenticated staff so POS sellers can check Digitalizer readiness)
-router.get('/capabilities', requireAuth, async (req, res) => {
+// GET /api/vision/digitizer-status — Lightweight AI readiness check for POS Sellers & Managers
+router.get('/digitizer-status', requireAuth, async (req, res) => {
   const storeId = req.user.store_id;
-  const isPrivileged = req.user.role === 'admin' || req.user.role === 'manager';
+  const storeKeys = await getStoreVisionKeys(storeId);
+  const poolStatus = aiPool.getPoolStatus();
+  const geminiConfigured = (poolStatus.gemini?.healthyKeys || 0) > 0 || Boolean(storeKeys.geminiKey);
+  const groqConfigured = (poolStatus.groq?.healthyKeys || 0) > 0 || Boolean(storeKeys.groqKey);
+  res.json({
+    cloud_ai_ready: geminiConfigured || groqConfigured,
+  });
+});
+
+// GET /api/vision/capabilities
+router.get('/capabilities', requireAuth, requireManager, async (req, res) => {
+  const storeId = req.user.store_id;
   const [cats, prods, storeKeys, sigStats] = await Promise.all([
     pool.query(`SELECT id, name FROM categories WHERE store_id = $1 ORDER BY name ASC`, [storeId]),
     pool.query(`SELECT COUNT(*) AS count FROM products WHERE store_id = $1 AND active = true`, [storeId]),
@@ -182,10 +193,10 @@ router.get('/capabilities', requireAuth, async (req, res) => {
     provider,
     gemini_configured: geminiConfigured,
     groq_configured: groqConfigured,
-    gemini_source: isPrivileged ? (storeKeys.geminiKey ? 'store' : envGeminiReady ? 'server' : 'none') : undefined,
-    groq_source: isPrivileged ? (storeKeys.groqKey ? 'store' : envGroqReady ? 'server' : 'none') : undefined,
-    store_gemini_masked: isPrivileged ? maskApiKey(storeKeys.geminiKey) : null,
-    store_groq_masked: isPrivileged ? maskApiKey(storeKeys.groqKey) : null,
+    gemini_source: storeKeys.geminiKey ? 'store' : envGeminiReady ? 'server' : 'none',
+    groq_source: storeKeys.groqKey ? 'store' : envGroqReady ? 'server' : 'none',
+    store_gemini_masked: maskApiKey(storeKeys.geminiKey),
+    store_groq_masked: maskApiKey(storeKeys.groqKey),
     gemini_model: aiPool.geminiVisionModel,
     groq_vision_model: aiPool.groqVisionModel,
     signatures_count: Number(sigStats.rows[0]?.total || 0),
@@ -269,7 +280,7 @@ router.put('/config', requireAuth, requireAdmin, async (req, res) => {
 });
 
 // GET /api/vision/signatures — Fetch all trained visual fingerprints for on-device matching
-router.get('/signatures', requireAuth, async (req, res) => {
+router.get('/signatures', requireAuth, requireManager, async (req, res) => {
   const storeId = req.user.store_id;
   try {
     const r = await pool.query(
@@ -292,7 +303,7 @@ router.get('/signatures', requireAuth, async (req, res) => {
 });
 
 // POST /api/vision/signatures — Teach AI a product's visual fingerprint from camera crop
-router.post('/signatures', requireAuth, async (req, res) => {
+router.post('/signatures', requireAuth, requireManager, async (req, res) => {
   const storeId = req.user.store_id;
   const userId = req.user.id;
   const { product_id, embedding, thumbnail_url, label } = req.body || {};

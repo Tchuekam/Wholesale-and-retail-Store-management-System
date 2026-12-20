@@ -154,8 +154,10 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
       const [p, c, cap, sigRes] = await Promise.all([
         api.get<VisualCatalogProduct[]>('/products', { timeout: 5000 }),
         api.get<VisualCategory[]>('/products/categories/all', { timeout: 5000 }),
-        api.get<{ cloud_ai_ready: boolean }>('/vision/capabilities', { timeout: 4000 }).catch(() => ({ cloud_ai_ready: false })),
-        api.get<{ signatures: any[] }>('/vision/signatures', { timeout: 5000 }).catch(() => null),
+        api.get<{ cloud_ai_ready: boolean }>('/vision/digitizer-status', { timeout: 4000 }).catch(() => ({ cloud_ai_ready: false })),
+        fromPos
+          ? db.visualSignatures.toArray().then((rows) => ({ signatures: rows })).catch(() => null)
+          : api.get<{ signatures: any[] }>('/vision/signatures', { timeout: 5000 }).catch(() => null),
       ]);
       setProducts(Array.isArray(p) ? p : []);
       setCategories(Array.isArray(c) ? c : []);
@@ -211,7 +213,7 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
         }))
       );
     }
-  }, []);
+  }, [fromPos]);
 
   useEffect(() => {
     loadStoreContext();
