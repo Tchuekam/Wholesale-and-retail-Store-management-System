@@ -28,6 +28,7 @@ export interface OfflineUser {
   has_pin?: boolean;
   is_guest?: boolean;
   has_password?: boolean;
+  has_google?: boolean;
 }
 
 interface StoredCredential {

@@ -1,11 +1,13 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
-import { Store, ArrowRight, Sparkles, ShieldCheck, WifiOff, Users } from 'lucide-react';
-import { useAuth } from '../lib/auth';
+import { Store, ArrowRight, Sparkles, ShieldCheck, WifiOff, Users, AlertCircle } from 'lucide-react';
+import { useAuth, ApiError, type GoogleProfile } from '../lib/auth';
 import { homeFor } from '../components/ProtectedRoute';
 import { CanvasField } from '../components/ui/Surface';
 import { LanguageToggle } from '../components/LanguageCard';
 import { InstallAppLink } from '../components/InstallAppBanner';
+import { GoogleSignInButton } from '../components/GoogleSignInButton';
+import { GoogleCreateStoreModal } from '../components/GoogleCreateStoreModal';
 import { useT } from '../lib/i18n';
 
 /**
@@ -21,9 +23,11 @@ import { useT } from '../lib/i18n';
  * fold is the same bug that made Logout unreachable in Seller Settings.
  */
 export default function Welcome() {
-  const { user, loading, setGuestMode } = useAuth();
+  const { user, loading, setGuestMode, signInWithGoogle, completeGoogleSignup } = useAuth();
   const navigate = useNavigate();
   const t = useT();
+  const [googleError, setGoogleError] = useState<string | null>(null);
+  const [googleOnboarding, setGoogleOnboarding] = useState<{ token: string; profile: GoogleProfile } | null>(null);
 
   if (loading) return null;
   if (user) return <Navigate to={homeFor(user.role)} replace />;
@@ -31,6 +35,20 @@ export default function Welcome() {
   function handleGuest() {
     setGuestMode();
     navigate('/admin', { replace: true });
+  }
+
+  async function handleGoogleCredential(idToken: string) {
+    setGoogleError(null);
+    try {
+      const result = await signInWithGoogle(idToken);
+      if (result.status === 'signed_in') {
+        navigate('/admin', { replace: true });
+      } else {
+        setGoogleOnboarding({ token: result.onboarding_token, profile: result.profile });
+      }
+    } catch (err: any) {
+      setGoogleError(err instanceof ApiError ? err.message : t('google.authFailed'));
+    }
   }
 
   return (
@@ -69,6 +87,29 @@ export default function Welcome() {
               <span>{t('welcome.setUpMyStore')}</span>
               <ArrowRight size={16} />
             </button>
+
+            <div className="flex items-center gap-2 py-1">
+              <span className="h-px flex-1 bg-stone-200 dark:bg-stone-800" />
+              <span className="text-[10px] uppercase tracking-wider text-stone-400 font-semibold">{t('google.orDivider')}</span>
+              <span className="h-px flex-1 bg-stone-200 dark:bg-stone-800" />
+            </div>
+
+            {googleError && (
+              <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 text-xs font-semibold flex items-center gap-2 border border-rose-200/60 dark:border-rose-800">
+                <AlertCircle size={15} className="shrink-0" />
+                <span>{googleError}</span>
+              </div>
+            )}
+
+            <GoogleSignInButton
+              onCredential={handleGoogleCredential}
+              onError={(msg) => setGoogleError(msg)}
+              labelKey="google.continueWith"
+              text="continue_with"
+            />
+            <p className="text-[11px] text-center text-stone-400">
+              {t('stores.googleShortcutHint')}
+            </p>
           </div>
 
           <div className="mt-6 pt-5 border-t border-stone-200/60 dark:border-stone-800 grid grid-cols-1 gap-2.5">
@@ -90,6 +131,26 @@ export default function Welcome() {
           </div>
         </div>
       </div>
+
+      <GoogleCreateStoreModal
+        open={Boolean(googleOnboarding)}
+        mode="google_signup"
+        profile={googleOnboarding?.profile}
+        onClose={() => setGoogleOnboarding(null)}
+        onSubmit={async (data) => {
+          if (!googleOnboarding) return;
+          await completeGoogleSignup({
+            onboarding_token: googleOnboarding.token,
+            store_name: data.store_name,
+            currency: data.currency,
+            phone: data.phone,
+            address: data.address,
+            pin: data.pin,
+          });
+          setGoogleOnboarding(null);
+          navigate('/admin', { replace: true });
+        }}
+      />
     </CanvasField>
   );
 }

@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../lib/auth';
 import { SyncIndicator } from '../../components/SyncIndicator';
+import { StoreSwitcher } from '../../components/StoreSwitcher';
 import { CanvasField } from '../../components/ui/Surface';
 import { LanguageToggle } from '../../components/LanguageCard';
 import { useT, type TranslationKey } from '../../lib/i18n';
@@ -165,6 +166,9 @@ export default function AdminLayout() {
           </div>
         </div>
 
+        {/* Multi-store switcher for authenticated owners/managers */}
+        <StoreSwitcher />
+
         {/* Grouped Navigation */}
         <nav className="flex-1 overflow-y-auto px-3 space-y-4 text-xs font-medium">
           {NAV_GROUPS.map((group) => {
@@ -298,6 +302,10 @@ export default function AdminLayout() {
               >
                 <X size={16} />
               </button>
+            </div>
+
+            <div className="pt-3 shrink-0">
+              <StoreSwitcher onSwitched={() => setMobileMenuOpen(false)} />
             </div>
 
             {/* Navigation Groups */}

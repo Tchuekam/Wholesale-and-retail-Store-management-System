@@ -11,7 +11,15 @@ import {
   hasCachedStaff,
   type OfflineUser,
 } from './offlineAuth';
-import { db, getJsonMeta, setJsonMeta, getDeviceId, META } from '../db/dexie';
+import {
+  db,
+  getJsonMeta,
+  setJsonMeta,
+  getDeviceId,
+  getPendingSyncCount,
+  clearStoreCacheForSwitch,
+  META,
+} from '../db/dexie';
 import { getPairedStore, setPairedStore } from './devicePairing';
 import { lockAdmin, setAdminPin } from './adminPin';
 import {
@@ -43,6 +51,23 @@ export interface StoreProfile {
   logo_url?: string | null;
 }
 
+export interface StoreSummary extends StoreProfile {
+  role: 'admin' | 'manager';
+  status?: 'active' | 'suspended';
+  plan?: string;
+  is_current: boolean;
+}
+
+export interface GoogleProfile {
+  name: string;
+  email: string;
+  picture: string | null;
+}
+
+export type GoogleAuthResult =
+  | { status: 'signed_in' }
+  | { status: 'needs_store'; onboarding_token: string; profile: GoogleProfile };
+
 /**
  * The identity behind "Continue as Guest". It is an ordinary admin session in
  * every respect except that it is flagged, so Settings can offer to turn it
@@ -64,6 +89,7 @@ export const GUEST_ADMIN_USER: AuthUser = {
 interface AuthContextValue {
   user: AuthUser | null;
   store: StoreProfile | null;
+  stores: StoreSummary[];
   loading: boolean;
   offlineSession: boolean;
   setupRequired: boolean;
@@ -79,6 +105,32 @@ interface AuthContextValue {
   loginWithPin: (userIdOrEmail: number | string, pin: string) => Promise<void>;
   /** Seller entry by profile selection — no password, no admin PIN. */
   signInAsSeller: (staff: AuthUser) => Promise<void>;
+  /** Sign in or begin store sign-up with a Google Identity Services ID token. */
+  signInWithGoogle: (idToken: string) => Promise<GoogleAuthResult>;
+  /** Finish first-time Google sign-up by creating the owner's first store. */
+  completeGoogleSignup: (data: {
+    onboarding_token: string;
+    store_name: string;
+    currency: string;
+    phone?: string;
+    address?: string;
+    pin?: string;
+  }) => Promise<void>;
+  /** Link a Google account to the currently signed-in owner/manager account. */
+  linkGoogleAccount: (idToken: string) => Promise<void>;
+  /** Disconnect Google from the signed-in account (requires password or PIN set). */
+  unlinkGoogleAccount: () => Promise<void>;
+  /** Create an additional store owned by the signed-in account and switch to it. */
+  createStore: (data: {
+    name: string;
+    currency: string;
+    phone?: string;
+    address?: string;
+  }) => Promise<void>;
+  /** Switch active store for multi-store owners/managers. */
+  switchStore: (storeId: number) => Promise<void>;
+  /** Refresh accessible stores list from the server. */
+  refreshStores: () => Promise<void>;
   claimAdminAccount: (data: { name: string; email?: string; password?: string; pin?: string }) => Promise<void>;
   setGuestMode: () => void;
   /** Adopt a session created outside the provider (store setup). */
@@ -92,6 +144,7 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 const STORE_KEY = 'auth_store';
+const STORES_KEY = 'magida_user_stores';
 
 // Used until the real store profile is known. The empty name lets every screen
 // fall back to its own wording instead of showing a made-up shop name.
@@ -158,6 +211,14 @@ function shouldProactivelyRefresh(token: string | null, role?: Role): boolean {
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [store, setStore] = useState<StoreProfile | null>(null);
+  const [stores, setStores] = useState<StoreSummary[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORES_KEY);
+      return raw ? (JSON.parse(raw) as StoreSummary[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [loading, setLoading] = useState(true);
   const [offlineSession, setOfflineSession] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
@@ -179,6 +240,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setStore((prev) => (prev && JSON.stringify(prev) === serialized ? prev : nextStore));
     setPairedStore(nextStore);
     setJsonMeta(META.storeProfile, nextStore);
+  }, []);
+
+  const persistStores = useCallback((nextStores: StoreSummary[] | undefined) => {
+    if (!Array.isArray(nextStores)) return;
+    try {
+      localStorage.setItem(STORES_KEY, JSON.stringify(nextStores));
+    } catch {}
+    setStores((prev) =>
+      JSON.stringify(prev) === JSON.stringify(nextStores) ? prev : nextStores
+    );
   }, []);
 
   /** Same idea for the user: a refreshed but unchanged profile keeps its identity. */
@@ -222,7 +293,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setToken(null);
     clearSession();
     lockAdmin();
+    try {
+      localStorage.removeItem(STORES_KEY);
+    } catch {}
     setUser(null);
+    setStores([]);
     setOfflineSession(false);
     setEntryScreen(entryScreenFor({ onboarded: isOnboarded(), hasStaff: hasCachedStaff() }));
   }, []);
@@ -554,6 +629,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [persistStore, updateUser]);
 
+  const refreshStores = useCallback(async () => {
+    const current = readSession();
+    if (!current || current.kind !== 'account' || current.offline || current.user.role === 'seller') {
+      return;
+    }
+    const epoch = sessionEpoch.current;
+    try {
+      const res = await api.get<{ stores: StoreSummary[] }>('/auth/stores', { timeout: 6000, noRetry: true });
+      if (epoch !== sessionEpoch.current || !readSession()) return;
+      if (Array.isArray(res?.stores)) {
+        persistStores(res.stores);
+      }
+    } catch {
+      // Offline or transient — keep cached store list.
+    }
+  }, [persistStores]);
+
+  // Keep the multi-store switcher list populated whenever an online owner/manager session boots.
+  useEffect(() => {
+    if (user && !user.is_guest && user.role !== 'seller' && !offlineSession) {
+      void refreshStores();
+    }
+  }, [user?.id, user?.store_id, user?.is_guest, user?.role, offlineSession, refreshStores]);
+
   // The session checks below run from listeners registered once. They reach the
   // current callbacks through this ref: when the effect depended on them, each
   // check stored a fresh profile, which re-created the callbacks, which re-ran
@@ -633,7 +732,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (email: string, password: string) => {
       const deviceId = await getDeviceId();
       try {
-        const res = await api.post<{ token: string; user: AuthUser; store: StoreProfile | null }>('/auth/login', {
+        const res = await api.post<{ token: string; user: AuthUser; store: StoreProfile | null; stores?: StoreSummary[] }>('/auth/login', {
           email,
           password,
           device_id: deviceId,
@@ -641,6 +740,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         sessionEpoch.current += 1;
         setToken(res.token);
         persist(res.user, res.store ?? DEFAULT_STORE, { kind: 'account' });
+        if (res.stores) persistStores(res.stores);
         setOfflineSession(false);
         await rememberCredential(email, password, res.token, res.user, false);
         await db.meta.delete(META.cart);
@@ -669,7 +769,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const deviceId = await getDeviceId();
       const byEmail = typeof userIdOrEmail === 'string' && userIdOrEmail.includes('@');
       try {
-        const res = await api.post<{ token: string; user: AuthUser; store: StoreProfile | null }>('/auth/pin-login', {
+        const res = await api.post<{ token: string; user: AuthUser; store: StoreProfile | null; stores?: StoreSummary[] }>('/auth/pin-login', {
           ...(byEmail ? { email: userIdOrEmail } : { user_id: Number(userIdOrEmail) }),
           pin,
           device_id: deviceId,
@@ -677,6 +777,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         sessionEpoch.current += 1;
         setToken(res.token);
         persist(res.user, res.store ?? DEFAULT_STORE, { kind: 'account' });
+        if (res.stores) persistStores(res.stores);
         setOfflineSession(false);
         await rememberCredential(res.user.email, pin, res.token, res.user, true);
         await db.meta.delete(META.cart);
@@ -760,10 +861,163 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [persist, store]
   );
 
+  const signInWithGoogle = useCallback(
+    async (idToken: string): Promise<GoogleAuthResult> => {
+      const deviceId = await getDeviceId();
+      const res = await api.post<
+        | {
+            status: 'signed_in';
+            token: string;
+            user: AuthUser;
+            store: StoreProfile | null;
+            stores?: StoreSummary[];
+          }
+        | {
+            status: 'needs_store';
+            onboarding_token: string;
+            profile: GoogleProfile;
+          }
+      >('/auth/google', { id_token: idToken, device_id: deviceId }, { timeout: 15000, noRetry: true });
+
+      if (res.status === 'needs_store') {
+        return {
+          status: 'needs_store',
+          onboarding_token: res.onboarding_token,
+          profile: res.profile,
+        };
+      }
+
+      sessionEpoch.current += 1;
+      setToken(res.token);
+      persist(res.user, res.store ?? DEFAULT_STORE, { kind: 'account', offline: false });
+      if (res.stores) persistStores(res.stores);
+      setOfflineSession(false);
+      await db.meta.delete(META.cart).catch(() => {});
+      return { status: 'signed_in' };
+    },
+    [persist, persistStores]
+  );
+
+  const completeGoogleSignup = useCallback(
+    async (data: {
+      onboarding_token: string;
+      store_name: string;
+      currency: string;
+      phone?: string;
+      address?: string;
+      pin?: string;
+    }) => {
+      const res = await api.post<{
+        ok: boolean;
+        token: string;
+        user: AuthUser;
+        store: StoreProfile;
+        stores: StoreSummary[];
+      }>('/auth/google/complete-signup', data, { timeout: 15000, noRetry: true });
+
+      sessionEpoch.current += 1;
+      await clearStoreCacheForSwitch().catch(() => {});
+      setToken(res.token);
+      persist(res.user, res.store ?? DEFAULT_STORE, { kind: 'account', offline: false });
+      persistStores(res.stores);
+      setOfflineSession(false);
+      if (data.pin?.trim()) {
+        await setAdminPin(data.pin.trim()).catch(() => {});
+        await rememberCredential(res.user.email, data.pin.trim(), res.token, res.user, true).catch(() => {});
+      }
+    },
+    [persist, persistStores]
+  );
+
+  const linkGoogleAccount = useCallback(
+    async (idToken: string) => {
+      const res = await api.post<{
+        ok: boolean;
+        token: string;
+        user: AuthUser;
+        store: StoreProfile | null;
+        stores?: StoreSummary[];
+      }>('/auth/google/link', { id_token: idToken }, { timeout: 15000, noRetry: true });
+      sessionEpoch.current += 1;
+      setToken(res.token);
+      persist(res.user, res.store ?? store ?? DEFAULT_STORE, { kind: 'account', offline: false });
+      if (res.stores) persistStores(res.stores);
+      setOfflineSession(false);
+    },
+    [persist, persistStores, store]
+  );
+
+  const unlinkGoogleAccount = useCallback(async () => {
+    const res = await api.del<{ ok: boolean; token: string; user: AuthUser }>('/auth/google/link', {
+      timeout: 15000,
+      noRetry: true,
+    });
+    sessionEpoch.current += 1;
+    setToken(res.token);
+    persist(res.user, store ?? DEFAULT_STORE, { kind: 'account', offline: false });
+  }, [persist, store]);
+
+  const switchStore = useCallback(
+    async (storeId: number) => {
+      const pending = await getPendingSyncCount().catch(() => 0);
+      if (pending > 0) {
+        const err = new ApiError(
+          `PENDING_SYNC:${pending}`,
+          409,
+          false
+        );
+        throw err;
+      }
+      const res = await api.post<{
+        ok: boolean;
+        token: string;
+        user: AuthUser;
+        store: StoreProfile;
+        stores: StoreSummary[];
+      }>('/auth/stores/switch', { store_id: storeId }, { timeout: 15000, noRetry: true });
+
+      sessionEpoch.current += 1;
+      await clearStoreCacheForSwitch().catch(() => {});
+      setToken(res.token);
+      persist(res.user, res.store, { kind: 'account', offline: false });
+      persistStores(res.stores);
+      setOfflineSession(false);
+      // Reload cleanly so every screen fetches fresh records for the new store.
+      window.location.assign('/admin');
+    },
+    [persist, persistStores]
+  );
+
+  const createStore = useCallback(
+    async (data: { name: string; currency: string; phone?: string; address?: string }) => {
+      const pending = await getPendingSyncCount().catch(() => 0);
+      if (pending > 0) {
+        throw new ApiError(`PENDING_SYNC:${pending}`, 409, false);
+      }
+      const res = await api.post<{
+        ok: boolean;
+        token: string;
+        user: AuthUser;
+        store: StoreProfile;
+        stores: StoreSummary[];
+      }>('/auth/stores', data, { timeout: 15000, noRetry: true });
+
+      sessionEpoch.current += 1;
+      await clearStoreCacheForSwitch().catch(() => {});
+      setToken(res.token);
+      persist(res.user, res.store, { kind: 'account', offline: false });
+      persistStores(res.stores);
+      setOfflineSession(false);
+      window.location.assign('/admin');
+    },
+    [persist, persistStores]
+  );
+
   const value = useMemo<AuthContextValue>(
     () => ({
       user,
       store: store ?? DEFAULT_STORE,
+      stores,
       loading,
       offlineSession,
       setupRequired,
@@ -772,6 +1026,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       login,
       loginWithPin,
       signInAsSeller,
+      signInWithGoogle,
+      completeGoogleSignup,
+      linkGoogleAccount,
+      unlinkGoogleAccount,
+      createStore,
+      switchStore,
+      refreshStores,
       claimAdminAccount,
       setGuestMode,
       adoptSession,
@@ -783,6 +1044,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [
       user,
       store,
+      stores,
       loading,
       offlineSession,
       setupRequired,
@@ -791,6 +1053,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       login,
       loginWithPin,
       signInAsSeller,
+      signInWithGoogle,
+      completeGoogleSignup,
+      linkGoogleAccount,
+      unlinkGoogleAccount,
+      createStore,
+      switchStore,
+      refreshStores,
       claimAdminAccount,
       setGuestMode,
       adoptSession,

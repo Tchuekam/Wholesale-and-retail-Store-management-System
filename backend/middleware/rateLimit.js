@@ -130,10 +130,18 @@ const telemetryRateLimiter = createRateLimiter({
   message: 'Telemetry rate limit exceeded.',
 });
 
+/** Rate limiter for Google Sign-In / Sign-Up & store creation: 20 attempts per 15 minutes per IP */
+const googleAuthRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: 'Too many Google sign-in attempts. Please try again in 15 minutes.',
+});
+
 module.exports = {
   clientIp,
   createRateLimiter,
   loginRateLimiter,
+  googleAuthRateLimiter,
   guestSessionRateLimiter,
   passwordChangeRateLimiter,
   sellerEntryRateLimiter,

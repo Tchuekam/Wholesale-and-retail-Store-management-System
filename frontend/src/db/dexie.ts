@@ -390,3 +390,35 @@ export async function nextProformaNumber(): Promise<string> {
   await setMeta(META.proformaSeq, String(current));
   return `PRO-${deviceId}-${String(current).padStart(4, '0')}`;
 }
+
+/**
+ * Count local sales and outbox edits waiting to sync for the current store.
+ */
+export async function getPendingSyncCount(): Promise<number> {
+  const [sales, outbox] = await Promise.all([
+    db.salesQueue.where('status').equals('pending').count(),
+    db.outboxQueue.where('status').equals('pending').count(),
+  ]);
+  return sales + outbox;
+}
+
+/**
+ * Reset store-scoped cached tables before switching to a different store so
+ * catalog, sales, and customer data never bleed across stores. Caller should
+ * verify `getPendingSyncCount() === 0` first.
+ */
+export async function clearStoreCacheForSwitch(): Promise<void> {
+  await Promise.all([
+    db.products.clear(),
+    db.categories.clear(),
+    db.customers.clear(),
+    db.expenses.clear(),
+    db.visualSignatures.clear(),
+    db.salesQueue.clear(),
+    db.outboxQueue.clear(),
+    db.meta.bulkDelete([META.catalogVersion, META.lastCatalogPull, META.cart, META.permissions, META.storeProfile]),
+  ]);
+  try {
+    localStorage.removeItem('magida_cached_staff');
+  } catch {}
+}

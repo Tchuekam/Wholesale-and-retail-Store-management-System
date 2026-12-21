@@ -23,6 +23,9 @@ import { getCachedStaffList, cacheStaffList, type OfflineUser } from '../lib/off
 import { discoverLocalHubs, DiscoveredHub } from '../lib/discovery';
 import { setServerUrl, getSavedServerUrl, normalizeServerUrl, testServerUrl } from '../lib/serverUrl';
 import { PinPad } from '../components/PinPad';
+import { GoogleSignInButton } from '../components/GoogleSignInButton';
+import { GoogleCreateStoreModal } from '../components/GoogleCreateStoreModal';
+import type { GoogleProfile } from '../lib/auth';
 // The scanner pulls in the QR decoder; load it when someone opens it, not on
 // every launch of the sign-in screen.
 const QRScannerModal = lazy(() =>
@@ -33,7 +36,7 @@ import { InstallAppLink } from '../components/InstallAppBanner';
 import { CanvasField } from '../components/ui/Surface';
 
 export default function Login() {
-  const { user, login, loginWithPin, signInAsSeller, setGuestMode, setupRequired, store } = useAuth();
+  const { user, login, loginWithPin, signInAsSeller, signInWithGoogle, completeGoogleSignup, setGuestMode, setupRequired, store } = useAuth();
   const t = useT();
   const navigate = useNavigate();
 
@@ -59,6 +62,24 @@ export default function Login() {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [manualServerUrl, setManualServerUrl] = useState(() => getSavedServerUrl() || '');
   const [manualState, setManualState] = useState<'idle' | 'testing' | 'ok' | 'fail'>('idle');
+  const [googleOnboarding, setGoogleOnboarding] = useState<{ token: string; profile: GoogleProfile } | null>(null);
+
+  const handleGoogleCredential = async (idToken: string) => {
+    setError(null);
+    setLoading(true);
+    try {
+      const result = await signInWithGoogle(idToken);
+      if (result.status === 'signed_in') {
+        navigate('/admin', { replace: true });
+      } else {
+        setGoogleOnboarding({ token: result.onboarding_token, profile: result.profile });
+      }
+    } catch (err: any) {
+      setError(err instanceof ApiError ? err.message : t('google.authFailed'));
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const checkGuestAvailability = async () => {
     try {
@@ -341,6 +362,17 @@ export default function Login() {
                     <Lock size={12} className="inline mr-1" />
                     <span>{t('auth.signInWithPassword')}</span>
                   </button>
+                  <div className="flex items-center gap-2 py-0.5">
+                    <span className="h-px flex-1 bg-stone-200 dark:bg-stone-800" />
+                    <span className="text-[10px] uppercase tracking-wider text-stone-400 font-semibold">{t('google.orDivider')}</span>
+                    <span className="h-px flex-1 bg-stone-200 dark:bg-stone-800" />
+                  </div>
+                  <GoogleSignInButton
+                    onCredential={handleGoogleCredential}
+                    onError={(msg) => setError(msg)}
+                    labelKey="google.continueWith"
+                    text="continue_with"
+                  />
                 </div>
               </div>
             )}
@@ -366,6 +398,13 @@ export default function Login() {
                 >
                   <Lock size={13} /> {t('auth.signInWithPassword')}
                 </button>
+
+                <GoogleSignInButton
+                  onCredential={handleGoogleCredential}
+                  onError={(msg) => setError(msg)}
+                  labelKey="google.continueWith"
+                  text="continue_with"
+                />
 
                 <button
                   type="button"
@@ -476,6 +515,19 @@ export default function Login() {
               <span>{t('auth.signIn')}</span>
             </button>
 
+            <div className="flex items-center gap-2 py-0.5">
+              <span className="h-px flex-1 bg-stone-200 dark:bg-stone-800" />
+              <span className="text-[10px] uppercase tracking-wider text-stone-400 font-semibold">{t('google.orDivider')}</span>
+              <span className="h-px flex-1 bg-stone-200 dark:bg-stone-800" />
+            </div>
+
+            <GoogleSignInButton
+              onCredential={handleGoogleCredential}
+              onError={(msg) => setError(msg)}
+              labelKey="google.signInWith"
+              text="signin_with"
+            />
+
             <button
               type="button"
               onClick={() => {
@@ -555,6 +607,26 @@ export default function Login() {
           />
         </Suspense>
       )}
+
+      <GoogleCreateStoreModal
+        open={Boolean(googleOnboarding)}
+        mode="google_signup"
+        profile={googleOnboarding?.profile}
+        onClose={() => setGoogleOnboarding(null)}
+        onSubmit={async (data) => {
+          if (!googleOnboarding) return;
+          await completeGoogleSignup({
+            onboarding_token: googleOnboarding.token,
+            store_name: data.store_name,
+            currency: data.currency,
+            phone: data.phone,
+            address: data.address,
+            pin: data.pin,
+          });
+          setGoogleOnboarding(null);
+          navigate('/admin', { replace: true });
+        }}
+      />
 
     </CanvasField>
   );

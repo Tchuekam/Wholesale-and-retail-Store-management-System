@@ -1,17 +1,20 @@
 const express = require('express');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 const pool = require('../db');
-const { requireAuth, requireAdmin, signUserToken } = require('../middleware/auth');
+const { requireAuth, requireAdmin, requireManager, signUserToken, JWT_SECRET } = require('../middleware/auth');
 const {
   loginRateLimiter,
+  googleAuthRateLimiter,
   guestSessionRateLimiter,
   passwordChangeRateLimiter,
   sellerEntryRateLimiter,
 } = require('../middleware/rateLimit');
 const { wrapRouter, parsePositiveInt, isSafeImageUrl } = require('../middleware/asyncHandler');
 const { retirePresetAccounts } = require('../lib/presetAccounts');
-const { isStoreClaimed } = require('../lib/storeClaim');
+const { isStoreClaimed, GUEST_ADMIN_SQL } = require('../lib/storeClaim');
+const { getPublicGoogleClientId, isGoogleAuthEnabled, verifyGoogleIdToken } = require('../lib/googleAuth');
 
 const router = express.Router();
 
@@ -41,7 +44,82 @@ function tokenPayload(user) {
         user.password_hash !== '$2a$10$VXdqxqYHSJlERCi2D6w7uOBMNpyntocmdNUia/L87KJxAcVkk.Xfa'
     ),
     has_pin: Boolean(user.pin_hash),
+    has_google: Boolean(user.google_sub || user.has_google),
   };
+}
+
+const ALLOWED_CURRENCIES = new Set(['XAF', 'EUR', 'USD', 'GNF', 'CDF', 'NGN', 'GHS', 'XOF', 'KES']);
+
+function sanitizeCurrency(value) {
+  const code = String(value || 'XAF').trim().toUpperCase().slice(0, 10);
+  return ALLOWED_CURRENCIES.has(code) ? code : code || 'XAF';
+}
+
+function signGoogleOnboardingToken(profile) {
+  return jwt.sign(
+    {
+      type: 'magida_google_signup',
+      sub: profile.sub,
+      email: profile.email,
+      name: profile.name,
+      picture: profile.picture || null,
+    },
+    JWT_SECRET,
+    { algorithm: 'HS256', expiresIn: '15m' }
+  );
+}
+
+function verifyGoogleOnboardingToken(token) {
+  if (typeof token !== 'string' || !token.trim()) return null;
+  try {
+    const payload = jwt.verify(token.trim(), JWT_SECRET, { algorithms: ['HS256'] });
+    if (payload?.type !== 'magida_google_signup' || !payload.sub || !payload.email) return null;
+    return {
+      sub: String(payload.sub).slice(0, 128),
+      email: String(payload.email).trim().toLowerCase(),
+      name: String(payload.name || payload.email.split('@')[0] || 'Store Owner').trim().slice(0, 120),
+      picture: typeof payload.picture === 'string' && /^https:\/\//i.test(payload.picture) ? payload.picture.slice(0, 512) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function listUserStores(db, userId, activeStoreId) {
+  const { rows } = await db.query(
+    `SELECT s.id, s.name, s.address, s.phone, s.email, s.currency, s.receipt_footer,
+            s.momo_number, s.om_number, s.logo_url, s.status, s.plan, m.role
+     FROM store_memberships m
+     JOIN stores s ON s.id = m.store_id
+     WHERE m.user_id = $1
+     ORDER BY (s.id = $2) DESC, lower(s.name) ASC, s.id ASC`,
+    [userId, activeStoreId || 0]
+  );
+  return rows.map((row) => ({
+    ...row,
+    is_current: Number(row.id) === Number(activeStoreId),
+  }));
+}
+
+async function ensureStoreMembership(db, userId, storeId, role) {
+  if (role !== 'admin' && role !== 'manager') return;
+  await db.query(
+    `INSERT INTO store_memberships (user_id, store_id, role)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (user_id, store_id) DO UPDATE SET role = EXCLUDED.role`,
+    [userId, storeId, role]
+  );
+}
+
+async function areNewRegistrationsAllowed(db) {
+  try {
+    const res = await db.query("SELECT value FROM platform_config WHERE key = 'remote_config' LIMIT 1");
+    const cfg = res.rows[0]?.value;
+    if (cfg && cfg.allow_new_registrations === false) return false;
+  } catch (err) {
+    if (err?.code !== '42P01') throw err;
+  }
+  return true;
 }
 
 function isValidEmailFormat(email) {
@@ -217,6 +295,7 @@ router.post('/claim-admin', requireAuth, requireAdmin, passwordChangeRateLimiter
 
     // Mark the store as claimed so unauthenticated guest-session minting is closed.
     await client.query('UPDATE stores SET setup_completed = true WHERE id = $1', [req.user.store_id]);
+    await ensureStoreMembership(client, req.user.id, req.user.store_id, 'admin');
 
     // The store now has an owner who can sign in, so the built-in accounts with
     // published credentials stop working here and now, not at the next restart.
@@ -299,7 +378,8 @@ router.post('/login', loginRateLimiter, async (req, res) => {
       [user.store_id]
     );
 
-    res.json({ token, user: payload, store: store.rows[0] || null });
+    const stores = user.role === 'seller' ? [] : await listUserStores(pool, user.id, user.store_id).catch(() => []);
+    res.json({ token, user: payload, store: store.rows[0] || null, stores });
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ error: 'Server error' });
@@ -393,7 +473,8 @@ router.post('/pin-login', loginRateLimiter, async (req, res) => {
       [user.store_id]
     );
 
-    res.json({ token, user: payload, store: store.rows[0] || null });
+    const stores = user.role === 'seller' ? [] : await listUserStores(pool, user.id, user.store_id).catch(() => []);
+    res.json({ token, user: payload, store: store.rows[0] || null, stores });
   } catch (err) {
     console.error('PIN Login error:', err);
     res.status(500).json({ error: 'Server error' });
@@ -512,8 +593,8 @@ router.post('/logout-all', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'User session required' });
   }
   await pool.query(
-    'UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = $1 AND store_id = $2',
-    [req.user.id, req.user.store_id]
+    'UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = $1',
+    [req.user.id]
   );
   pool
     .query(
@@ -531,7 +612,7 @@ router.post('/refresh', requireAuth, async (req, res) => {
     return res.status(401).json({ error: 'User session required' });
   }
   const { rows } = await pool.query(
-    `SELECT id, store_id, name, email, role, active, max_discount_percent, avatar_url,
+    `SELECT id, store_id, name, email, role, active, max_discount_percent, avatar_url, google_sub,
             pin_hash, password_hash, is_passwordless, COALESCE(token_version, 1) AS token_version
      FROM users WHERE id = $1`,
     [req.user.id]
@@ -550,13 +631,15 @@ router.post('/refresh', requireAuth, async (req, res) => {
   }
 
   const user = rows[0];
-  const payload = tokenPayload({ ...user, is_guest: req.user.is_guest });
-  const expiresIn = user.role === 'seller' ? '12h' : '30d';
+  const activeStoreId = req.user.store_id || user.store_id;
+  const activeRole = req.user.role || user.role;
+  const payload = tokenPayload({ ...user, store_id: activeStoreId, role: activeRole, is_guest: req.user.is_guest });
+  const expiresIn = activeRole === 'seller' ? '12h' : '30d';
   const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn });
 
   const store = await pool.query(
     'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
-    [user.store_id]
+    [activeStoreId]
   );
 
   res.json({ token, user: payload, store: store.rows[0] || null });
@@ -568,15 +651,20 @@ router.get('/me', requireAuth, async (req, res) => {
     return res.status(401).json({ error: 'User session required' });
   }
   const { rows } = await pool.query(
-    'SELECT id, store_id, name, email, role, active, max_discount_percent, avatar_url, pin_hash, password_hash, is_passwordless FROM users WHERE id = $1',
+    'SELECT id, store_id, name, email, role, active, max_discount_percent, avatar_url, google_sub, pin_hash, password_hash, is_passwordless FROM users WHERE id = $1',
     [req.user.id]
   );
   if (!rows[0] || !rows[0].active) return res.status(401).json({ error: 'Account is no longer active' });
+  const activeStoreId = req.user.store_id || rows[0].store_id;
+  const activeRole = req.user.role || rows[0].role;
   const store = await pool.query(
     'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
-    [rows[0].store_id]
+    [activeStoreId]
   );
-  res.json({ user: tokenPayload({ ...rows[0], is_guest: req.user.is_guest }), store: store.rows[0] || null });
+  res.json({
+    user: tokenPayload({ ...rows[0], store_id: activeStoreId, role: activeRole, is_guest: req.user.is_guest }),
+    store: store.rows[0] || null,
+  });
 });
 
 // ---- Staff accounts (sellers + managers) ----
@@ -638,6 +726,9 @@ router.post('/sellers', requireAuth, requireAdmin, async (req, res) => {
        RETURNING id, name, email, role, active, created_at, max_discount_percent, (pin_hash IS NOT NULL) AS has_pin`,
       [req.user.store_id, String(name).trim().slice(0, 120), cleanEmail, hash, pinHash, staffRole, discount]
     );
+    if (staffRole === 'manager') {
+      await ensureStoreMembership(pool, rows[0].id, req.user.store_id, 'manager');
+    }
     res.status(201).json(rows[0]);
   } catch (err) {
     if (err.code === '23505') return res.status(409).json({ error: 'Email already in use' });
@@ -703,6 +794,14 @@ router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
     ]
   );
   if (!rows[0]) return res.status(404).json({ error: 'Staff member not found' });
+  if (rows[0].active && rows[0].role === 'manager') {
+    await ensureStoreMembership(pool, rows[0].id, req.user.store_id, 'manager');
+  } else if (!rows[0].active || rows[0].role === 'seller') {
+    await pool.query('DELETE FROM store_memberships WHERE user_id = $1 AND store_id = $2', [
+      rows[0].id,
+      req.user.store_id,
+    ]);
+  }
   res.json(rows[0]);
 });
 
@@ -761,18 +860,20 @@ router.post('/pin', requireAuth, passwordChangeRateLimiter, async (req, res) => 
        pin_locked_until = NULL,
        token_version = COALESCE(token_version, 1) + 1,
        is_preset = false
-     WHERE id = $2 AND store_id = $3
+     WHERE id = $2
      RETURNING *`,
-    [pinHash, req.user.id, req.user.store_id]
+    [pinHash, req.user.id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'User not found' });
 
   const updated = rows[0];
-  if (updated.role === 'admin' && pinHash) {
-    await retirePresetAccounts(pool, updated.store_id);
+  if (req.user.role === 'admin' && pinHash) {
+    await retirePresetAccounts(pool, req.user.store_id);
   }
-  const payload = tokenPayload({ ...updated, is_guest: req.user.is_guest });
-  const expiresIn = updated.role === 'seller' ? '12h' : '30d';
+  const activeStoreId = req.user.store_id || updated.store_id;
+  const activeRole = req.user.role || updated.role;
+  const payload = tokenPayload({ ...updated, store_id: activeStoreId, role: activeRole, is_guest: req.user.is_guest });
+  const expiresIn = activeRole === 'seller' ? '12h' : '30d';
   const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn });
 
   res.json({ ok: true, token, user: payload });
@@ -811,8 +912,8 @@ router.post('/password', requireAuth, passwordChangeRateLimiter, async (req, res
     return res.status(400).json({ error: 'New password must be at least 6 characters' });
   }
   const { rows } = await pool.query(
-    'SELECT * FROM users WHERE id = $1 AND store_id = $2',
-    [req.user.id, req.user.store_id]
+    'SELECT * FROM users WHERE id = $1',
+    [req.user.id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'User not found' });
   const user = rows[0];
@@ -834,17 +935,19 @@ router.post('/password', requireAuth, passwordChangeRateLimiter, async (req, res
        is_passwordless = false,
        token_version = COALESCE(token_version, 1) + 1,
        is_preset = false
-     WHERE id = $2 AND store_id = $3
+     WHERE id = $2
      RETURNING *`,
-    [hash, req.user.id, req.user.store_id]
+    [hash, req.user.id]
   );
   const updated = updatedRes.rows[0];
   if (!updated) return res.status(404).json({ error: 'User not found' });
-  if (updated.role === 'admin') {
-    await retirePresetAccounts(pool, updated.store_id);
+  if (req.user.role === 'admin') {
+    await retirePresetAccounts(pool, req.user.store_id);
   }
-  const payload = tokenPayload({ ...updated, is_guest: req.user.is_guest });
-  const expiresIn = updated.role === 'seller' ? '12h' : '30d';
+  const activeStoreId = req.user.store_id || updated.store_id;
+  const activeRole = req.user.role || updated.role;
+  const payload = tokenPayload({ ...updated, store_id: activeStoreId, role: activeRole, is_guest: req.user.is_guest });
+  const expiresIn = activeRole === 'seller' ? '12h' : '30d';
   const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn });
 
   res.json({ ok: true, token, user: payload });
@@ -858,8 +961,8 @@ router.post('/avatar', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'Invalid avatar image format or size' });
   }
   const { rows } = await pool.query(
-    'UPDATE users SET avatar_url = $1 WHERE id = $2 AND store_id = $3 RETURNING id, name, email, avatar_url',
-    [avatar_url ? String(avatar_url).trim() : null, req.user.id, req.user.store_id]
+    'UPDATE users SET avatar_url = $1 WHERE id = $2 RETURNING id, name, email, avatar_url',
+    [avatar_url ? String(avatar_url).trim() : null, req.user.id]
   );
   res.json({ ok: true, user: rows[0] });
 });
@@ -921,6 +1024,548 @@ router.put('/store', requireAuth, requireAdmin, async (req, res) => {
   );
   if (!rows[0]) return res.status(404).json({ error: 'Store not found' });
   res.json(rows[0]);
+});
+
+// ---- Google Sign-In / Sign-Up & Multi-Store Management ----
+
+// GET /api/auth/google/config — Public client configuration (never exposes secrets)
+router.get('/google/config', (req, res) => {
+  const clientId = getPublicGoogleClientId();
+  res.json({
+    enabled: isGoogleAuthEnabled(),
+    client_id: clientId,
+  });
+});
+
+// POST /api/auth/google — Verify Google ID token; sign in existing owner/manager
+// or return a short-lived onboarding token for new store creation.
+router.post('/google', googleAuthRateLimiter, async (req, res) => {
+  try {
+    const { id_token, device_id } = req.body || {};
+    const verified = await verifyGoogleIdToken(id_token);
+    if (!verified.ok) {
+      return res.status(verified.status).json({ error: verified.error });
+    }
+    const { sub, email, name, picture } = verified.profile;
+
+    // 1. Direct match by verified Google subject identifier
+    let userRes = await pool.query('SELECT * FROM users WHERE google_sub = $1 LIMIT 1', [sub]);
+    let user = userRes.rows[0] || null;
+
+    if (user && !user.active) {
+      return res.status(403).json({ error: 'This account has been deactivated.' });
+    }
+
+    // 2. Existing active owner/manager with the same verified email (auto-link once)
+    if (!user) {
+      const emailRes = await pool.query('SELECT * FROM users WHERE lower(email) = lower($1) LIMIT 1', [email]);
+      const existing = emailRes.rows[0] || null;
+      if (existing) {
+        if (!existing.active) {
+          return res.status(403).json({ error: 'This account has been deactivated.' });
+        }
+        if (existing.is_preset) {
+          return res.status(403).json({ error: 'Built-in demo accounts cannot be linked to Google.' });
+        }
+        if (existing.role === 'seller') {
+          return res.status(403).json({
+            error: 'Google Sign-In is for store owners and managers. Cashiers should tap their name or use their PIN.',
+          });
+        }
+        if (existing.google_sub && existing.google_sub !== sub) {
+          return res.status(409).json({
+            error: 'This email is already linked to a different Google account.',
+          });
+        }
+        // Refuse hijacking an unclaimed placeholder guest admin row
+        const guestCheck = await pool.query(
+          `SELECT 1 FROM users WHERE id = $1 AND (${GUEST_ADMIN_SQL})`,
+          [existing.id]
+        );
+        if (guestCheck.rows[0]) {
+          return res.status(409).json({
+            error: 'Please complete store setup before linking a Google account.',
+          });
+        }
+
+        const linkedRes = await pool.query(
+          `UPDATE users
+           SET google_sub = $1,
+               avatar_url = COALESCE(NULLIF(avatar_url, ''), $2),
+               last_login_at = now()
+           WHERE id = $3
+           RETURNING *`,
+          [sub, picture, existing.id]
+        );
+        user = linkedRes.rows[0];
+        await ensureStoreMembership(pool, user.id, user.store_id, user.role);
+        pool
+          .query(
+            "INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, 'google_account_linked', $3)",
+            [user.store_id, user.id, JSON.stringify({ email, via: 'sign_in' })]
+          )
+          .catch(() => {});
+      }
+    }
+
+    // 3. Brand-new Google user -> issue short-lived onboarding token for 1-step store creation
+    if (!user) {
+      const allowed = await areNewRegistrationsAllowed(pool);
+      if (!allowed) {
+        return res.status(403).json({ error: 'New store registrations are temporarily paused.' });
+      }
+      const onboardingToken = signGoogleOnboardingToken(verified.profile);
+      return res.json({
+        status: 'needs_store',
+        onboarding_token: onboardingToken,
+        profile: { name, email, picture },
+      });
+    }
+
+    if (user.role === 'seller') {
+      return res.status(403).json({
+        error: 'Google Sign-In is for store owners and managers. Cashiers should tap their name or use their PIN.',
+      });
+    }
+
+    // Check store suspension; if home store is suspended, fall back to another active membership if any
+    await ensureStoreMembership(pool, user.id, user.store_id, user.role);
+    const stores = await listUserStores(pool, user.id, user.store_id);
+    const activeStore = stores.find((s) => Number(s.id) === Number(user.store_id) && s.status !== 'suspended')
+      || stores.find((s) => s.status !== 'suspended')
+      || stores[0]
+      || null;
+
+    if (!activeStore) {
+      return res.status(403).json({ error: 'No store is currently assigned to this account.' });
+    }
+    if (activeStore.status === 'suspended') {
+      return res.status(403).json({ error: 'Store access has been suspended by platform administrator' });
+    }
+
+    pool
+      .query('UPDATE users SET last_login_at = now(), avatar_url = COALESCE(NULLIF(avatar_url, \'\'), $2) WHERE id = $1', [
+        user.id,
+        picture,
+      ])
+      .catch(() => {});
+
+    if (device_id) {
+      pool
+        .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1 AND store_id = $2', [
+          String(device_id),
+          activeStore.id,
+        ])
+        .catch(() => {});
+    }
+
+    const payload = tokenPayload({ ...user, store_id: activeStore.id, role: activeStore.role, is_guest: false });
+    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
+    const storeList = stores.map((s) => ({ ...s, is_current: Number(s.id) === Number(activeStore.id) }));
+
+    res.json({
+      status: 'signed_in',
+      token,
+      user: payload,
+      store: {
+        id: activeStore.id,
+        name: activeStore.name,
+        address: activeStore.address,
+        phone: activeStore.phone,
+        email: activeStore.email,
+        currency: activeStore.currency,
+        receipt_footer: activeStore.receipt_footer,
+        momo_number: activeStore.momo_number,
+        om_number: activeStore.om_number,
+        logo_url: activeStore.logo_url,
+      },
+      stores: storeList,
+    });
+  } catch (err) {
+    console.error('Google auth error:', err);
+    res.status(500).json({ error: 'Server error during Google sign-in' });
+  }
+});
+
+// POST /api/auth/google/complete-signup — Create the new store & owner account from a Google onboarding token
+router.post('/google/complete-signup', googleAuthRateLimiter, async (req, res) => {
+  const { onboarding_token, store_name, currency, phone, address, pin } = req.body || {};
+  const profile = verifyGoogleOnboardingToken(onboarding_token);
+  if (!profile) {
+    return res.status(401).json({ error: 'Google sign-up session expired. Please continue with Google again.' });
+  }
+
+  const cleanStoreName = typeof store_name === 'string' ? store_name.trim().slice(0, 120) : '';
+  if (cleanStoreName.length < 2) {
+    return res.status(400).json({ error: 'Store name is required (at least 2 characters)' });
+  }
+
+  let pinHash = null;
+  if (pin !== undefined && pin !== null && String(pin).trim().length > 0) {
+    const pinIssue = pinProblem(String(pin).trim());
+    if (pinIssue) return res.status(400).json({ error: pinIssue });
+    pinHash = await bcrypt.hash(String(pin).trim(), 10);
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const allowed = await areNewRegistrationsAllowed(client);
+    if (!allowed) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'New store registrations are temporarily paused.' });
+    }
+
+    const dup = await client.query(
+      'SELECT id FROM users WHERE google_sub = $1 OR lower(email) = lower($2) LIMIT 1',
+      [profile.sub, profile.email]
+    );
+    if (dup.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'An account with this Google profile already exists. Please sign in instead.' });
+    }
+
+    const storeCurrency = sanitizeCurrency(currency);
+    const storePhone = phone ? String(phone).trim().slice(0, 40) : null;
+    const storeAddress = address ? String(address).trim().slice(0, 240) : null;
+
+    const storeRes = await client.query(
+      `INSERT INTO stores (name, phone, address, currency, email, setup_completed)
+       VALUES ($1, $2, $3, $4, $5, true)
+       RETURNING id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url, status, plan`,
+      [cleanStoreName, storePhone, storeAddress, storeCurrency, profile.email]
+    );
+    const store = storeRes.rows[0];
+
+    // Passwordless by construction: owner signs in with Google (and optional PIN/password later).
+    const randomHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+    const userRes = await client.query(
+      `INSERT INTO users (
+         store_id, name, email, password_hash, pin_hash, pin_set_at,
+         role, max_discount_percent, avatar_url, google_sub,
+         active, is_passwordless, is_preset, last_login_at
+       )
+       VALUES ($1, $2, $3, $4, $5, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END,
+               'admin', 100, $6, $7, true, true, false, now())
+       RETURNING *`,
+      [store.id, profile.name, profile.email, randomHash, pinHash, profile.picture, profile.sub]
+    );
+    const user = userRes.rows[0];
+
+    await ensureStoreMembership(client, user.id, store.id, 'admin');
+
+    await client.query(
+      `INSERT INTO audit_logs (store_id, user_id, action, details)
+       VALUES ($1, $2, 'google_store_signup', $3)`,
+      [store.id, user.id, JSON.stringify({ email: profile.email, store_name: cleanStoreName })]
+    );
+
+    await client.query('COMMIT');
+
+    const payload = tokenPayload({ ...user, store_id: store.id, role: 'admin', is_guest: false });
+    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
+    const stores = [{ ...store, role: 'admin', is_current: true }];
+
+    res.status(201).json({
+      ok: true,
+      token,
+      user: payload,
+      store: {
+        id: store.id,
+        name: store.name,
+        address: store.address,
+        phone: store.phone,
+        email: store.email,
+        currency: store.currency,
+        receipt_footer: store.receipt_footer,
+        momo_number: store.momo_number,
+        om_number: store.om_number,
+        logo_url: store.logo_url,
+      },
+      stores,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'An account with this Google profile already exists.' });
+    }
+    console.error('Google complete-signup error:', err);
+    res.status(500).json({ error: 'Could not create store account' });
+  } finally {
+    client.release();
+  }
+});
+
+// POST /api/auth/google/link — Link Google identity to the signed-in owner/manager account
+router.post('/google/link', requireAuth, requireManager, googleAuthRateLimiter, async (req, res) => {
+  const { id_token } = req.body || {};
+  const verified = await verifyGoogleIdToken(id_token);
+  if (!verified.ok) {
+    return res.status(verified.status).json({ error: verified.error });
+  }
+  const { sub, email, picture } = verified.profile;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const conflictSub = await client.query(
+      'SELECT id FROM users WHERE google_sub = $1 AND id <> $2 LIMIT 1',
+      [sub, req.user.id]
+    );
+    if (conflictSub.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'This Google account is already linked to another MAGIDA account.' });
+    }
+
+    const currentRes = await client.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [req.user.id]);
+    const current = currentRes.rows[0];
+    if (!current || !current.active) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    // Replace placeholder *.local addresses with the verified Google email if unused.
+    let nextEmail = current.email;
+    if (/\.local$/i.test(current.email || '')) {
+      const emailCheck = await client.query(
+        'SELECT id FROM users WHERE lower(email) = lower($1) AND id <> $2 LIMIT 1',
+        [email, req.user.id]
+      );
+      if (!emailCheck.rows[0]) {
+        nextEmail = email;
+      }
+    }
+
+    const updatedRes = await client.query(
+      `UPDATE users
+       SET google_sub = $1,
+           email = $2,
+           avatar_url = COALESCE(NULLIF(avatar_url, ''), $3),
+           is_preset = false
+       WHERE id = $4
+       RETURNING *`,
+      [sub, nextEmail, picture, req.user.id]
+    );
+    const updated = updatedRes.rows[0];
+
+    await ensureStoreMembership(client, updated.id, req.user.store_id, req.user.role);
+    if (req.user.role === 'admin') {
+      await client.query('UPDATE stores SET setup_completed = true WHERE id = $1', [req.user.store_id]);
+      await retirePresetAccounts(client, req.user.store_id);
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (store_id, user_id, action, details)
+       VALUES ($1, $2, 'google_account_linked', $3)`,
+      [req.user.store_id, req.user.id, JSON.stringify({ email, via: 'settings' })]
+    );
+
+    await client.query('COMMIT');
+
+    const payload = tokenPayload({ ...updated, store_id: req.user.store_id, role: req.user.role, is_guest: false });
+    const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn: '30d' });
+    const stores = await listUserStores(pool, updated.id, req.user.store_id);
+    const storeRes = await pool.query(
+      'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
+      [req.user.store_id]
+    );
+
+    res.json({ ok: true, token, user: payload, store: storeRes.rows[0] || null, stores });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'This Google account is already linked to another MAGIDA account.' });
+    }
+    console.error('Google link error:', err);
+    res.status(500).json({ error: 'Could not link Google account' });
+  } finally {
+    client.release();
+  }
+});
+
+// DELETE /api/auth/google/link — Unlink Google identity (only if password or PIN remains set)
+router.delete('/google/link', requireAuth, requireManager, passwordChangeRateLimiter, async (req, res) => {
+  const { rows } = await pool.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [req.user.id]);
+  const user = rows[0];
+  if (!user) return res.status(404).json({ error: 'User not found' });
+
+  const hasPassword = Boolean(user.password_hash && !user.is_passwordless);
+  const hasPin = Boolean(user.pin_hash);
+  if (!hasPassword && !hasPin) {
+    return res.status(400).json({
+      error: 'Set a password or Admin PIN before disconnecting Google so you do not get locked out.',
+    });
+  }
+
+  const updatedRes = await pool.query(
+    'UPDATE users SET google_sub = NULL WHERE id = $1 RETURNING *',
+    [req.user.id]
+  );
+  const updated = updatedRes.rows[0];
+  pool
+    .query(
+      "INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, 'google_account_unlinked', $3)",
+      [req.user.store_id, req.user.id, JSON.stringify({ email: user.email })]
+    )
+    .catch(() => {});
+
+  const payload = tokenPayload({ ...updated, store_id: req.user.store_id, role: req.user.role, is_guest: false });
+  const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn: '30d' });
+  res.json({ ok: true, token, user: payload });
+});
+
+// GET /api/auth/stores — List stores accessible to the signed-in owner/manager
+router.get('/stores', requireAuth, requireManager, async (req, res) => {
+  await ensureStoreMembership(pool, req.user.id, req.user.store_id, req.user.role);
+  const stores = await listUserStores(pool, req.user.id, req.user.store_id);
+  res.json({ stores });
+});
+
+// POST /api/auth/stores — Create an additional store owned by the signed-in user and switch into it
+router.post('/stores', requireAuth, requireManager, googleAuthRateLimiter, async (req, res) => {
+  const { name, currency, phone, address, receipt_footer } = req.body || {};
+  const cleanName = typeof name === 'string' ? name.trim().slice(0, 120) : '';
+  if (cleanName.length < 2) {
+    return res.status(400).json({ error: 'Store name is required (at least 2 characters)' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Keep the user's current store membership guaranteed before adding the new store
+    await ensureStoreMembership(client, req.user.id, req.user.store_id, req.user.role);
+
+    const storeRes = await client.query(
+      `INSERT INTO stores (name, phone, address, currency, receipt_footer, email, setup_completed)
+       VALUES ($1, $2, $3, $4, $5, $6, true)
+       RETURNING id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url, status, plan`,
+      [
+        cleanName,
+        phone ? String(phone).trim().slice(0, 40) : null,
+        address ? String(address).trim().slice(0, 240) : null,
+        sanitizeCurrency(currency),
+        receipt_footer ? String(receipt_footer).trim().slice(0, 300) : null,
+        /\.local$/i.test(req.user.email || '') ? null : req.user.email,
+      ]
+    );
+    const store = storeRes.rows[0];
+    await ensureStoreMembership(client, req.user.id, store.id, 'admin');
+
+    const userRes = await client.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [req.user.id]);
+    const user = userRes.rows[0];
+
+    await client.query(
+      `INSERT INTO audit_logs (store_id, user_id, action, details)
+       VALUES ($1, $2, 'store_created', $3)`,
+      [store.id, req.user.id, JSON.stringify({ name: cleanName, currency: store.currency })]
+    );
+
+    await client.query('COMMIT');
+
+    const payload = tokenPayload({ ...user, store_id: store.id, role: 'admin', is_guest: false });
+    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
+    const stores = await listUserStores(pool, req.user.id, store.id);
+
+    res.status(201).json({
+      ok: true,
+      token,
+      user: payload,
+      store: {
+        id: store.id,
+        name: store.name,
+        address: store.address,
+        phone: store.phone,
+        email: store.email,
+        currency: store.currency,
+        receipt_footer: store.receipt_footer,
+        momo_number: store.momo_number,
+        om_number: store.om_number,
+        logo_url: store.logo_url,
+      },
+      stores,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Create store error:', err);
+    res.status(500).json({ error: 'Could not create store' });
+  } finally {
+    client.release();
+  }
+});
+
+// POST /api/auth/stores/switch — Issue a fresh JWT scoped to another store the user belongs to
+router.post('/stores/switch', requireAuth, requireManager, googleAuthRateLimiter, async (req, res) => {
+  const targetStoreId = parsePositiveInt(req.body?.store_id);
+  if (!targetStoreId) {
+    return res.status(400).json({ error: 'Valid store_id is required' });
+  }
+
+  const userRes = await pool.query('SELECT * FROM users WHERE id = $1 AND active = true LIMIT 1', [req.user.id]);
+  const user = userRes.rows[0];
+  if (!user) return res.status(401).json({ error: 'Account is no longer active' });
+
+  let targetRole = null;
+  if (Number(targetStoreId) === Number(user.store_id) && (user.role === 'admin' || user.role === 'manager')) {
+    targetRole = user.role;
+    await ensureStoreMembership(pool, user.id, targetStoreId, targetRole);
+  } else {
+    const memRes = await pool.query(
+      'SELECT role FROM store_memberships WHERE user_id = $1 AND store_id = $2 LIMIT 1',
+      [user.id, targetStoreId]
+    );
+    targetRole = memRes.rows[0]?.role || null;
+  }
+
+  if (!targetRole) {
+    return res.status(403).json({ error: 'You do not have access to this store.' });
+  }
+
+  const storeRes = await pool.query(
+    'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url, status, suspended_reason FROM stores WHERE id = $1 LIMIT 1',
+    [targetStoreId]
+  );
+  const store = storeRes.rows[0];
+  if (!store) return res.status(404).json({ error: 'Store not found' });
+  if (store.status === 'suspended') {
+    return res.status(403).json({
+      error: store.suspended_reason
+        ? `Store access suspended: ${store.suspended_reason}`
+        : 'Store access has been suspended by platform administrator',
+    });
+  }
+
+  pool
+    .query(
+      "INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, 'store_switched', $3)",
+      [targetStoreId, user.id, JSON.stringify({ from_store_id: req.user.store_id })]
+    )
+    .catch(() => {});
+
+  const payload = tokenPayload({ ...user, store_id: targetStoreId, role: targetRole, is_guest: false });
+  const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
+  const stores = await listUserStores(pool, user.id, targetStoreId);
+
+  res.json({
+    ok: true,
+    token,
+    user: payload,
+    store: {
+      id: store.id,
+      name: store.name,
+      address: store.address,
+      phone: store.phone,
+      email: store.email,
+      currency: store.currency,
+      receipt_footer: store.receipt_footer,
+      momo_number: store.momo_number,
+      om_number: store.om_number,
+      logo_url: store.logo_url,
+    },
+    stores,
+  });
 });
 
 module.exports = wrapRouter(router);

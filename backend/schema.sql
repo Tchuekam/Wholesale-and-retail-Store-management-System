@@ -894,5 +894,42 @@ ALTER TABLE scanned_receipts ADD CONSTRAINT scanned_receipts_payment_status_chec
 CREATE INDEX IF NOT EXISTS idx_scanned_receipts_store ON scanned_receipts(store_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scanned_receipts_fingerprint ON scanned_receipts(store_id, fingerprint) WHERE fingerprint IS NOT NULL;
 
+-- =============================================================================
+-- GOOGLE SIGN-IN / SIGN-UP & MULTI-STORE MEMBERSHIPS
+-- =============================================================================
+
+-- Verified Google subject identifier (`sub`) linked to a user identity row.
+-- Unique whenever set, so one Google identity never maps to two accounts.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub
+  ON users(google_sub) WHERE google_sub IS NOT NULL;
+
+-- Maps store owners and managers to every store they can access and switch
+-- between. Sellers stay bound to their single till via users.store_id.
+CREATE TABLE IF NOT EXISTS store_memberships (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (user_id, store_id)
+);
+
+ALTER TABLE store_memberships DROP CONSTRAINT IF EXISTS store_memberships_role_check;
+ALTER TABLE store_memberships ADD CONSTRAINT store_memberships_role_check
+  CHECK (role IN ('admin', 'manager'));
+
+CREATE INDEX IF NOT EXISTS idx_store_memberships_user ON store_memberships(user_id);
+CREATE INDEX IF NOT EXISTS idx_store_memberships_store ON store_memberships(store_id);
+
+-- Idempotent backfill: every existing active owner/manager gets membership to
+-- their home store so multi-store switching works out of the box.
+INSERT INTO store_memberships (user_id, store_id, role)
+SELECT id, store_id, role
+FROM users
+WHERE role IN ('admin', 'manager') AND active = true AND store_id IS NOT NULL
+ON CONFLICT (user_id, store_id) DO NOTHING;
+
+
 
 

@@ -130,8 +130,8 @@ async function verifyAccessToken(token, db = pool) {
     return { ok: false, status: 401, error: 'Invalid or expired token' };
   }
 
-  // Pairing tokens may ONLY be used on /api/devices/pairing/complete
-  if (payload.type === 'magida_pairing') {
+  // Pairing and Google signup onboarding tokens are never valid API access tokens
+  if (payload.type === 'magida_pairing' || payload.type === 'magida_google_signup') {
     return { ok: false, status: 401, error: 'Invalid token type' };
   }
 
@@ -190,6 +190,7 @@ async function verifyAccessToken(token, db = pool) {
 
     const userRes = await db.query(
       `SELECT id, store_id, role, name, email, active, max_discount_percent, avatar_url,
+              google_sub,
               COALESCE(token_version, 1) AS token_version,
               password_hash, pin_hash, is_passwordless
        FROM users WHERE id = $1`,
@@ -208,7 +209,36 @@ async function verifyAccessToken(token, db = pool) {
       return { ok: false, status: 401, error: 'Session has been revoked. Please sign in again.' };
     }
 
-    const storeCheck = await checkStoreActive(db, dbUser.store_id);
+    // Support multi-store switching for owners/managers via store_memberships.
+    // A token targeting a store other than the user's home store is only valid
+    // while an authoritative membership row grants access to that store.
+    let activeStoreId = dbUser.store_id;
+    let activeRole = dbUser.role;
+    const requestedStoreId = payload.store_id ? Number(payload.store_id) : null;
+    if (requestedStoreId && requestedStoreId !== Number(dbUser.store_id)) {
+      if (dbUser.role === 'seller') {
+        return { ok: false, status: 403, error: 'Access to this store is not permitted' };
+      }
+      try {
+        const memRes = await db.query(
+          'SELECT role FROM store_memberships WHERE user_id = $1 AND store_id = $2 LIMIT 1',
+          [dbUser.id, requestedStoreId]
+        );
+        const membership = memRes.rows[0];
+        if (!membership) {
+          return { ok: false, status: 403, error: 'Access to this store has been revoked' };
+        }
+        activeStoreId = requestedStoreId;
+        activeRole = membership.role;
+      } catch (memErr) {
+        if (memErr?.code === '42P01') {
+          return { ok: false, status: 403, error: 'Access to this store is not permitted' };
+        }
+        throw memErr;
+      }
+    }
+
+    const storeCheck = await checkStoreActive(db, activeStoreId);
     if (!storeCheck.ok) return storeCheck;
 
     // Hydrate req.user from authoritative DB state so role downgrades or
@@ -218,8 +248,9 @@ async function verifyAccessToken(token, db = pool) {
       device: null,
       user: {
         id: dbUser.id,
-        store_id: dbUser.store_id,
-        role: dbUser.role,
+        store_id: activeStoreId,
+        home_store_id: dbUser.store_id,
+        role: activeRole,
         name: dbUser.name,
         email: dbUser.email,
         max_discount_percent: Number(dbUser.max_discount_percent ?? 0),
@@ -227,6 +258,7 @@ async function verifyAccessToken(token, db = pool) {
         is_guest: Boolean(payload.is_guest),
         has_password: Boolean(dbUser.password_hash && !dbUser.is_passwordless),
         has_pin: Boolean(dbUser.pin_hash),
+        has_google: Boolean(dbUser.google_sub),
         jti: payload.jti || null,
         tv: Number(dbUser.token_version),
         exp: payload.exp || null,

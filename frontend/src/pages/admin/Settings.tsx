@@ -22,6 +22,7 @@ import {
   Sparkles,
   AlertCircle,
   ExternalLink,
+  Plus,
 } from 'lucide-react';
 import { api, setToken, shouldFallBackOffline } from '../../lib/api';
 import { queueOutboxAction } from '../../lib/offlineData';
@@ -35,6 +36,9 @@ import { setCurrency } from '../../lib/format';
 import { ReceiptSheet } from '../../components/Receipt';
 import { LanguageCard } from '../../components/LanguageCard';
 import { ImageUploader } from '../../components/ImageUploader';
+import { GoogleSignInButton } from '../../components/GoogleSignInButton';
+import { GoogleCreateStoreModal } from '../../components/GoogleCreateStoreModal';
+import { roleLabelKey } from '../../lib/people';
 import {
   getApiBase,
   getSavedServerUrl,
@@ -69,7 +73,7 @@ const SAMPLE_RECEIPT: ReceiptData = {
 const CURRENCIES = ['XAF', 'XOF', 'NGN', 'GHS', 'USD', 'EUR'];
 
 export default function Settings() {
-  const { store, user, refreshStore, claimAdminAccount, logout } = useAuth();
+  const { store, stores, user, offlineSession, refreshStore, claimAdminAccount, linkGoogleAccount, unlinkGoogleAccount, createStore, switchStore, logout } = useAuth();
   const toast = useToast();
   const confirm = useConfirm();
   const t = useT();
@@ -85,11 +89,24 @@ export default function Settings() {
       <AdminAccountSection
         user={user}
         claimAdminAccount={claimAdminAccount}
+        linkGoogleAccount={linkGoogleAccount}
+        unlinkGoogleAccount={unlinkGoogleAccount}
         logout={logout}
         refreshStore={refreshStore}
         toast={toast}
         confirm={confirm}
       />
+
+      {/* 1b. Multi-Store Management */}
+      {!user?.is_guest && !offlineSession && (
+        <MyStoresSection
+          store={store}
+          stores={stores}
+          createStore={createStore}
+          switchStore={switchStore}
+          toast={toast}
+        />
+      )}
 
       {/* 2. Device & Network Server Connection */}
       <NetworkConnectionSection toast={toast} />
@@ -113,6 +130,8 @@ export default function Settings() {
 function AdminAccountSection({
   user,
   claimAdminAccount,
+  linkGoogleAccount,
+  unlinkGoogleAccount,
   logout,
   refreshStore,
   toast,
@@ -120,6 +139,8 @@ function AdminAccountSection({
 }: {
   user: any;
   claimAdminAccount: (data: { name: string; email?: string; password?: string; pin?: string }) => Promise<void>;
+  linkGoogleAccount: (idToken: string) => Promise<void>;
+  unlinkGoogleAccount: () => Promise<void>;
   logout: () => void;
   refreshStore: () => Promise<void>;
   toast: ReturnType<typeof useToast>;
@@ -355,12 +376,15 @@ function AdminAccountSection({
               <div>
                 <h3 className="text-xs font-bold text-ink-900 dark:text-ink-50">{user?.name}</h3>
                 <p className="text-[11px] text-stone-500 font-medium">{user?.email}</p>
-                <div className="flex items-center gap-2 mt-1">
+                <div className="flex flex-wrap items-center gap-2 mt-1">
                   <span className="badge text-[10px] py-0 bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200">
                     {user?.has_password ? t('settings.hasPasswordBadge') : t('settings.noPasswordBadge')}
                   </span>
                   <span className="badge text-[10px] py-0 bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-300">
                     {user?.has_pin ? t('settings.hasPinBadge') : t('settings.noPinBadge')}
+                  </span>
+                  <span className="badge text-[10px] py-0 bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-300">
+                    {user?.has_google ? t('google.linkedBadge') : t('google.notLinkedBadge')}
                   </span>
                 </div>
               </div>
@@ -472,6 +496,64 @@ function AdminAccountSection({
               </button>
             </div>
           </form>
+        )}
+
+        {/* Google Account Linking */}
+        {!isGuest && (
+          <div className="inset-well p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-ink-900 dark:text-ink-50">
+                {user?.has_google ? t('google.linkedBadge') : t('google.linkAccount')}
+              </div>
+              <p className="text-[11px] text-stone-500 mt-0.5 leading-relaxed">
+                {t('google.manageHint')}
+              </p>
+            </div>
+            <div className="shrink-0 sm:w-56">
+              {user?.has_google ? (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!user?.has_password && !user?.has_pin) {
+                      toast.error(t('google.unlinkNeedBackup'));
+                      return;
+                    }
+                    const ok = await confirm({
+                      title: t('google.unlinkTitle'),
+                      message: t('google.unlinkBody'),
+                      confirmLabel: t('google.unlinkAccount'),
+                      destructive: true,
+                    });
+                    if (!ok) return;
+                    try {
+                      await unlinkGoogleAccount();
+                      toast.success(t('google.unlinkedToast'));
+                    } catch (err: any) {
+                      toast.error(err?.message || t('google.authFailed'));
+                    }
+                  }}
+                  className="btn-secondary w-full text-xs !py-1.5 px-3 rounded-full"
+                >
+                  {t('google.unlinkAccount')}
+                </button>
+              ) : (
+                <GoogleSignInButton
+                  compact
+                  labelKey="google.linkAccount"
+                  text="continue_with"
+                  onCredential={async (idToken) => {
+                    try {
+                      await linkGoogleAccount(idToken);
+                      toast.success(t('google.linkedToast'));
+                    } catch (err: any) {
+                      toast.error(err?.message || t('google.authFailed'));
+                    }
+                  }}
+                  onError={(msg) => toast.error(msg)}
+                />
+              )}
+            </div>
+          </div>
         )}
 
         {/* Admin PIN — the credential that guards this screen and everything like it. */}
@@ -661,6 +743,132 @@ function AdminPinStatus({ onSetPin }: { onSetPin: () => void }) {
       <button type="button" onClick={onSetPin} className="btn-secondary text-[11px] !py-1.5 !px-3 shrink-0">
         {t('adminPin.setPin')}
       </button>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 1b. Multi-Store Management                                                 */
+/* -------------------------------------------------------------------------- */
+
+function MyStoresSection({
+  store,
+  stores,
+  createStore,
+  switchStore,
+  toast,
+}: {
+  store: StoreProfile | null;
+  stores: { id: number; name: string; currency: string; role: 'admin' | 'manager'; status?: string; is_current: boolean }[];
+  createStore: (data: { name: string; currency: string; phone?: string; address?: string }) => Promise<void>;
+  switchStore: (storeId: number) => Promise<void>;
+  toast: ReturnType<typeof useToast>;
+}) {
+  const t = useT();
+  const [createOpen, setCreateOpen] = useState(false);
+  const [switchingId, setSwitchingId] = useState<number | null>(null);
+
+  async function handleSwitch(storeId: number, storeName: string) {
+    setSwitchingId(storeId);
+    try {
+      await switchStore(storeId);
+      toast.success(t('stores.switchedToast', { name: storeName }));
+    } catch (err: any) {
+      if (typeof err?.message === 'string' && err.message.startsWith('PENDING_SYNC:')) {
+        toast.error(t('stores.pendingSyncBlocked', { count: err.message.split(':')[1] || '1' }));
+      } else {
+        toast.error(err?.message || t('stores.switchFailed'));
+      }
+    } finally {
+      setSwitchingId(null);
+    }
+  }
+
+  return (
+    <div className="card overflow-hidden">
+      <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-3.5 border-b border-black/5">
+        <div className="flex items-center gap-2 min-w-0">
+          <Store size={16} className="text-ink/40 shrink-0" />
+          <h2 className="font-display font-bold text-sm truncate">{t('stores.myStores')}</h2>
+        </div>
+        <button
+          type="button"
+          onClick={() => setCreateOpen(true)}
+          className="btn-secondary text-xs !py-1.5 !px-3 rounded-full shrink-0"
+        >
+          <Plus size={13} />
+          <span>{t('stores.newStore')}</span>
+        </button>
+      </div>
+
+      <div className="p-4 sm:p-5 space-y-3">
+        <p className="text-xs text-stone-500">{t('stores.myStoresSubtitle')}</p>
+
+        <div className="space-y-2">
+          {(stores.length > 0
+            ? stores
+            : store?.id
+              ? [{ id: store.id, name: store.name || 'MAGIDA', currency: store.currency, role: 'admin' as const, is_current: true }]
+              : []
+          ).map((item) => {
+            const current = item.is_current || item.id === store?.id;
+            const suspended = item.status === 'suspended';
+            return (
+              <div
+                key={item.id}
+                className="inset-well p-3 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">
+                      {item.name}
+                    </span>
+                    {current && (
+                      <span className="badge text-[10px] py-0 bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200">
+                        {t('stores.currentBadge')}
+                      </span>
+                    )}
+                    {suspended && (
+                      <span className="badge text-[10px] py-0 bg-rose-100 text-rose-700 dark:bg-rose-900/60 dark:text-rose-200">
+                        {t('stores.suspendedBadge')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-stone-500 mt-0.5">
+                    {t(roleLabelKey(item.role))} · {item.currency}
+                  </div>
+                </div>
+                {!current && (
+                  <button
+                    type="button"
+                    disabled={switchingId !== null || suspended}
+                    onClick={() => handleSwitch(item.id, item.name)}
+                    className="btn-secondary text-xs !py-1.5 !px-3 rounded-full shrink-0"
+                  >
+                    {switchingId === item.id && <Loader2 size={12} className="animate-spin" />}
+                    <span>{t('stores.openStore')}</span>
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <GoogleCreateStoreModal
+        open={createOpen}
+        mode="new_store"
+        onClose={() => setCreateOpen(false)}
+        onSubmit={async (data) => {
+          await createStore({
+            name: data.store_name,
+            currency: data.currency,
+            phone: data.phone,
+            address: data.address,
+          });
+          setCreateOpen(false);
+        }}
+      />
     </div>
   );
 }

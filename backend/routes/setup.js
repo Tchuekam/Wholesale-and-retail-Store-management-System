@@ -35,6 +35,7 @@ function tokenPayload(user) {
     is_guest: isGuest,
     has_password: Boolean(user.password_hash && !user.is_passwordless && user.password_hash !== '$2a$10$VXdqxqYHSJlERCi2D6w7uOBMNpyntocmdNUia/L87KJxAcVkk.Xfa'),
     has_pin: Boolean(user.pin_hash),
+    has_google: Boolean(user.google_sub || user.has_google),
   };
 }
 
@@ -253,6 +254,14 @@ router.post('/init', async (req, res) => {
       }
     }
 
+    // Ensure the owner holds an admin membership row for multi-store switching.
+    await client.query(
+      `INSERT INTO store_memberships (user_id, store_id, role)
+       VALUES ($1, $2, 'admin')
+       ON CONFLICT (user_id, store_id) DO UPDATE SET role = 'admin'`,
+      [owner.id, storeId]
+    );
+
     if (!wasClaimed) {
       // Claiming the store ends every session that was opened while it was
       // unclaimed. Guest sessions are minted for anyone who asks, so a guest
@@ -342,6 +351,14 @@ router.post('/init', async (req, res) => {
       if (!upserted.rows[0]) {
         await client.query('ROLLBACK');
         return conflict(res, `The email ${staffEmail} is already in use by another account`);
+      }
+      if (staffRole === 'manager') {
+        await client.query(
+          `INSERT INTO store_memberships (user_id, store_id, role)
+           VALUES ($1, $2, 'manager')
+           ON CONFLICT (user_id, store_id) DO UPDATE SET role = 'manager'`,
+          [upserted.rows[0].id, storeId]
+        );
       }
     }
 
