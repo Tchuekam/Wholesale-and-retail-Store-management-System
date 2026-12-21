@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Sparkles, X, Maximize2 } from 'lucide-react';
+import { X, Maximize2 } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useT } from '../lib/i18n';
 import { useAuth } from '../lib/auth';
@@ -41,9 +41,9 @@ export function GlobalAgentWidget() {
           type="button"
           onClick={() => setOpen(true)}
           aria-label={t('agent.fabLabel')}
-          className="fixed right-4 bottom-24 md:bottom-6 z-40 inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 shadow-lg hover:bg-black dark:hover:bg-white transition active:scale-95 text-xs font-bold"
+          className="fixed right-4 bottom-24 md:bottom-6 z-40 inline-flex items-center gap-2.5 pl-3 pr-4 py-2.5 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 shadow-lg hover:bg-black dark:hover:bg-white transition active:scale-95 text-xs font-bold"
         >
-          <Sparkles size={15} />
+          <span className="magida-orb-sm w-4 h-4 shrink-0" aria-hidden="true" />
           <span>{t('agent.fabLabel')}</span>
         </button>
       )}
@@ -63,9 +63,7 @@ export function GlobalAgentWidget() {
           <aside className="relative w-full max-w-md h-dvh bg-white dark:bg-stone-900 border-l border-stone-200 dark:border-stone-800 shadow-2xl flex flex-col z-10 pt-safe pb-safe">
             <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-stone-200/70 dark:border-stone-800 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 flex items-center justify-center shrink-0">
-                  <Sparkles size={15} />
-                </div>
+                <div className="magida-orb-sm w-7 h-7 shrink-0" aria-hidden="true" />
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{t('agent.title')}</div>
                   <div className="text-[10px] text-stone-400 truncate">Ctrl+K</div>
