@@ -31,6 +31,9 @@ import {
   Check,
   X,
   ReceiptText,
+  AlertTriangle,
+  ShieldCheck,
+  Wand2,
 } from 'lucide-react';
 import { ProductDigitalizer } from '../../components/ProductDigitalizer';
 import { ReceiptScanner } from '../../components/ReceiptScanner';
@@ -64,19 +67,63 @@ import { formatMoney } from '../../lib/format';
 
 type CameraPhase = 'starting' | 'live' | 'frozen' | 'denied' | 'unavailable';
 type ApplyMode = 'set_stock' | 'add_stock' | 'categorize_only';
-type CounterMode = 'digitize' | 'receipt' | 'visual' | 'teach' | 'barcode_tally';
+type CounterMode = 'ai_inspect' | 'digitize' | 'receipt' | 'visual' | 'teach' | 'barcode_tally';
+type InspectTask = 'shelf_audit' | 'price_check' | 'expiry_damage' | 'visual_checkout' | 'ask_ai';
+
+interface VisionProviderInfo {
+  id: string;
+  name: string;
+  configured: boolean;
+  keys: number;
+  models: number;
+}
+
+interface VisionInspectResult {
+  mode: 'cloud_ai' | 'local_fallback';
+  cloud_ai_ready: boolean;
+  provider: string;
+  task: InspectTask;
+  headline: string | null;
+  summary: string | null;
+  score: number | null;
+  findings: { severity: 'critical' | 'warning' | 'ok' | 'info'; title: string; detail: string }[];
+  matched_items: {
+    label: string;
+    matched_product_id: number | null;
+    matched_product_name: string | null;
+    catalog_price: number | null;
+    current_stock: number | null;
+    count: number;
+    detected_price: number | null;
+    expiry_date: string | null;
+    condition: 'good' | 'damaged' | 'near_expiry' | 'expired';
+  }[];
+  price_mismatches: {
+    product_name: string;
+    matched_product_id: number | null;
+    tag_price: number;
+    catalog_price: number;
+    diff: number;
+    note: string | null;
+  }[];
+  recommendations: string[];
+}
 
 interface VisionCapabilities {
   cloud_ai_ready: boolean;
   provider: string;
   gemini_configured?: boolean;
   groq_configured?: boolean;
+  openrouter_configured?: boolean;
+  mistral_configured?: boolean;
+  github_configured?: boolean;
   gemini_source?: 'store' | 'server' | 'none';
   groq_source?: 'store' | 'server' | 'none';
   store_gemini_masked?: string | null;
   store_groq_masked?: string | null;
   gemini_model?: string;
   groq_vision_model?: string;
+  vision_providers?: VisionProviderInfo[];
   signatures_count?: number;
   trained_products_count?: number;
 }
@@ -126,17 +173,36 @@ export default function VisualCounter() {
   // Camera state
   const initialModeParam = searchParams.get('mode');
   const [counterMode, setCounterMode] = useState<CounterMode>(
-    initialModeParam === 'digitize' || initialModeParam === 'receipt' || initialModeParam === 'visual' || initialModeParam === 'teach' || initialModeParam === 'barcode_tally'
+    initialModeParam === 'ai_inspect' ||
+      initialModeParam === 'digitize' ||
+      initialModeParam === 'receipt' ||
+      initialModeParam === 'visual' ||
+      initialModeParam === 'teach' ||
+      initialModeParam === 'barcode_tally'
       ? initialModeParam
-      : 'digitize'
+      : 'ai_inspect'
   );
 
   useEffect(() => {
     const m = searchParams.get('mode');
-    if (m === 'digitize' || m === 'receipt' || m === 'visual' || m === 'teach' || m === 'barcode_tally') {
+    if (
+      m === 'ai_inspect' ||
+      m === 'digitize' ||
+      m === 'receipt' ||
+      m === 'visual' ||
+      m === 'teach' ||
+      m === 'barcode_tally'
+    ) {
       setCounterMode(m);
     }
   }, [searchParams]);
+
+  // AI Vision Lab & AI focus state
+  const [inspectTask, setInspectTask] = useState<InspectTask>('shelf_audit');
+  const [inspectQuestion, setInspectQuestion] = useState('');
+  const [inspecting, setInspecting] = useState(false);
+  const [inspectResult, setInspectResult] = useState<VisionInspectResult | null>(null);
+  const [promptHint, setPromptHint] = useState('');
   const [cameraPhase, setCameraPhase] = useState<CameraPhase>('starting');
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [torchAvailable, setTorchAvailable] = useState(false);
@@ -578,8 +644,9 @@ export default function VisualCounter() {
               image_base64: base64,
               mime_type: 'image/jpeg',
               language,
+              prompt_hint: promptHint.trim() || undefined,
             },
-            { timeout: 26000 }
+            { timeout: 28000 }
           );
 
           if (res?.mode === 'cloud_ai' && Array.isArray(res.items) && res.items.length > 0) {
@@ -702,14 +769,88 @@ export default function VisualCounter() {
     }
   }
 
+  /** Run Cloud AI Vision Lab inspection on a captured or uploaded frame */
+  async function runAiLabInspection(
+    canvas: HTMLCanvasElement,
+    base64: string,
+    dataUrl: string,
+    overrideTask?: InspectTask
+  ) {
+    const targetTask = overrideTask || inspectTask;
+    setInspecting(true);
+    try {
+      frozenCanvasRef.current = canvas;
+      setFrozenUrl(dataUrl);
+      setCameraPhase('frozen');
+      const res = await api.post<VisionInspectResult>(
+        '/vision/inspect',
+        {
+          image_base64: base64,
+          mime_type: 'image/jpeg',
+          task: targetTask,
+          question: inspectQuestion.trim() || undefined,
+          language,
+        },
+        { timeout: 35_000, noRetry: true }
+      );
+      setInspectResult(res);
+      setLastEngineUsed(res.provider || null);
+    } catch (err: any) {
+      toast.error(err?.message || 'AI Vision inspection failed');
+    } finally {
+      setInspecting(false);
+    }
+  }
+
+  function handleRunAiLabClick(overrideTask?: InspectTask) {
+    if (overrideTask) setInspectTask(overrideTask);
+    if (cameraPhase === 'frozen' && frozenCanvasRef.current && frozenUrl) {
+      const base64 = frozenUrl.replace(/^data:image\/\w+;base64,/, '');
+      void runAiLabInspection(frozenCanvasRef.current, base64, frozenUrl, overrideTask);
+      return;
+    }
+    if (videoRef.current && cameraPhase === 'live') {
+      const frame = captureFrameAsJpeg(videoRef.current, 1080, 0.84);
+      void runAiLabInspection(frame.canvas, frame.base64, frame.dataUrl, overrideTask);
+      return;
+    }
+    toast.info(t('vision.captureFirstHint'));
+  }
+
+  function handleSendInspectedItemsToPos() {
+    const matched = (inspectResult?.matched_items || []).filter((it) => it.matched_product_id && it.count > 0);
+    if (matched.length === 0) {
+      toast.error(t('vision.noMatchedForPos'));
+      return;
+    }
+    try {
+      sessionStorage.setItem(
+        VISION_POS_HANDOFF_KEY,
+        JSON.stringify(matched.map((m) => ({ product_id: m.matched_product_id, quantity: m.count })))
+      );
+      toast.success(t('vision.sentToPos', { count: matched.reduce((s, m) => s + m.count, 0) }));
+      navigate('/pos');
+    } catch {
+      toast.error('Could not transfer items to POS');
+    }
+  }
+
   function runFrameAnalysis(source: HTMLVideoElement | HTMLImageElement) {
     const frame = captureFrameAsJpeg(source, 1080, 0.84);
+    if (counterMode === 'ai_inspect') {
+      void runAiLabInspection(frame.canvas, frame.base64, frame.dataUrl);
+      return;
+    }
     analyzeCanvasFrame(frame.canvas, frame.base64, frame.dataUrl);
   }
 
   function handleReanalyzeFrozen() {
     if (!frozenCanvasRef.current || !frozenUrl) return;
     const base64 = frozenUrl.replace(/^data:image\/\w+;base64,/, '');
+    if (counterMode === 'ai_inspect') {
+      void runAiLabInspection(frozenCanvasRef.current, base64, frozenUrl);
+      return;
+    }
     setSessionItems([]);
     analyzeCanvasFrame(frozenCanvasRef.current, base64, frozenUrl);
   }
@@ -1309,8 +1450,16 @@ export default function VisualCounter() {
           <p className="text-xs text-stone-500 dark:text-stone-400">{t('vision.subtitle')}</p>
         </div>
 
-        {/* 5 Mode Switcher Pills */}
+        {/* 6 Mode Switcher Pills */}
         <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => selectMode('ai_inspect')}
+            className={counterMode === 'ai_inspect' ? 'chip-on' : 'chip-off'}
+            data-testid="vision-mode-ai-lab"
+          >
+            <Wand2 size={14} /> {t('vision.modeAiLab')}
+          </button>
           <button
             type="button"
             onClick={() => selectMode('digitize')}
@@ -1374,6 +1523,32 @@ export default function VisualCounter() {
               <X size={14} />
             </button>
           </div>
+
+          {Array.isArray(capabilities.vision_providers) && capabilities.vision_providers.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-bold text-stone-600 dark:text-stone-300">{t('vision.aiProvidersActive')}</div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                {capabilities.vision_providers.map((vp) => (
+                  <div
+                    key={vp.id}
+                    className="px-2.5 py-1.5 rounded-xl bg-stone-50 dark:bg-stone-800/80 border border-stone-200/70 dark:border-stone-700/70 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-bold truncate">{vp.name.split(' ')[0]}</span>
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          vp.configured ? 'bg-emerald-500' : 'bg-stone-300 dark:bg-stone-600'
+                        }`}
+                      />
+                    </div>
+                    <div className="text-[10px] text-stone-400">
+                      {vp.keys} key(s) · {vp.models}m
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <form onSubmit={handleSaveCloudKeys} className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="inset-well space-y-2">
@@ -1439,7 +1614,10 @@ export default function VisualCounter() {
             </div>
 
             <div className="md:col-span-2 flex items-center justify-between gap-2 flex-wrap">
-              <span className="text-[11px] text-stone-400">{t('vision.cloudKeyPrivacyNote')}</span>
+              <div className="space-y-0.5">
+                <div className="text-[11px] text-stone-500 dark:text-stone-400">{t('vision.multiKeyHint')}</div>
+                <div className="text-[11px] text-stone-400">{t('vision.cloudKeyPrivacyNote')}</div>
+              </div>
               <button
                 type="submit"
                 disabled={savingKeys || (!geminiInput.trim() && !groqInput.trim())}
@@ -1658,12 +1836,12 @@ export default function VisualCounter() {
               </div>
             </div>
 
-            {/* Analyzing / Teaching overlay */}
-            {(analyzing || teaching) && (
+            {/* Analyzing / Teaching / Inspecting overlay */}
+            {(analyzing || teaching || inspecting) && (
               <div className="absolute inset-0 z-20 bg-stone-950/65 flex flex-col items-center justify-center gap-2 text-white">
                 <Loader2 size={28} className="animate-spin" />
                 <span className="text-xs font-semibold">
-                  {teaching ? t('vision.teachingProduct') : t('vision.analyzing')}
+                  {teaching ? t('vision.teachingProduct') : inspecting ? t('vision.inspecting') : t('vision.analyzing')}
                 </span>
               </div>
             )}
@@ -1748,12 +1926,20 @@ export default function VisualCounter() {
               ) : (
                 <button
                   type="button"
-                  disabled={cameraPhase !== 'live' || analyzing}
+                  disabled={cameraPhase !== 'live' || analyzing || inspecting}
                   onClick={handleCaptureClick}
                   className="btn-primary"
                   data-testid="vision-capture-btn"
                 >
-                  <ScanEye size={15} /> {t('vision.captureAndCount')}
+                  {counterMode === 'ai_inspect' ? (
+                    <>
+                      <Wand2 size={15} /> {t('vision.runAiInspect')}
+                    </>
+                  ) : (
+                    <>
+                      <ScanEye size={15} /> {t('vision.captureAndCount')}
+                    </>
+                  )}
                 </button>
               )}
 
@@ -1787,27 +1973,37 @@ export default function VisualCounter() {
             )}
           </div>
 
-          {/* Precision Sensitivity Slider (Visual Mode) */}
+          {/* Precision Sensitivity Slider + AI Focus Instruction (Visual Mode) */}
           {counterMode === 'visual' && (
-            <div className="inset-well !py-2.5 !px-3.5 flex items-center justify-between gap-3 flex-wrap">
-              <div className="flex items-center gap-2 text-xs font-semibold text-stone-700 dark:text-stone-300">
-                <Sliders size={13} className="text-stone-400" />
-                <span>{t('vision.sensitivityLabel')}</span>
-                <span className="badge-neutral tabular-nums">{Math.round(sensitivity * 100)}%</span>
+            <div className="space-y-2">
+              <div className="inset-well !py-2.5 !px-3.5 flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2 text-xs font-semibold text-stone-700 dark:text-stone-300">
+                  <Sliders size={13} className="text-stone-400" />
+                  <span>{t('vision.sensitivityLabel')}</span>
+                  <span className="badge-neutral tabular-nums">{Math.round(sensitivity * 100)}%</span>
+                </div>
+                <div className="flex items-center gap-2 flex-1 min-w-[160px] max-w-xs">
+                  <span className="text-[10px] text-stone-400">{t('vision.moreItems')}</span>
+                  <input
+                    type="range"
+                    min={0.16}
+                    max={0.68}
+                    step={0.02}
+                    value={sensitivity}
+                    onChange={(e) => setSensitivity(Number(e.target.value))}
+                    className="flex-1 accent-stone-900 dark:accent-stone-100 cursor-pointer"
+                  />
+                  <span className="text-[10px] text-stone-400">{t('vision.stricter')}</span>
+                </div>
               </div>
-              <div className="flex items-center gap-2 flex-1 min-w-[160px] max-w-xs">
-                <span className="text-[10px] text-stone-400">{t('vision.moreItems')}</span>
-                <input
-                  type="range"
-                  min={0.16}
-                  max={0.68}
-                  step={0.02}
-                  value={sensitivity}
-                  onChange={(e) => setSensitivity(Number(e.target.value))}
-                  className="flex-1 accent-stone-900 dark:accent-stone-100 cursor-pointer"
-                />
-                <span className="text-[10px] text-stone-400">{t('vision.stricter')}</span>
-              </div>
+              <input
+                type="text"
+                value={promptHint}
+                onChange={(e) => setPromptHint(e.target.value)}
+                placeholder={t('vision.focusHintPlaceholder')}
+                maxLength={200}
+                className="input !py-2 text-xs"
+              />
             </div>
           )}
 
@@ -1821,8 +2017,233 @@ export default function VisualCounter() {
           )}
         </div>
 
-        {/* RIGHT: Teach AI Studio OR Session Counting Tray */}
-        {counterMode === 'teach' ? (
+        {/* RIGHT: AI Vision Lab OR Teach AI Studio OR Session Counting Tray */}
+        {counterMode === 'ai_inspect' ? (
+          <div className="lg:col-span-5 card p-4 sm:p-5 space-y-4" data-testid="vision-ai-lab-panel">
+            <div>
+              <h2 className="font-display font-bold text-sm sm:text-base flex items-center gap-2">
+                <Wand2 size={16} className="text-indigo-600" />
+                {t('vision.aiLabTitle')}
+              </h2>
+              <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">{t('vision.aiLabSubtitle')}</p>
+            </div>
+
+            {!capabilities.cloud_ai_ready && (
+              <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/60 p-3 text-xs text-amber-800 dark:text-amber-200 space-y-2">
+                <p className="leading-relaxed">{t('vision.noCloudKeysLab')}</p>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAiConfig(true)}
+                    className="pill-action !py-1.5 !px-3 text-[11px]"
+                  >
+                    <KeyRound size={12} /> {t('vision.cloudBoostBtn')}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* 5 One-Tap AI Vision Missions */}
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ['shelf_audit', t('vision.taskShelfAudit')],
+                  ['price_check', t('vision.taskPriceCheck')],
+                  ['expiry_damage', t('vision.taskExpiryDamage')],
+                  ['visual_checkout', t('vision.taskVisualCheckout')],
+                  ['ask_ai', t('vision.taskAskAi')],
+                ] as const
+              ).map(([taskKey, label]) => (
+                <button
+                  key={taskKey}
+                  type="button"
+                  onClick={() => setInspectTask(taskKey)}
+                  className={inspectTask === taskKey ? 'chip-on text-xs' : 'chip-off text-xs'}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {/* Optional Custom Visual Question */}
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={inspectQuestion}
+                onChange={(e) => setInspectQuestion(e.target.value)}
+                placeholder={t('vision.askAiPlaceholder')}
+                maxLength={280}
+                className="input !py-2 text-xs flex-1 min-w-0"
+              />
+              <button
+                type="button"
+                disabled={inspecting || (cameraPhase !== 'live' && cameraPhase !== 'frozen')}
+                onClick={() => handleRunAiLabClick()}
+                className="pill-action !py-2 !px-3.5 text-xs shrink-0"
+                data-testid="vision-ai-lab-run-btn"
+              >
+                {inspecting ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+                <span>{t('vision.runAiInspect')}</span>
+              </button>
+            </div>
+
+            {/* AI Inspection Report */}
+            {!inspectResult ? (
+              <div className="inset-well py-10 px-4 text-center space-y-2">
+                <Wand2 size={28} className="mx-auto text-stone-300 dark:text-stone-600" />
+                <p className="text-xs text-stone-500 leading-relaxed">{t('vision.captureFirstHint')}</p>
+              </div>
+            ) : (
+              <div className="space-y-3 max-h-[480px] overflow-y-auto pr-0.5">
+                <div className="inset-well p-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-display font-bold text-sm text-ink-900 dark:text-ink-50">
+                        {inspectResult.headline || t('vision.aiLabTitle')}
+                      </div>
+                      <div className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 mt-0.5">
+                        {inspectResult.provider}
+                      </div>
+                    </div>
+                    {inspectResult.score != null && (
+                      <div className="px-2.5 py-1 rounded-xl bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 text-center shrink-0">
+                        <div className="text-[9px] uppercase opacity-75">{t('vision.healthScore')}</div>
+                        <div className="font-display font-extrabold text-sm tabular-nums">{inspectResult.score}/100</div>
+                      </div>
+                    )}
+                  </div>
+                  {inspectResult.summary && (
+                    <p className="text-xs text-stone-600 dark:text-stone-300 leading-relaxed">{inspectResult.summary}</p>
+                  )}
+                </div>
+
+                {/* Price Mismatches */}
+                {inspectResult.price_mismatches.length > 0 && (
+                  <div className="inset-well p-3 space-y-2">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">
+                      {t('vision.priceMismatchesTitle')}
+                    </div>
+                    <div className="space-y-1.5">
+                      {inspectResult.price_mismatches.map((pm, idx) => (
+                        <div
+                          key={idx}
+                          className="rounded-xl bg-white dark:bg-stone-900 border border-rose-200/70 dark:border-rose-900/60 p-2.5 text-xs space-y-1"
+                        >
+                          <div className="font-bold">{pm.product_name}</div>
+                          <div className="flex items-center justify-between text-[11px] tabular-nums">
+                            <span>
+                              {t('vision.shelfTagPrice')}: <strong>{formatMoney(pm.tag_price)}</strong>
+                            </span>
+                            <span>
+                              {t('vision.catalogPrice')}: <strong>{formatMoney(pm.catalog_price)}</strong>
+                            </span>
+                          </div>
+                          {pm.note && <div className="text-[11px] text-stone-500">{pm.note}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* AI Findings */}
+                {inspectResult.findings.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-stone-500 px-1">
+                      {t('vision.findingsTitle')}
+                    </div>
+                    {inspectResult.findings.map((f, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-xl border border-stone-200/70 dark:border-stone-800 bg-white dark:bg-stone-900 p-2.5 flex items-start gap-2 text-xs"
+                      >
+                        {f.severity === 'critical' || f.severity === 'warning' ? (
+                          <AlertTriangle
+                            size={14}
+                            className={`shrink-0 mt-0.5 ${f.severity === 'critical' ? 'text-rose-600' : 'text-amber-500'}`}
+                          />
+                        ) : (
+                          <ShieldCheck size={14} className="shrink-0 mt-0.5 text-emerald-600" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-bold text-ink-900 dark:text-ink-50">{f.title}</div>
+                          {f.detail && <div className="text-[11px] text-stone-500 mt-0.5">{f.detail}</div>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Recognized Catalog Items + 1-Tap Send to POS */}
+                {inspectResult.matched_items.length > 0 && (
+                  <div className="inset-well p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
+                        {t('vision.recognizedItemsTitle')}
+                      </span>
+                      {inspectResult.matched_items.some((m) => m.matched_product_id) && (
+                        <button
+                          type="button"
+                          onClick={handleSendInspectedItemsToPos}
+                          className="pill-action !py-1 !px-2.5 text-[11px]"
+                        >
+                          <ShoppingCart size={12} /> {t('vision.sendToPosCart')}
+                        </button>
+                      )}
+                    </div>
+                    <div className="space-y-1.5">
+                      {inspectResult.matched_items.map((it, idx) => (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-white dark:bg-stone-900 border border-stone-200/60 dark:border-stone-700/60 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold truncate">{it.matched_product_name || it.label}</div>
+                            <div className="text-[10px] text-stone-400">
+                              × {it.count}
+                              {it.catalog_price != null ? ` · ${formatMoney(it.catalog_price)}` : ''}
+                              {it.expiry_date ? ` · Exp: ${it.expiry_date}` : ''}
+                            </div>
+                          </div>
+                          <span
+                            className={
+                              it.condition === 'expired' || it.condition === 'damaged'
+                                ? 'badge-danger text-[10px] shrink-0'
+                                : it.condition === 'near_expiry'
+                                  ? 'badge-warning text-[10px] shrink-0'
+                                  : it.matched_product_id
+                                    ? 'badge-success text-[10px] shrink-0'
+                                    : 'badge-neutral text-[10px] shrink-0'
+                            }
+                          >
+                            {it.condition !== 'good'
+                              ? it.condition
+                              : it.matched_product_id
+                                ? t('vision.matchedBadge')
+                                : t('vision.unmatchedBadge')}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Recommendations */}
+                {inspectResult.recommendations.length > 0 && (
+                  <div className="inset-well p-3 space-y-1.5">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
+                      {t('vision.recommendationsTitle')}
+                    </div>
+                    <ul className="space-y-1 text-xs text-stone-700 dark:text-stone-200 list-disc pl-4">
+                      {inspectResult.recommendations.map((rec, idx) => (
+                        <li key={idx}>{rec}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : counterMode === 'teach' ? (
           <div className="lg:col-span-5 card p-4 sm:p-5 space-y-4" data-testid="vision-teach-panel">
             <div>
               <h2 className="font-display font-bold text-sm sm:text-base flex items-center gap-2">

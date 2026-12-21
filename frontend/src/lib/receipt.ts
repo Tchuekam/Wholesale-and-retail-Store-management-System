@@ -17,6 +17,10 @@ export interface ReceiptData {
   seller_name: string;
   customer_name?: string;
   customer_phone?: string;
+  /** Database ID when persisted on the server (proforma or sale). */
+  proforma_id?: number;
+  sale_id?: number;
+  edited?: boolean;
   /**
    * A quote, not a sale. Nothing has been paid, no stock has moved and no record
    * exists on the server — so the payment block is replaced by a validity date

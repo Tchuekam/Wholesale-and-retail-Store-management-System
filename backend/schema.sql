@@ -948,6 +948,59 @@ CREATE TABLE IF NOT EXISTS agent_memories (
 
 CREATE INDEX IF NOT EXISTS idx_agent_memories_store ON agent_memories(store_id, updated_at DESC);
 
+-- =============================================================================
+-- SAVED RECEIPT CORRECTIONS & PERSISTENT PROFORMAS (QUOTES)
+-- =============================================================================
+
+-- Audit metadata on corrected sales receipts (financial edits always preserve
+-- original created_at and write a full before/after diff to audit_logs).
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS edited_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS edit_reason TEXT;
+
+-- Persistent proforma quotes that can be saved from POS or Admin, edited anytime
+-- if there is a mistake, reprinted/shared, or converted directly into a sale.
+CREATE TABLE IF NOT EXISTS proformas (
+  id SERIAL PRIMARY KEY,
+  local_id TEXT UNIQUE,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  proforma_number TEXT NOT NULL,
+  seller_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  customer_name TEXT,
+  customer_phone TEXT,
+  subtotal NUMERIC(12,2) NOT NULL DEFAULT 0,
+  discount NUMERIC(12,2) NOT NULL DEFAULT 0,
+  total NUMERIC(12,2) NOT NULL DEFAULT 0,
+  valid_until TIMESTAMPTZ,
+  note TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  converted_sale_id INTEGER REFERENCES sales(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ,
+  edited_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+);
+
+ALTER TABLE proformas DROP CONSTRAINT IF EXISTS proformas_status_check;
+ALTER TABLE proformas ADD CONSTRAINT proformas_status_check
+  CHECK (status IN ('open', 'converted', 'cancelled'));
+
+CREATE INDEX IF NOT EXISTS idx_proformas_store_date ON proformas(store_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_proformas_number ON proformas(store_id, proforma_number);
+
+CREATE TABLE IF NOT EXISTS proforma_items (
+  id SERIAL PRIMARY KEY,
+  proforma_id INTEGER NOT NULL REFERENCES proformas(id) ON DELETE CASCADE,
+  product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+  product_name TEXT NOT NULL,
+  category_name TEXT,
+  quantity NUMERIC(12,2) NOT NULL,
+  unit_price NUMERIC(12,2) NOT NULL,
+  subtotal NUMERIC(12,2) NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proforma_items_proforma ON proforma_items(proforma_id);
+
+
 
 
 

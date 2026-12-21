@@ -12,7 +12,9 @@ import { formatMoney, uuid } from '../../lib/format';
 import { useAuth } from '../../lib/auth';
 import { useT } from '../../lib/i18n';
 import { runSync, refreshPendingCount } from '../../lib/sync';
+import { api } from '../../lib/api';
 import { ReceiptModal } from '../../components/Receipt';
+import { ReceiptEditorModal } from '../../components/ReceiptEditorModal';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { SkeletonTiles } from '../../components/ui/Skeleton';
 import { ProductTile } from './ProductTile';
@@ -106,6 +108,7 @@ export default function POS() {
   const [quoting, setQuoting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
+  const [editingSavedProforma, setEditingSavedProforma] = useState<any | null>(null);
   const [scanning, setScanning] = useState(false);
   const [digitizing, setDigitizing] = useState(false);
   const [priceEdit, setPriceEdit] = useState<PriceEdit | null>(null);
@@ -489,19 +492,50 @@ export default function POS() {
     try {
       const createdAt = new Date().toISOString();
       const quoteNumber = await nextProformaNumber();
+      const validUntil = proformaValidUntil(createdAt);
+      const quoteItems = cart.map((l) => ({
+        product_id: l.product_id,
+        product_name: l.product_name,
+        category_name: l.category_name,
+        quantity: l.quantity,
+        unit_price: l.unit_price,
+        subtotal: l.unit_price * l.quantity,
+      }));
+
+      // Best-effort save to server so the proforma can be reopened, edited, or converted later.
+      let savedServerProforma: any = null;
+      try {
+        savedServerProforma = await api.post(
+          '/proformas',
+          {
+            local_id: uuid(),
+            proforma_number: quoteNumber,
+            customer_name: buyerName || null,
+            customer_phone: buyerPhone || null,
+            valid_until: validUntil,
+            discount,
+            items: quoteItems,
+          },
+          { timeout: 5000, noRetry: true }
+        );
+      } catch {
+        // Offline or hub unreachable — still show the printable quote without blocking POS
+      }
+
       setReceipt({
-        receipt_number: quoteNumber,
-        created_at: createdAt,
+        proforma_id: savedServerProforma?.id ? Number(savedServerProforma.id) : undefined,
+        receipt_number: savedServerProforma?.proforma_number || quoteNumber,
+        created_at: savedServerProforma?.created_at || createdAt,
         seller_name: user?.name || '',
         customer_name: buyerName || undefined,
         customer_phone: buyerPhone || undefined,
         is_proforma: true,
-        valid_until: proformaValidUntil(createdAt),
-        items: cart.map((l) => ({
-          product_name: l.product_name,
-          quantity: l.quantity,
-          unit_price: l.unit_price,
-          subtotal: l.unit_price * l.quantity,
+        valid_until: savedServerProforma?.valid_until || validUntil,
+        items: quoteItems.map((i) => ({
+          product_name: i.product_name,
+          quantity: i.quantity,
+          unit_price: i.unit_price,
+          subtotal: i.subtotal,
         })),
         subtotal,
         discount,
@@ -1198,7 +1232,59 @@ export default function POS() {
         />
       )}
 
-      {receipt && <ReceiptModal receipt={receipt} onClose={() => setReceipt(null)} closeLabel={t('receipt.newSale')} />}
+      {receipt && (
+        <ReceiptModal
+          receipt={receipt}
+          onClose={() => setReceipt(null)}
+          closeLabel={t('receipt.newSale')}
+          onEdit={
+            receipt.is_proforma && receipt.proforma_id
+              ? () => {
+                  setEditingSavedProforma({
+                    id: receipt.proforma_id,
+                    reference: receipt.receipt_number,
+                    customer_name: receipt.customer_name,
+                    customer_phone: receipt.customer_phone,
+                    discount: receipt.discount,
+                    valid_until: receipt.valid_until,
+                    items: receipt.items,
+                  });
+                }
+              : undefined
+          }
+        />
+      )}
+
+      {editingSavedProforma && (
+        <ReceiptEditorModal
+          mode="proforma"
+          initial={editingSavedProforma}
+          onClose={() => setEditingSavedProforma(null)}
+          onSaved={(updated) => {
+            setEditingSavedProforma(null);
+            setReceipt({
+              proforma_id: Number(updated.id),
+              receipt_number: updated.proforma_number,
+              created_at: updated.created_at,
+              seller_name: updated.seller_name || user?.name || '',
+              customer_name: updated.customer_name || undefined,
+              customer_phone: updated.customer_phone || undefined,
+              is_proforma: true,
+              valid_until: updated.valid_until || undefined,
+              items: (updated.items || []).map((i: any) => ({
+                product_name: i.product_name,
+                quantity: Number(i.quantity),
+                unit_price: Number(i.unit_price),
+                subtotal: Number(i.subtotal),
+              })),
+              subtotal: Number(updated.subtotal ?? updated.total),
+              discount: Number(updated.discount ?? 0),
+              total: Number(updated.total),
+              payment_method: payment,
+            });
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -29,11 +29,17 @@ const MAX_SIGNATURES_PER_PRODUCT = 8;
 const MAX_SIGNATURES_PER_STORE = 600;
 const MAX_THUMBNAIL_LEN = 160 * 1024;
 
+function splitKeyList(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  return raw.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
 function maskApiKey(raw) {
-  const s = typeof raw === 'string' ? raw.trim() : '';
-  if (!s) return null;
-  if (s.length <= 10) return '••••••••';
-  return `${s.slice(0, 6)}••••${s.slice(-4)}`;
+  const list = splitKeyList(raw);
+  if (list.length === 0) return null;
+  const first = list[0];
+  const masked = first.length <= 10 ? '••••••••' : `${first.slice(0, 6)}••••${first.slice(-4)}`;
+  return list.length > 1 ? `${masked} (+${list.length - 1})` : masked;
 }
 
 async function getStoreVisionKeys(storeId) {
@@ -43,12 +49,16 @@ async function getStoreVisionKeys(storeId) {
       [storeId]
     );
     const row = r.rows[0] || {};
+    const geminiKeys = splitKeyList(row.vision_gemini_key);
+    const groqKeys = splitKeyList(row.vision_groq_key);
     return {
-      geminiKey: typeof row.vision_gemini_key === 'string' && row.vision_gemini_key.trim() ? row.vision_gemini_key.trim() : null,
-      groqKey: typeof row.vision_groq_key === 'string' && row.vision_groq_key.trim() ? row.vision_groq_key.trim() : null,
+      geminiKey: geminiKeys[0] || null,
+      groqKey: groqKeys[0] || null,
+      geminiKeys,
+      groqKeys,
     };
   } catch (err) {
-    if (err?.code === '42703') return { geminiKey: null, groqKey: null };
+    if (err?.code === '42703') return { geminiKey: null, groqKey: null, geminiKeys: [], groqKeys: [] };
     throw err;
   }
 }
@@ -150,10 +160,13 @@ router.get('/digitizer-status', requireAuth, async (req, res) => {
   const storeId = req.user.store_id;
   const storeKeys = await getStoreVisionKeys(storeId);
   const poolStatus = aiPool.getPoolStatus();
-  const geminiConfigured = (poolStatus.gemini?.healthyKeys || 0) > 0 || Boolean(storeKeys.geminiKey);
-  const groqConfigured = (poolStatus.groq?.healthyKeys || 0) > 0 || Boolean(storeKeys.groqKey);
+  const geminiConfigured = (poolStatus.gemini?.totalKeys || 0) > 0 || storeKeys.geminiKeys.length > 0;
+  const groqConfigured = (poolStatus.groq?.totalKeys || 0) > 0 || storeKeys.groqKeys.length > 0;
+  const openrouterConfigured = (poolStatus.openrouter?.totalKeys || 0) > 0;
+  const mistralConfigured = (poolStatus.mistral?.totalKeys || 0) > 0;
+  const githubConfigured = (poolStatus.github?.totalKeys || 0) > 0;
   res.json({
-    cloud_ai_ready: geminiConfigured || groqConfigured,
+    cloud_ai_ready: geminiConfigured || groqConfigured || openrouterConfigured || mistralConfigured || githubConfigured,
   });
 });
 
@@ -174,32 +187,44 @@ router.get('/capabilities', requireAuth, requireManager, async (req, res) => {
   ]);
 
   const poolStatus = aiPool.getPoolStatus();
-  const envGeminiReady = (poolStatus.gemini?.healthyKeys || 0) > 0;
-  const envGroqReady = (poolStatus.groq?.healthyKeys || 0) > 0;
-  const geminiConfigured = envGeminiReady || Boolean(storeKeys.geminiKey);
-  const groqConfigured = envGroqReady || Boolean(storeKeys.groqKey);
-  const cloudReady = geminiConfigured || groqConfigured;
+  const envGeminiReady = (poolStatus.gemini?.totalKeys || 0) > 0;
+  const envGroqReady = (poolStatus.groq?.totalKeys || 0) > 0;
+  const geminiConfigured = envGeminiReady || storeKeys.geminiKeys.length > 0;
+  const groqConfigured = envGroqReady || storeKeys.groqKeys.length > 0;
+  const openrouterConfigured = (poolStatus.openrouter?.totalKeys || 0) > 0;
+  const mistralConfigured = (poolStatus.mistral?.totalKeys || 0) > 0;
+  const githubConfigured = (poolStatus.github?.totalKeys || 0) > 0;
+  const cloudReady = geminiConfigured || groqConfigured || openrouterConfigured || mistralConfigured || githubConfigured;
 
-  let provider = 'On-Device Neural Vision (MediaPipe)';
-  if (geminiConfigured && groqConfigured) {
-    provider = `Gemini Vision (${aiPool.geminiVisionModel}) + Groq Vision`;
-  } else if (geminiConfigured) {
-    provider = `Gemini Vision (${aiPool.geminiVisionModel})`;
-  } else if (groqConfigured) {
-    provider = `Groq Vision (${aiPool.groqVisionModel})`;
-  }
+  const activeNames = [];
+  if (geminiConfigured) activeNames.push(`Gemini (${aiPool.geminiVisionModel})`);
+  if (groqConfigured) activeNames.push('Groq Llama 4');
+  if (openrouterConfigured) activeNames.push('OpenRouter VL');
+  if (mistralConfigured) activeNames.push('Mistral Pixtral');
+  if (githubConfigured) activeNames.push('GitHub Vision');
+  const provider = activeNames.length > 0 ? activeNames.join(' → ') : 'On-Device Neural Vision (MediaPipe)';
 
   res.json({
     cloud_ai_ready: cloudReady,
     provider,
     gemini_configured: geminiConfigured,
     groq_configured: groqConfigured,
-    gemini_source: storeKeys.geminiKey ? 'store' : envGeminiReady ? 'server' : 'none',
-    groq_source: storeKeys.groqKey ? 'store' : envGroqReady ? 'server' : 'none',
-    store_gemini_masked: maskApiKey(storeKeys.geminiKey),
-    store_groq_masked: maskApiKey(storeKeys.groqKey),
+    openrouter_configured: openrouterConfigured,
+    mistral_configured: mistralConfigured,
+    github_configured: githubConfigured,
+    gemini_source: storeKeys.geminiKeys.length > 0 ? 'store' : envGeminiReady ? 'server' : 'none',
+    groq_source: storeKeys.groqKeys.length > 0 ? 'store' : envGroqReady ? 'server' : 'none',
+    store_gemini_masked: maskApiKey(storeKeys.geminiKeys.join(',')),
+    store_groq_masked: maskApiKey(storeKeys.groqKeys.join(',')),
     gemini_model: aiPool.geminiVisionModel,
     groq_vision_model: aiPool.groqVisionModel,
+    vision_providers: [
+      { id: 'gemini', name: 'Google Gemini Vision', configured: geminiConfigured, keys: (poolStatus.gemini?.totalKeys || 0) + storeKeys.geminiKeys.length, models: aiPool.geminiVisionModels.length },
+      { id: 'groq', name: 'Groq Llama 4 Vision', configured: groqConfigured, keys: (poolStatus.groq?.totalKeys || 0) + storeKeys.groqKeys.length, models: aiPool.groqVisionModels.length },
+      { id: 'openrouter', name: 'OpenRouter Free VL', configured: openrouterConfigured, keys: poolStatus.openrouter?.totalKeys || 0, models: aiPool.openrouterVisionModels.length },
+      { id: 'mistral', name: 'Mistral Pixtral', configured: mistralConfigured, keys: poolStatus.mistral?.totalKeys || 0, models: aiPool.mistralVisionModels.length },
+      { id: 'github', name: 'GitHub Models Vision', configured: githubConfigured, keys: poolStatus.github?.totalKeys || 0, models: aiPool.githubVisionModels.length },
+    ],
     signatures_count: Number(sigStats.rows[0]?.total || 0),
     trained_products_count: Number(sigStats.rows[0]?.products || 0),
     catalog_products: Number(prods.rows[0]?.count || 0),
@@ -207,7 +232,7 @@ router.get('/capabilities', requireAuth, requireManager, async (req, res) => {
   });
 });
 
-// PUT /api/vision/config — Admin-only per-store optional Gemini / Groq Vision API keys
+// PUT /api/vision/config — Admin-only per-store optional Gemini / Groq Vision API keys (supports comma-separated pools)
 router.put('/config', requireAuth, requireAdmin, async (req, res) => {
   const storeId = req.user.store_id;
   const { gemini_api_key, groq_api_key, test = false } = req.body || {};
@@ -218,9 +243,10 @@ router.put('/config', requireAuth, requireAdmin, async (req, res) => {
 
   if (gemini_api_key !== undefined) {
     const clean = typeof gemini_api_key === 'string' ? gemini_api_key.trim() : '';
-    if (clean.length > 256) return res.status(400).json({ error: 'Gemini API key is too long' });
-    if (clean && test) {
-      const check = await aiPool.testVisionKey('gemini', clean);
+    if (clean.length > 4000) return res.status(400).json({ error: 'Gemini API key list is too long' });
+    const firstKey = splitKeyList(clean)[0] || '';
+    if (firstKey && test) {
+      const check = await aiPool.testVisionKey('gemini', firstKey);
       testResults.gemini = check;
       if (!check.ok) {
         return res.status(400).json({ error: `Gemini key check failed: ${check.error}`, test_results: testResults });
@@ -232,9 +258,10 @@ router.put('/config', requireAuth, requireAdmin, async (req, res) => {
 
   if (groq_api_key !== undefined) {
     const clean = typeof groq_api_key === 'string' ? groq_api_key.trim() : '';
-    if (clean.length > 256) return res.status(400).json({ error: 'Groq API key is too long' });
-    if (clean && test) {
-      const check = await aiPool.testVisionKey('groq', clean);
+    if (clean.length > 4000) return res.status(400).json({ error: 'Groq API key list is too long' });
+    const firstKey = splitKeyList(clean)[0] || '';
+    if (firstKey && test) {
+      const check = await aiPool.testVisionKey('groq', firstKey);
       testResults.groq = check;
       if (!check.ok) {
         return res.status(400).json({ error: `Groq key check failed: ${check.error}`, test_results: testResults });
@@ -266,16 +293,20 @@ router.put('/config', requireAuth, requireAdmin, async (req, res) => {
 
   const freshKeys = await getStoreVisionKeys(storeId);
   const poolStatus = aiPool.getPoolStatus();
-  const geminiConfigured = (poolStatus.gemini?.healthyKeys || 0) > 0 || Boolean(freshKeys.geminiKey);
-  const groqConfigured = (poolStatus.groq?.healthyKeys || 0) > 0 || Boolean(freshKeys.groqKey);
+  const geminiConfigured = (poolStatus.gemini?.totalKeys || 0) > 0 || freshKeys.geminiKeys.length > 0;
+  const groqConfigured = (poolStatus.groq?.totalKeys || 0) > 0 || freshKeys.groqKeys.length > 0;
+  const otherVisionConfigured =
+    (poolStatus.openrouter?.totalKeys || 0) > 0 ||
+    (poolStatus.mistral?.totalKeys || 0) > 0 ||
+    (poolStatus.github?.totalKeys || 0) > 0;
 
   res.json({
     ok: true,
-    cloud_ai_ready: geminiConfigured || groqConfigured,
+    cloud_ai_ready: geminiConfigured || groqConfigured || otherVisionConfigured,
     gemini_configured: geminiConfigured,
     groq_configured: groqConfigured,
-    store_gemini_masked: maskApiKey(freshKeys.geminiKey),
-    store_groq_masked: maskApiKey(freshKeys.groqKey),
+    store_gemini_masked: maskApiKey(freshKeys.geminiKeys.join(',')),
+    store_groq_masked: maskApiKey(freshKeys.groqKeys.join(',')),
     test_results: testResults,
   });
 });
@@ -387,7 +418,7 @@ router.delete('/signatures/:id', requireAuth, requireManager, async (req, res) =
 
 // POST /api/vision/analyze
 router.post('/analyze', requireAuth, requireManager, async (req, res) => {
-  const { image_base64, mime_type, language } = req.body || {};
+  const { image_base64, mime_type, language, prompt_hint } = req.body || {};
 
   if (typeof image_base64 !== 'string' || image_base64.trim().length < 64) {
     return res.status(400).json({ error: 'Valid base64 camera image is required' });
@@ -436,8 +467,9 @@ router.post('/analyze', requireAuth, requireManager, async (req, res) => {
     })),
     categories: categories.map((c) => c.name),
     language: language || 'en',
-    extraGeminiKeys: storeKeys.geminiKey ? [storeKeys.geminiKey] : [],
-    extraGroqKeys: storeKeys.groqKey ? [storeKeys.groqKey] : [],
+    customHint: typeof prompt_hint === 'string' && prompt_hint.trim() ? prompt_hint.trim().slice(0, 220) : null,
+    extraGeminiKeys: storeKeys.geminiKeys,
+    extraGroqKeys: storeKeys.groqKeys,
   });
 
   if (!aiResult) {
@@ -798,8 +830,8 @@ router.post('/digitize', requireAuth, async (req, res) => {
     currency,
     language: language || 'en',
     barcodeHint: cleanBarcodeHint,
-    extraGeminiKeys: storeKeys.geminiKey ? [storeKeys.geminiKey] : [],
-    extraGroqKeys: storeKeys.groqKey ? [storeKeys.groqKey] : [],
+    extraGeminiKeys: storeKeys.geminiKeys,
+    extraGroqKeys: storeKeys.groqKeys,
   });
 
   if (!aiResult || !aiResult.product) {
@@ -1238,8 +1270,8 @@ router.post('/receipt/scan', requireAuth, requireManager, async (req, res) => {
     customers,
     currency,
     language: language || 'en',
-    extraGeminiKeys: storeKeys.geminiKey ? [storeKeys.geminiKey] : [],
-    extraGroqKeys: storeKeys.groqKey ? [storeKeys.groqKey] : [],
+    extraGeminiKeys: storeKeys.geminiKeys,
+    extraGroqKeys: storeKeys.groqKeys,
   });
 
   if (!aiResult || !aiResult.receipt) {
@@ -1923,6 +1955,122 @@ router.get('/receipts', requireAuth, requireManager, async (req, res) => {
     if (err?.code === '42P01') return res.json({ receipts: [] });
     throw err;
   }
+});
+
+// POST /api/vision/inspect — AI Vision Lab (Shelf Audit, Price Tag Check, Expiry/Damage, Visual Checkout, Visual Q&A)
+router.post('/inspect', requireAuth, requireManager, async (req, res) => {
+  const { image_base64, mime_type, task = 'shelf_audit', question = '', language = 'en' } = req.body || {};
+  const img = parseBase64Image(image_base64, mime_type);
+  if (img.error) return res.status(img.status).json({ error: img.error });
+
+  const allowedTasks = ['shelf_audit', 'price_check', 'expiry_damage', 'visual_checkout', 'ask_ai'];
+  const safeTask = allowedTasks.includes(task) ? task : 'shelf_audit';
+  const storeId = req.user.store_id;
+
+  const [storeRes, productsRes, categoriesRes, storeKeys] = await Promise.all([
+    pool.query(`SELECT currency FROM stores WHERE id = $1`, [storeId]),
+    pool.query(
+      `SELECT p.id, p.name, p.price, p.cost, p.stock_quantity, p.unit, p.barcode, c.name AS category_name
+       FROM products p LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.store_id = $1 AND p.active = true
+       ORDER BY p.name ASC LIMIT 250`,
+      [storeId]
+    ),
+    pool.query(`SELECT id, name FROM categories WHERE store_id = $1 ORDER BY name ASC`, [storeId]),
+    getStoreVisionKeys(storeId),
+  ]);
+
+  const currency = storeRes.rows[0]?.currency || 'XAF';
+  const products = productsRes.rows;
+  const categories = categoriesRes.rows;
+
+  const aiRes = await aiPool.aiInspectStoreImage({
+    imageBase64: img.cleanBase64,
+    mimeType: img.detectedMime,
+    task: safeTask,
+    question: cleanStr(question, 300) || '',
+    catalog: products.map((p) => ({
+      id: Number(p.id),
+      name: p.name,
+      price: Number(p.price),
+      stock: Number(p.stock_quantity),
+      unit: p.unit,
+      category: p.category_name || 'General',
+    })),
+    categories: categories.map((c) => c.name),
+    currency,
+    language,
+    extraGeminiKeys: storeKeys.geminiKeys,
+    extraGroqKeys: storeKeys.groqKeys,
+  });
+
+  if (!aiRes || !aiRes.result) {
+    return res.json({
+      mode: 'local_fallback',
+      cloud_ai_ready: false,
+      provider: 'On-Device Neural Vision (Cloud AI keys not configured)',
+      task: safeTask,
+      headline: null,
+      summary: null,
+      score: null,
+      findings: [],
+      matched_items: [],
+      price_mismatches: [],
+      recommendations: [],
+    });
+  }
+
+  const raw = aiRes.result;
+  const matchedItems = (Array.isArray(raw.matched_items) ? raw.matched_items : []).slice(0, 40).map((it) => {
+    const prod = matchCatalogProduct({ matched_product_id: it.matched_product_id, label: it.label, name: it.label }, products);
+    return {
+      label: cleanStr(it.label, 120) || prod?.name || 'Item',
+      matched_product_id: prod ? Number(prod.id) : null,
+      matched_product_name: prod ? prod.name : null,
+      catalog_price: prod ? Number(prod.price) : null,
+      current_stock: prod ? Number(prod.stock_quantity) : null,
+      count: Math.max(1, Math.min(999, Math.round(Number(it.count) || 1))),
+      detected_price: it.detected_price != null && Number.isFinite(Number(it.detected_price)) ? Number(it.detected_price) : null,
+      expiry_date: cleanStr(it.expiry_date, 40),
+      condition: ['good', 'damaged', 'near_expiry', 'expired'].includes(it.condition) ? it.condition : 'good',
+    };
+  });
+
+  const priceMismatches = (Array.isArray(raw.price_mismatches) ? raw.price_mismatches : []).slice(0, 30).map((pm) => {
+    const prod = matchCatalogProduct({ matched_product_id: pm.matched_product_id, label: pm.product_name, name: pm.product_name }, products);
+    const catalogPrice = prod ? Number(prod.price) : Number(pm.catalog_price) || 0;
+    const tagPrice = Number(pm.tag_price) || 0;
+    return {
+      product_name: cleanStr(pm.product_name, 120) || prod?.name || 'Item',
+      matched_product_id: prod ? Number(prod.id) : null,
+      tag_price: tagPrice,
+      catalog_price: catalogPrice,
+      diff: Math.round((tagPrice - catalogPrice) * 100) / 100,
+      note: cleanStr(pm.note, 200),
+    };
+  });
+
+  const findings = (Array.isArray(raw.findings) ? raw.findings : []).slice(0, 20).map((f) => ({
+    severity: ['critical', 'warning', 'ok', 'info'].includes(f.severity) ? f.severity : 'info',
+    title: cleanStr(f.title, 120) || 'Finding',
+    detail: cleanStr(f.detail, 320) || '',
+  }));
+
+  res.json({
+    mode: 'cloud_ai',
+    cloud_ai_ready: true,
+    provider: aiRes.provider,
+    task: safeTask,
+    headline: cleanStr(raw.headline, 160),
+    summary: cleanStr(raw.summary, 600),
+    score: raw.score != null && Number.isFinite(Number(raw.score)) ? Math.max(0, Math.min(100, Math.round(Number(raw.score)))) : null,
+    findings,
+    matched_items: matchedItems,
+    price_mismatches: priceMismatches,
+    recommendations: Array.isArray(raw.recommendations)
+      ? raw.recommendations.map((r) => cleanStr(String(r || ''), 240)).filter(Boolean).slice(0, 8)
+      : [],
+  });
 });
 
 module.exports = wrapRouter(router);

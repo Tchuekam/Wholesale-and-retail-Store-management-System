@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Printer, Share2, X, CheckCircle2, Clock } from 'lucide-react';
+import { Printer, Share2, X, CheckCircle2, Clock, Pencil } from 'lucide-react';
 import { formatMoney, formatFullDateTime, formatDate, paymentLabel } from '../lib/format';
 import { printReceipt, shareReceipt, type ReceiptData } from '../lib/receipt';
 import { useAuth } from '../lib/auth';
@@ -153,10 +153,14 @@ export function ReceiptModal({
   receipt,
   onClose,
   closeLabel,
+  onEdit,
+  editLabel,
 }: {
   receipt: ReceiptData;
   onClose: () => void;
   closeLabel?: string;
+  onEdit?: () => void;
+  editLabel?: string;
 }) {
   const { store } = useAuth();
   const t = useT();
@@ -195,6 +199,11 @@ export function ReceiptModal({
           <button onClick={handleShare} className="btn-ghost !py-3">
             <Share2 size={16} /> {t('receipt.share')}
           </button>
+          {onEdit && (
+            <button type="button" onClick={onEdit} className="btn-secondary col-span-2 !py-2.5 text-sm">
+              <Pencil size={15} /> {editLabel || (receipt.is_proforma ? t('proforma.editButton') : t('sales.editReceipt'))}
+            </button>
+          )}
           <button onClick={onClose} className="btn-primary col-span-2 !py-3.5 text-base">
             {/* The cart is untouched behind a quote, so say so rather than "Done". */}
             {receipt.is_proforma ? t('receipt.backToCart') : closeLabel ?? t('common.done')}

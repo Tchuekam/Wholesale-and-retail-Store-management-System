@@ -1,6 +1,7 @@
 const express = require('express');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
+const { applyStockMovement } = require('../lib/stock');
 const { buildBriefing } = require('../lib/briefing');
 const { computeBusinessPredictions } = require('../lib/predictions');
 const { aiPool } = require('../lib/aiFallbackPool');
@@ -541,11 +542,14 @@ router.get('/sales/list', requireAuth, requireManager, async (req, res) => {
   const [rows, count] = await Promise.all([
     pool.query(
       `SELECT s.id, s.local_id, s.receipt_number, s.subtotal, s.discount, s.total, s.payment_method,
-              s.amount_paid, s.status, s.created_at, s.synced_at, s.customer_name, s.customer_phone,
-              s.discount_over_limit,
+              s.amount_paid, s.payment_reference, s.status, s.created_at, s.synced_at, s.updated_at,
+              s.edit_reason, s.customer_name, s.customer_phone, s.discount_over_limit,
               COALESCE(u.name, 'Unknown Seller') AS seller_name,
+              eu.name AS edited_by_name,
               (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) AS item_count
-       FROM sales s LEFT JOIN users u ON u.id = s.seller_id
+       FROM sales s
+       LEFT JOIN users u ON u.id = s.seller_id
+       LEFT JOIN users eu ON eu.id = s.edited_by
        WHERE ${where}
        ORDER BY s.created_at DESC
        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
@@ -591,7 +595,10 @@ router.get('/sales/:id', requireAuth, async (req, res) => {
   const saleId = parsePositiveInt(req.params.id);
   if (!saleId) return res.status(400).json({ error: 'Invalid sale ID' });
   const sale = await pool.query(
-    `SELECT s.*, COALESCE(u.name, 'Unknown Seller') AS seller_name FROM sales s LEFT JOIN users u ON u.id = s.seller_id
+    `SELECT s.*, COALESCE(u.name, 'Unknown Seller') AS seller_name, eu.name AS edited_by_name
+     FROM sales s
+     LEFT JOIN users u ON u.id = s.seller_id
+     LEFT JOIN users eu ON eu.id = s.edited_by
      WHERE s.id = $1 AND s.store_id = $2`,
     [saleId, req.user.store_id]
   );
@@ -600,11 +607,297 @@ router.get('/sales/:id', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'You can only view your own sales' });
   }
   const items = await pool.query(
-    `SELECT product_id, product_name, category_name, quantity, unit_price, subtotal
+    `SELECT id, product_id, product_name, category_name, quantity, unit_price, cost_price, subtotal
      FROM sale_items WHERE sale_id = $1 ORDER BY id ASC`,
     [saleId]
   );
   res.json({ ...sale.rows[0], items: items.rows });
+});
+
+// PUT /api/reports/sales/:id — Edit an already-saved receipt/sale safely.
+// Atomically reconciles inventory stock deltas, linked customer spend, and
+// writes a full before/after audit trail in `audit_logs`.
+router.put('/sales/:id', requireAuth, requireManager, async (req, res) => {
+  const saleId = parsePositiveInt(req.params.id);
+  if (!saleId) return res.status(400).json({ error: 'Invalid sale ID' });
+
+  const storeId = req.user.store_id;
+  const userId = req.user.id;
+  const body = req.body || {};
+
+  const VALID_METHODS = ['cash', 'momo', 'om', 'card', 'credit', 'other'];
+  const MAX_MONEY = 999999999.99;
+  const MAX_QTY = 1000000;
+  const clamp = (v, fb = 0) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(0, Math.min(Math.round(n * 100) / 100, MAX_MONEY)) : fb;
+  };
+  const cleanText = (v, max) => {
+    if (typeof v !== 'string') return null;
+    const s = v.replace(/\s+/g, ' ').trim().slice(0, max);
+    return s || null;
+  };
+
+  if (!Array.isArray(body.items) || body.items.length === 0) {
+    return res.status(400).json({ error: 'Receipt must contain at least one item' });
+  }
+  if (body.items.length > 200) {
+    return res.status(400).json({ error: 'Too many line items (maximum 200)' });
+  }
+
+  const nextItems = [];
+  for (const raw of body.items) {
+    const name = cleanText(raw?.product_name, 200);
+    const qty = Math.min(Math.abs(Number(raw?.quantity) || 0), MAX_QTY);
+    if (!name || qty <= 0) continue;
+    const unitPrice = clamp(raw?.unit_price, 0);
+    const roundedQty = Math.round(qty * 100) / 100;
+    const subtotal = clamp(Math.round(unitPrice * roundedQty * 100) / 100, 0);
+    const pid = Number.isInteger(Number(raw?.product_id)) && Number(raw?.product_id) > 0 ? Number(raw.product_id) : null;
+    nextItems.push({
+      product_id: pid,
+      product_name: name,
+      category_name: cleanText(raw?.category_name, 100),
+      quantity: roundedQty,
+      unit_price: unitPrice,
+      cost_price: raw?.cost_price !== undefined && raw?.cost_price !== null ? clamp(raw.cost_price, 0) : null,
+      subtotal,
+    });
+  }
+  if (nextItems.length === 0) {
+    return res.status(400).json({ error: 'At least one item with positive quantity is required' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const saleRes = await client.query(
+      `SELECT * FROM sales WHERE id = $1 AND store_id = $2 FOR UPDATE`,
+      [saleId, storeId]
+    );
+    const existingSale = saleRes.rows[0];
+    if (!existingSale) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Sale not found' });
+    }
+
+    const oldItemsRes = await client.query(
+      `SELECT id, product_id, product_name, category_name, quantity, unit_price, cost_price, subtotal
+       FROM sale_items WHERE sale_id = $1 ORDER BY id ASC`,
+      [saleId]
+    );
+    const oldItems = oldItemsRes.rows;
+
+    // Validate all referenced product_ids belong to this store and fetch cost/floor/category
+    const referencedIds = [
+      ...new Set([
+        ...oldItems.map((i) => (i.product_id ? Number(i.product_id) : null)).filter(Boolean),
+        ...nextItems.map((i) => i.product_id).filter(Boolean),
+      ]),
+    ];
+    const prodMap = new Map();
+    if (referencedIds.length > 0) {
+      const prodRes = await client.query(
+        `SELECT p.id, p.cost, p.min_price, c.name AS category_name
+         FROM products p LEFT JOIN categories c ON c.id = p.category_id
+         WHERE p.id = ANY($1::int[]) AND p.store_id = $2`,
+        [referencedIds, storeId]
+      );
+      for (const r of prodRes.rows) prodMap.set(Number(r.id), r);
+    }
+
+    // Preserve historical cost_price for items already on the receipt when unchanged
+    const oldCostByProduct = new Map();
+    const oldQtyByProduct = new Map();
+    for (const oi of oldItems) {
+      const pid = oi.product_id ? Number(oi.product_id) : null;
+      if (pid && prodMap.has(pid)) {
+        oldQtyByProduct.set(pid, (oldQtyByProduct.get(pid) || 0) + Number(oi.quantity));
+        if (!oldCostByProduct.has(pid)) oldCostByProduct.set(pid, Number(oi.cost_price || 0));
+      }
+    }
+
+    const newQtyByProduct = new Map();
+    for (const ni of nextItems) {
+      if (ni.product_id && prodMap.has(ni.product_id)) {
+        newQtyByProduct.set(ni.product_id, (newQtyByProduct.get(ni.product_id) || 0) + ni.quantity);
+      } else {
+        ni.product_id = null;
+      }
+    }
+
+    // Reconcile stock ledger per product: delta = oldQty - newQty
+    // positive delta => fewer units sold (restock via 'return'); negative => more sold ('sale')
+    const stockDeltas = [];
+    const allProductIds = new Set([...oldQtyByProduct.keys(), ...newQtyByProduct.keys()]);
+    for (const pid of allProductIds) {
+      const oldQ = oldQtyByProduct.get(pid) || 0;
+      const newQ = newQtyByProduct.get(pid) || 0;
+      const delta = Math.round((oldQ - newQ) * 100) / 100;
+      if (Math.abs(delta) < 0.001) continue;
+      await applyStockMovement(client, {
+        productId: pid,
+        storeId,
+        type: delta > 0 ? 'return' : 'sale',
+        quantity: delta,
+        note: `Receipt ${existingSale.receipt_number || `#${saleId}`} edited (${oldQ} -> ${newQ})`,
+        userId,
+        saleId,
+      });
+      stockDeltas.push({ product_id: pid, old_qty: oldQ, new_qty: newQ, delta });
+    }
+
+    const subtotal = clamp(nextItems.reduce((s, i) => s + i.subtotal, 0), 0);
+    const discount = Math.min(clamp(body.discount ?? existingSale.discount, 0), subtotal);
+    const total = clamp(Math.max(0, subtotal - discount), 0);
+    const paymentMethod = VALID_METHODS.includes(body.payment_method)
+      ? body.payment_method
+      : existingSale.payment_method;
+    const amountPaid = body.amount_paid !== undefined && body.amount_paid !== null
+      ? clamp(body.amount_paid, total)
+      : Math.max(total, Number(existingSale.amount_paid ?? total));
+    const customerName =
+      body.customer_name !== undefined ? cleanText(body.customer_name, 120) : existingSale.customer_name;
+    const customerPhone =
+      body.customer_phone !== undefined ? cleanText(body.customer_phone, 40) : existingSale.customer_phone;
+    const paymentReference =
+      body.payment_reference !== undefined ? cleanText(body.payment_reference, 120) : existingSale.payment_reference;
+    const editReason = cleanText(body.edit_reason, 240);
+
+    // Replace line items cleanly
+    await client.query('DELETE FROM sale_items WHERE sale_id = $1', [saleId]);
+    const savedItems = [];
+    for (const ni of nextItems) {
+      const prod = ni.product_id ? prodMap.get(ni.product_id) : null;
+      const floor = prod?.min_price != null ? Number(prod.min_price) : null;
+      const belowFloor = floor != null && ni.unit_price < floor - 0.001;
+      const resolvedCost =
+        ni.cost_price !== null
+          ? ni.cost_price
+          : ni.product_id && oldCostByProduct.has(ni.product_id)
+            ? oldCostByProduct.get(ni.product_id)
+            : prod?.cost != null
+              ? Number(prod.cost)
+              : 0;
+      const resolvedCategory = ni.category_name || prod?.category_name || null;
+
+      const ins = await client.query(
+        `INSERT INTO sale_items
+           (sale_id, product_id, product_name, category_name, quantity, unit_price,
+            cost_price, subtotal, min_price, below_min_price)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         RETURNING id, product_id, product_name, category_name, quantity, unit_price, cost_price, subtotal`,
+        [
+          saleId,
+          ni.product_id,
+          ni.product_name,
+          resolvedCategory,
+          ni.quantity,
+          ni.unit_price,
+          resolvedCost,
+          ni.subtotal,
+          floor,
+          belowFloor,
+        ]
+      );
+      savedItems.push(ins.rows[0]);
+    }
+
+    const updRes = await client.query(
+      `UPDATE sales
+       SET subtotal = $1,
+           discount = $2,
+           total = $3,
+           payment_method = $4,
+           amount_paid = $5,
+           payment_reference = $6,
+           customer_name = $7,
+           customer_phone = $8,
+           discount_over_limit = false,
+           updated_at = now(),
+           edited_by = $9,
+           edit_reason = $10
+       WHERE id = $11 AND store_id = $12
+       RETURNING *`,
+      [
+        subtotal,
+        discount,
+        total,
+        paymentMethod,
+        amountPaid,
+        paymentReference,
+        customerName,
+        customerPhone,
+        userId,
+        editReason,
+        saleId,
+        storeId,
+      ]
+    );
+
+    // Keep linked customer spend rollup accurate
+    const totalDelta = Math.round((total - Number(existingSale.total)) * 100) / 100;
+    if (existingSale.customer_id && Math.abs(totalDelta) >= 0.01) {
+      await client.query(
+        `UPDATE customers SET total_spent = GREATEST(0, total_spent + $1) WHERE id = $2 AND store_id = $3`,
+        [totalDelta, existingSale.customer_id, storeId]
+      );
+    }
+
+    // Immutable audit trail of receipt correction
+    await client.query(
+      `INSERT INTO audit_logs (store_id, user_id, action, details)
+       VALUES ($1, $2, 'sale_edited', $3)`,
+      [
+        storeId,
+        userId,
+        JSON.stringify({
+          sale_id: saleId,
+          receipt_number: existingSale.receipt_number,
+          reason: editReason,
+          before: {
+            subtotal: Number(existingSale.subtotal),
+            discount: Number(existingSale.discount),
+            total: Number(existingSale.total),
+            payment_method: existingSale.payment_method,
+            item_count: oldItems.length,
+          },
+          after: {
+            subtotal,
+            discount,
+            total,
+            payment_method: paymentMethod,
+            item_count: savedItems.length,
+          },
+          stock_deltas: stockDeltas,
+        }),
+      ]
+    );
+
+    const namesRes = await client.query(
+      `SELECT COALESCE(u.name, 'Unknown Seller') AS seller_name, eu.name AS edited_by_name
+       FROM sales s
+       LEFT JOIN users u ON u.id = s.seller_id
+       LEFT JOIN users eu ON eu.id = s.edited_by
+       WHERE s.id = $1`,
+      [saleId]
+    );
+
+    await client.query('COMMIT');
+    res.json({
+      ...updRes.rows[0],
+      seller_name: namesRes.rows[0]?.seller_name || 'Unknown Seller',
+      edited_by_name: namesRes.rows[0]?.edited_by_name || null,
+      items: savedItems,
+      stock_deltas: stockDeltas,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 });
 
 module.exports = wrapRouter(router);

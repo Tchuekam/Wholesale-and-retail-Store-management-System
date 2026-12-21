@@ -256,6 +256,74 @@ await test('documentGenerator renders SVG bar chart, sections, and posterMode wh
   assert.ok(!doc.content.includes('<img src=x onerror=alert(1)>'));
 });
 
+await test('5-provider Vision AI pool cascades across Gemini -> Groq -> OpenRouter -> Mistral -> GitHub Vision', async () => {
+  await withEnv(
+    {
+      GEMINI_API_KEYS: 'gem_v_dead',
+      GEMINI_VISION_MODEL: 'gemini-2.5-flash',
+      GEMINI_VISION_BACKUP_MODELS: 'gemini-2.0-flash',
+      GROQ_API_KEYS: 'gsk_v_dead',
+      GROQ_VISION_MODEL: 'meta-llama/llama-4-scout-17b-16e-instruct',
+      GROQ_VISION_BACKUP_MODELS: '',
+      OPENROUTER_API_KEYS: 'sk-or-v-dead',
+      OPENROUTER_VISION_MODELS: 'qwen/qwen2.5-vl-32b-instruct:free',
+      MISTRAL_API_KEYS: 'mis_v_dead',
+      MISTRAL_VISION_MODELS: 'pixtral-12b-2409',
+      GITHUB_MODELS_TOKENS: 'ghp_v_live',
+      GITHUB_VISION_MODELS: 'gpt-4o-mini',
+    },
+    async () => {
+      const p = new AIFallbackPool();
+      const orig = globalThis.fetch;
+      const hitUrls = [];
+      globalThis.fetch = async (url) => {
+        hitUrls.push(String(url));
+        if (String(url).includes('models.inference.ai.azure.com')) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      headline: 'Shelf healthy',
+                      summary: 'All items neatly stocked.',
+                      score: 91,
+                      findings: [{ severity: 'ok', title: 'Full facings', detail: 'Top row stocked' }],
+                      matched_items: [],
+                      price_mismatches: [],
+                      recommendations: ['Restock lower shelf'],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ error: { message: '429 vision quota' } }), { status: 429 });
+      };
+      try {
+        const res = await p.aiInspectStoreImage({
+          imageBase64: 'A'.repeat(120),
+          task: 'shelf_audit',
+          currency: 'XAF',
+          language: 'en',
+        });
+        assert.ok(res && res.result);
+        assert.strictEqual(res.tier, 5);
+        assert.strictEqual(res.result.score, 91);
+        assert.ok(hitUrls.some((u) => u.includes('generativelanguage.googleapis.com')));
+        assert.ok(hitUrls.some((u) => u.includes('api.groq.com')));
+        assert.ok(hitUrls.some((u) => u.includes('openrouter.ai')));
+        assert.ok(hitUrls.some((u) => u.includes('api.mistral.ai')));
+        assert.ok(hitUrls.some((u) => u.includes('models.inference.ai.azure.com')));
+      } finally {
+        globalThis.fetch = orig;
+      }
+    }
+  );
+});
+
 // =============================================================================
 // Part 2: Live PostgreSQL integration suite
 // =============================================================================
@@ -504,6 +572,155 @@ try {
     const stAfter = await apiCall('/api/agent/status', { token: tokAdminA });
     assert.strictEqual(stAfter.body.storeKeys.gemini, 2);
     assert.strictEqual(stAfter.body.storeKeys.groq, 1);
+  });
+
+  await test('PUT /api/reports/sales/:id edits saved receipts, reconciles stock & audit logs, and enforces RBAC/isolation', async () => {
+    // Capture current stock of Nido 400g before editing
+    const beforeStock = Number((await pool.query('SELECT stock_quantity FROM products WHERE id = $1', [prodAId])).rows[0].stock_quantity);
+    const saleRes = await pool.query('SELECT id FROM sales WHERE store_id = $1 ORDER BY id DESC LIMIT 1', [storeA]);
+    const saleId = saleRes.rows[0].id;
+
+    // Seller cannot edit a saved receipt
+    const forb = await apiCall(`/api/reports/sales/${saleId}`, {
+      method: 'PUT',
+      token: tokSellerA,
+      body: { items: [{ product_id: prodAId, product_name: 'Nido 400g', quantity: 2, unit_price: 2750 }] },
+    });
+    assert.strictEqual(forb.status, 403);
+
+    // Shop B cannot edit Shop A's receipt
+    const cross = await apiCall(`/api/reports/sales/${saleId}`, {
+      method: 'PUT',
+      token: tokAdminB,
+      body: { items: [{ product_id: prodAId, product_name: 'Nido 400g', quantity: 2, unit_price: 2750 }] },
+    });
+    assert.strictEqual(cross.status, 404);
+
+    // Admin A changes Nido qty from 1 -> 4 (deducts 3 from stock), sets discount & reason
+    const upd1 = await apiCall(`/api/reports/sales/${saleId}`, {
+      method: 'PUT',
+      token: tokAdminA,
+      body: {
+        items: [{ product_id: prodAId, product_name: 'Nido 400g', quantity: 4, unit_price: 2750 }],
+        discount: 500,
+        payment_method: 'momo',
+        amount_paid: 10500,
+        customer_name: 'Jean Corrected',
+        edit_reason: 'Cashier typed 1 instead of 4',
+      },
+    });
+    assert.strictEqual(upd1.status, 200);
+    assert.strictEqual(Number(upd1.body.total), 10500);
+    assert.strictEqual(upd1.body.customer_name, 'Jean Corrected');
+    assert.strictEqual(upd1.body.payment_method, 'momo');
+    const afterIncreaseStock = Number((await pool.query('SELECT stock_quantity FROM products WHERE id = $1', [prodAId])).rows[0].stock_quantity);
+    assert.strictEqual(afterIncreaseStock, beforeStock - 3);
+
+    // Now reduce qty from 4 -> 2 (returns +2 back into stock)
+    const upd2 = await apiCall(`/api/reports/sales/${saleId}`, {
+      method: 'PUT',
+      token: tokAdminA,
+      body: {
+        items: [{ product_id: prodAId, product_name: 'Nido 400g', quantity: 2, unit_price: 2750 }],
+        discount: 0,
+        payment_method: 'cash',
+        edit_reason: 'Customer returned 2 tins',
+      },
+    });
+    assert.strictEqual(upd2.status, 200);
+    assert.strictEqual(Number(upd2.body.total), 5500);
+    const afterReturnStock = Number((await pool.query('SELECT stock_quantity FROM products WHERE id = $1', [prodAId])).rows[0].stock_quantity);
+    assert.strictEqual(afterReturnStock, afterIncreaseStock + 2);
+
+    const audit = await pool.query("SELECT COUNT(*) AS c FROM audit_logs WHERE store_id = $1 AND action = 'sale_edited'", [storeA]);
+    assert.ok(Number(audit.rows[0].c) >= 2);
+  });
+
+  await test('Saved Proformas support save, list, edit, cross-store isolation, and atomic convert-to-sale', async () => {
+    const createRes = await apiCall('/api/proformas', {
+      method: 'POST',
+      token: tokAdminA,
+      body: {
+        proforma_number: 'PRO-TEST-001',
+        customer_name: 'Hotel Akwa',
+        customer_phone: '+237690000111',
+        discount: 200,
+        items: [{ product_id: prodAId, product_name: 'Nido 400g', quantity: 2, unit_price: 2750 }],
+      },
+    });
+    assert.strictEqual(createRes.status, 201);
+    const proformaId = createRes.body.id;
+    assert.strictEqual(Number(createRes.body.total), 5300);
+
+    // Shop B cannot see or edit Shop A's proforma
+    const listB = await apiCall('/api/proformas', { token: tokAdminB });
+    assert.strictEqual(listB.body.proformas.length, 0);
+    const editB = await apiCall(`/api/proformas/${proformaId}`, {
+      method: 'PUT',
+      token: tokAdminB,
+      body: { items: [{ product_name: 'Hack', quantity: 1, unit_price: 1 }] },
+    });
+    assert.strictEqual(editB.status, 404);
+
+    // Edit saved proforma (fix qty 2 -> 3, update discount & note)
+    const editA = await apiCall(`/api/proformas/${proformaId}`, {
+      method: 'PUT',
+      token: tokAdminA,
+      body: {
+        customer_name: 'Hotel Akwa Palace',
+        discount: 250,
+        note: 'Valid 14 days',
+        items: [{ product_id: prodAId, product_name: 'Nido 400g', quantity: 3, unit_price: 2750 }],
+      },
+    });
+    assert.strictEqual(editA.status, 200);
+    assert.strictEqual(Number(editA.body.total), 8000);
+    assert.strictEqual(editA.body.customer_name, 'Hotel Akwa Palace');
+
+    // Convert proforma to completed sale and verify stock deducts by 3
+    const stockBefore = Number((await pool.query('SELECT stock_quantity FROM products WHERE id = $1', [prodAId])).rows[0].stock_quantity);
+    const conv = await apiCall(`/api/proformas/${proformaId}/convert`, {
+      method: 'POST',
+      token: tokAdminA,
+      body: { payment_method: 'momo' },
+    });
+    assert.strictEqual(conv.status, 201);
+    assert.strictEqual(conv.body.ok, true);
+    const stockAfter = Number((await pool.query('SELECT stock_quantity FROM products WHERE id = $1', [prodAId])).rows[0].stock_quantity);
+    assert.strictEqual(stockAfter, stockBefore - 3);
+
+    // Converted proforma cannot be edited directly (returns 409)
+    const editAfterConv = await apiCall(`/api/proformas/${proformaId}`, {
+      method: 'PUT',
+      token: tokAdminA,
+      body: { items: [{ product_id: prodAId, product_name: 'Nido 400g', quantity: 1, unit_price: 2750 }] },
+    });
+    assert.strictEqual(editAfterConv.status, 409);
+  });
+
+  await test('Vision capabilities reports 5-tier AI Vision pool & POST /api/vision/inspect enforces RBAC', async () => {
+    const cap = await apiCall('/api/vision/capabilities', { token: tokAdminA });
+    assert.strictEqual(cap.status, 200);
+    assert.strictEqual(cap.body.vision_providers.length, 5);
+    assert.strictEqual(cap.body.cloud_ai_ready, true); // store keys saved above
+
+    const forb = await apiCall('/api/vision/inspect', {
+      method: 'POST',
+      token: tokSellerA,
+      body: { image_base64: 'A'.repeat(120), task: 'shelf_audit' },
+    });
+    assert.strictEqual(forb.status, 403);
+
+    // Clear store keys and verify graceful local_fallback response
+    await pool.query('UPDATE stores SET vision_gemini_key = NULL, vision_groq_key = NULL WHERE id = $1', [storeA]);
+    const fallbackRes = await apiCall('/api/vision/inspect', {
+      method: 'POST',
+      token: tokAdminA,
+      body: { image_base64: 'A'.repeat(120), task: 'price_check' },
+    });
+    assert.strictEqual(fallbackRes.status, 200);
+    assert.strictEqual(fallbackRes.body.mode, 'local_fallback');
+    assert.strictEqual(fallbackRes.body.task, 'price_check');
   });
 } finally {
   server.close();

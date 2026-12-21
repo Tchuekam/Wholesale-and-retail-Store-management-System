@@ -59,6 +59,33 @@ const DEFAULT_GITHUB_MODELS = [
   'Meta-Llama-3.1-70B-Instruct',
 ];
 
+const DEFAULT_GEMINI_VISION_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+];
+
+const DEFAULT_GROQ_VISION_MODELS = [
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+];
+
+const DEFAULT_OPENROUTER_VISION_MODELS = [
+  'qwen/qwen2.5-vl-32b-instruct:free',
+  'google/gemma-3-27b-it:free',
+  'meta-llama/llama-3.2-11b-vision-instruct:free',
+];
+
+const DEFAULT_MISTRAL_VISION_MODELS = [
+  'pixtral-12b-2409',
+  'mistral-small-latest',
+];
+
+const DEFAULT_GITHUB_VISION_MODELS = [
+  'gpt-4o-mini',
+  'Llama-3.2-11B-Vision-Instruct',
+];
+
 function parseList(envVar, defaults) {
   if (typeof envVar === 'string' && envVar.trim()) {
     const parsed = envVar
@@ -140,10 +167,14 @@ class AIFallbackPool {
     );
 
     this.geminiModel = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
-    this.geminiVisionModel = process.env.GEMINI_VISION_MODEL || this.geminiModel;
+    this.geminiVisionModel = process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash';
     this.geminiModels = uniqueStrings([
       this.geminiModel,
       ...parseList(process.env.GEMINI_BACKUP_MODELS, DEFAULT_GEMINI_BACKUP_MODELS),
+    ]);
+    this.geminiVisionModels = uniqueStrings([
+      this.geminiVisionModel,
+      ...parseList(process.env.GEMINI_VISION_BACKUP_MODELS, DEFAULT_GEMINI_VISION_MODELS),
     ]);
 
     this.groqModel = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
@@ -152,9 +183,16 @@ class AIFallbackPool {
       this.groqModel,
       ...parseList(process.env.GROQ_BACKUP_MODELS, DEFAULT_GROQ_BACKUP_MODELS),
     ]);
+    this.groqVisionModels = uniqueStrings([
+      this.groqVisionModel,
+      ...parseList(process.env.GROQ_VISION_BACKUP_MODELS, DEFAULT_GROQ_VISION_MODELS),
+    ]);
 
     this.openrouterModels = uniqueStrings(
       parseList(process.env.OPENROUTER_MODELS, DEFAULT_OPENROUTER_MODELS)
+    );
+    this.openrouterVisionModels = uniqueStrings(
+      parseList(process.env.OPENROUTER_VISION_MODELS, DEFAULT_OPENROUTER_VISION_MODELS)
     );
     this.cerebrasModels = uniqueStrings(
       parseList(process.env.CEREBRAS_MODELS, DEFAULT_CEREBRAS_MODELS)
@@ -162,8 +200,14 @@ class AIFallbackPool {
     this.mistralModels = uniqueStrings(
       parseList(process.env.MISTRAL_MODELS, DEFAULT_MISTRAL_MODELS)
     );
+    this.mistralVisionModels = uniqueStrings(
+      parseList(process.env.MISTRAL_VISION_MODELS, DEFAULT_MISTRAL_VISION_MODELS)
+    );
     this.githubModels = uniqueStrings(
       parseList(process.env.GITHUB_MODELS, DEFAULT_GITHUB_MODELS)
+    );
+    this.githubVisionModels = uniqueStrings(
+      parseList(process.env.GITHUB_VISION_MODELS, DEFAULT_GITHUB_VISION_MODELS)
     );
 
     this.geminiState = this.geminiKeys.map((key, i) => makeKeyState(key, 'gemini', i + 1, 8, false));
@@ -756,9 +800,9 @@ Output JSON only in this format:
     }
   }
 
-  async _callGeminiVision(keyState, { prompt, systemPrompt, imageBase64, mimeType = 'image/jpeg', temperature = 0.1, maxTokens = 2048 }) {
-    const model = this.geminiVisionModel || this.geminiModel;
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  async _callGeminiVision(keyState, { model, prompt, systemPrompt, imageBase64, mimeType = 'image/jpeg', temperature = 0.1, maxTokens = 2048 }) {
+    const targetModel = model || this.geminiVisionModel || 'gemini-2.5-flash';
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent`;
     const parts = [];
     if (systemPrompt) {
       parts.push({ text: `SYSTEM INSTRUCTIONS:\n${systemPrompt}\n\n${prompt}` });
@@ -785,7 +829,7 @@ Output JSON only in this format:
     return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
   }
 
-  async _callGroqVision(keyState, { prompt, systemPrompt, imageBase64, mimeType = 'image/jpeg', temperature = 0.1, maxTokens = 2048 }) {
+  async _callOpenAICompatibleVision(url, keyState, { model, prompt, systemPrompt, imageBase64, mimeType = 'image/jpeg', temperature = 0.1, maxTokens = 2048, extraHeaders = {}, useJsonFormat = true }) {
     const messages = [];
     if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
     messages.push({
@@ -796,15 +840,15 @@ Output JSON only in this format:
       ],
     });
 
-    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyState.key}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyState.key}`, ...extraHeaders },
       body: JSON.stringify({
-        model: this.groqVisionModel,
+        model,
         messages,
         temperature,
         max_tokens: maxTokens,
-        response_format: { type: 'json_object' },
+        ...(useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
       }),
       signal: AbortSignal.timeout(25_000),
     });
@@ -817,53 +861,61 @@ Output JSON only in this format:
     return (data?.choices?.[0]?.message?.content || '').trim();
   }
 
+  async _callGroqVision(keyState, opts) {
+    return this._callOpenAICompatibleVision('https://api.groq.com/openai/v1/chat/completions', keyState, {
+      ...opts,
+      model: opts.model || this.groqVisionModel,
+    });
+  }
+
   async testVisionKey(provider, apiKey) {
     const cleanKey = String(apiKey || '').trim();
     if (!cleanKey) return { ok: false, error: 'API key is empty' };
     try {
       if (provider === 'gemini') {
-        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${this.geminiVisionModel}:generateContent`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
-            generationConfig: { maxOutputTokens: 8, temperature: 0 },
-          }),
-          signal: AbortSignal.timeout(10_000),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) return { ok: false, error: data?.error?.message || `Gemini returned HTTP ${res.status}` };
-        return { ok: true, model: this.geminiVisionModel };
+        let lastErr = 'Gemini key check failed';
+        for (const model of this.geminiVisionModels) {
+          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
+              generationConfig: { maxOutputTokens: 8, temperature: 0 },
+            }),
+            signal: AbortSignal.timeout(10_000),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok) return { ok: true, model };
+          lastErr = data?.error?.message || `Gemini returned HTTP ${res.status}`;
+          if (res.status === 401 || res.status === 403) break;
+        }
+        return { ok: false, error: lastErr };
       }
       if (provider === 'groq') {
-        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cleanKey}` },
-          body: JSON.stringify({
-            model: this.groqVisionModel,
-            messages: [{ role: 'user', content: 'Reply OK' }],
-            max_tokens: 8,
-            temperature: 0,
-          }),
-          signal: AbortSignal.timeout(10_000),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) return { ok: false, error: data?.error?.message || `Groq returned HTTP ${res.status}` };
-        return { ok: true, model: this.groqVisionModel };
+        let lastErr = 'Groq key check failed';
+        for (const model of this.groqVisionModels) {
+          const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cleanKey}` },
+            body: JSON.stringify({
+              model,
+              messages: [{ role: 'user', content: 'Reply OK' }],
+              max_tokens: 8,
+              temperature: 0,
+            }),
+            signal: AbortSignal.timeout(10_000),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok) return { ok: true, model };
+          lastErr = data?.error?.message || `Groq returned HTTP ${res.status}`;
+          if (res.status === 401 || res.status === 403) break;
+        }
+        return { ok: false, error: lastErr };
       }
       return { ok: false, error: 'Unsupported provider' };
     } catch (err) {
       return { ok: false, error: err?.message || 'Network check failed' };
     }
-  }
-
-  _buildVisionCandidates(extraGeminiKeys = [], extraGroqKeys = []) {
-    const storeGemini = this._buildExtraStates(extraGeminiKeys, 'gemini', 8);
-    const storeGroq = this._buildExtraStates(extraGroqKeys, 'groq', 7);
-    return {
-      geminiCandidates: [...storeGemini, ...this._sortCandidates(this.geminiState, 'gemini', this.geminiVisionModel)],
-      groqCandidates: [...storeGroq, ...this._sortCandidates(this.groqState, 'groq', this.groqVisionModel)],
-    };
   }
 
   async _runVisionJson({
@@ -876,38 +928,153 @@ Output JSON only in this format:
     extraGeminiKeys = [],
     extraGroqKeys = [],
   }) {
-    const { geminiCandidates, groqCandidates } = this._buildVisionCandidates(extraGeminiKeys, extraGroqKeys);
-    if (geminiCandidates.length === 0 && groqCandidates.length === 0) return null;
+    const storeGemini = this._buildExtraStates(extraGeminiKeys, 'gemini', 8);
+    const storeGroq = this._buildExtraStates(extraGroqKeys, 'groq', 7);
+    const hasAny =
+      storeGemini.length > 0 ||
+      this.geminiState.length > 0 ||
+      storeGroq.length > 0 ||
+      this.groqState.length > 0 ||
+      this.openrouterState.length > 0 ||
+      this.mistralState.length > 0 ||
+      this.githubState.length > 0;
+    if (!hasAny) return null;
 
-    for (const keyState of geminiCandidates) {
-      try {
-        const text = await this._callGeminiVision(keyState, { systemPrompt, prompt, imageBase64, mimeType, temperature, maxTokens });
-        if (!keyState.ephemeral) this._recordSuccess(keyState, this.geminiVisionModel);
-        this.stats.geminiSuccess += 1;
-        this.stats.totalRequests += 1;
-        return {
-          parsed: this._parseJsonText(text),
-          provider: `Gemini Vision (${this.geminiVisionModel}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
-        };
-      } catch (err) {
-        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit, this.geminiVisionModel);
-        else console.warn(`[ai-fallback] Store Gemini vision key failed: ${err?.message || err}`);
+    // Vision Tier 1: Google Gemini Vision (models × keys)
+    for (const model of this.geminiVisionModels) {
+      const candidates = [...storeGemini, ...this._sortCandidates(this.geminiState, 'gemini', model)];
+      if (candidates.length === 0) break;
+      for (const keyState of candidates) {
+        try {
+          const text = await this._callGeminiVision(keyState, { model, systemPrompt, prompt, imageBase64, mimeType, temperature, maxTokens });
+          if (!keyState.ephemeral) this._recordSuccess(keyState, model);
+          this.stats.geminiSuccess += 1;
+          this.stats.totalRequests += 1;
+          return {
+            parsed: this._parseJsonText(text),
+            provider: `Gemini Vision (${model}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
+            tier: 1,
+          };
+        } catch (err) {
+          if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit, model);
+          else console.warn(`[ai-fallback] Store Gemini vision key [${model}] failed: ${err?.message || err}`);
+        }
       }
     }
 
-    for (const keyState of groqCandidates) {
-      try {
-        const text = await this._callGroqVision(keyState, { systemPrompt, prompt, imageBase64, mimeType, temperature, maxTokens });
-        if (!keyState.ephemeral) this._recordSuccess(keyState, this.groqVisionModel);
-        this.stats.groqSuccess += 1;
-        this.stats.totalRequests += 1;
-        return {
-          parsed: this._parseJsonText(text),
-          provider: `Groq Vision (${this.groqVisionModel}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
-        };
-      } catch (err) {
-        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit, this.groqVisionModel);
-        else console.warn(`[ai-fallback] Store Groq vision key failed: ${err?.message || err}`);
+    // Vision Tier 2: Groq Llama 4 Vision (models × keys)
+    for (const model of this.groqVisionModels) {
+      const candidates = [...storeGroq, ...this._sortCandidates(this.groqState, 'groq', model)];
+      if (candidates.length === 0) break;
+      for (const keyState of candidates) {
+        try {
+          const text = await this._callGroqVision(keyState, { model, systemPrompt, prompt, imageBase64, mimeType, temperature, maxTokens });
+          if (!keyState.ephemeral) this._recordSuccess(keyState, model);
+          this.stats.groqSuccess += 1;
+          this.stats.totalRequests += 1;
+          return {
+            parsed: this._parseJsonText(text),
+            provider: `Groq Vision (${model}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
+            tier: 2,
+          };
+        } catch (err) {
+          if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit, model);
+          else console.warn(`[ai-fallback] Store Groq vision key [${model}] failed: ${err?.message || err}`);
+        }
+      }
+    }
+
+    // Vision Tier 3: OpenRouter Free Vision (Qwen-VL / Gemma 3 / Llama 3.2 Vision)
+    if (this.openrouterState.length > 0) {
+      for (const model of this.openrouterVisionModels) {
+        for (const keyState of this._sortCandidates(this.openrouterState, 'openrouter', model)) {
+          try {
+            const text = await this._callOpenAICompatibleVision('https://openrouter.ai/api/v1/chat/completions', keyState, {
+              model,
+              systemPrompt,
+              prompt,
+              imageBase64,
+              mimeType,
+              temperature,
+              maxTokens,
+              useJsonFormat: false,
+              extraHeaders: {
+                'HTTP-Referer': process.env.PUBLIC_URL || 'https://magida-production.up.railway.app',
+                'X-Title': 'MAGIDA AI Vision',
+              },
+            });
+            this._recordSuccess(keyState, model);
+            this.stats.openrouterSuccess += 1;
+            this.stats.totalRequests += 1;
+            return {
+              parsed: this._parseJsonText(text),
+              provider: `OpenRouter Vision (${model}) [Key #${keyState.index}]`,
+              tier: 3,
+            };
+          } catch (err) {
+            this._recordFailure(keyState, err, err.isRateLimit, model);
+          }
+        }
+      }
+    }
+
+    // Vision Tier 4: Mistral Pixtral Vision
+    if (this.mistralState.length > 0) {
+      for (const model of this.mistralVisionModels) {
+        for (const keyState of this._sortCandidates(this.mistralState, 'mistral', model)) {
+          try {
+            const text = await this._callOpenAICompatibleVision('https://api.mistral.ai/v1/chat/completions', keyState, {
+              model,
+              systemPrompt,
+              prompt,
+              imageBase64,
+              mimeType,
+              temperature,
+              maxTokens,
+              useJsonFormat: true,
+            });
+            this._recordSuccess(keyState, model);
+            this.stats.mistralSuccess += 1;
+            this.stats.totalRequests += 1;
+            return {
+              parsed: this._parseJsonText(text),
+              provider: `Mistral Vision (${model}) [Key #${keyState.index}]`,
+              tier: 4,
+            };
+          } catch (err) {
+            this._recordFailure(keyState, err, err.isRateLimit, model);
+          }
+        }
+      }
+    }
+
+    // Vision Tier 5: GitHub Models Vision (GPT-4o-mini / Llama 3.2 Vision)
+    if (this.githubState.length > 0) {
+      for (const model of this.githubVisionModels) {
+        for (const keyState of this._sortCandidates(this.githubState, 'github', model)) {
+          try {
+            const text = await this._callOpenAICompatibleVision('https://models.inference.ai.azure.com/chat/completions', keyState, {
+              model,
+              systemPrompt,
+              prompt,
+              imageBase64,
+              mimeType,
+              temperature,
+              maxTokens,
+              useJsonFormat: true,
+            });
+            this._recordSuccess(keyState, model);
+            this.stats.githubSuccess += 1;
+            this.stats.totalRequests += 1;
+            return {
+              parsed: this._parseJsonText(text),
+              provider: `GitHub Vision (${model}) [Key #${keyState.index}]`,
+              tier: 5,
+            };
+          } catch (err) {
+            this._recordFailure(keyState, err, err.isRateLimit, model);
+          }
+        }
       }
     }
 
@@ -915,7 +1082,7 @@ Output JSON only in this format:
     return null;
   }
 
-  async aiAnalyzeProductImage({ imageBase64, mimeType = 'image/jpeg', catalog = [], categories = [], language = 'en', extraGeminiKeys = [], extraGroqKeys = [] }) {
+  async aiAnalyzeProductImage({ imageBase64, mimeType = 'image/jpeg', catalog = [], categories = [], language = 'en', customHint = null, extraGeminiKeys = [], extraGroqKeys = [] }) {
     const systemPrompt = `You are MAGIDA Retail Visual Counter Pro — a world-class computer-vision shelf auditing & product recognition specialist for retail stores, supermarkets, pharmacies, and wholesale depots.
 
 YOUR MISSION:
@@ -930,13 +1097,91 @@ YOUR MISSION:
 9. Respond with STRICT JSON ONLY (language for scene_summary/notes: ${language === 'fr' ? 'French' : 'English'}):
 { "scene_summary": "...", "items": [{ "label": "...", "matched_product_id": null, "category_name": "...", "barcode": null, "count": 1, "unit": "pcs", "confidence": 0.9, "estimated_price": 0, "bbox": {"x":0.1,"y":0.1,"w":0.3,"h":0.3}, "unit_points": [], "notes": "..." }] }`;
 
-    const prompt = `Store Categories: ${JSON.stringify(categories.slice(0, 60))}\nStore Catalog Sample: ${JSON.stringify(catalog.slice(0, 180))}\nPerform a precision visual product audit.`;
+    const hintBlock = customHint ? `\nUser Focus Instruction: ${String(customHint).slice(0, 220)}` : '';
+    const prompt = `Store Categories: ${JSON.stringify(categories.slice(0, 60))}\nStore Catalog Sample: ${JSON.stringify(catalog.slice(0, 180))}${hintBlock}\nPerform a precision visual product audit.`;
     const res = await this._runVisionJson({ systemPrompt, prompt, imageBase64, mimeType, extraGeminiKeys, extraGroqKeys });
     if (!res) return null;
     return {
       items: Array.isArray(res.parsed?.items) ? res.parsed.items : [],
       scene_summary: typeof res.parsed?.scene_summary === 'string' ? res.parsed.scene_summary : null,
       provider: res.provider,
+    };
+  }
+
+  /**
+   * AI Vision Lab — Multi-purpose Retail Visual Intelligence:
+   *   - shelf_audit: Planogram score (0-100), stock gaps, facing quality, restock advice
+   *   - price_check: OCR visible shelf price tags & cross-check against MAGIDA catalog prices
+   *   - expiry_damage: Detect printed best-before/expiry dates, dented/leaking/damaged packs
+   *   - visual_checkout: Recognize counter products & quantities for instant 1-tap POS checkout
+   *   - ask_ai: Answer any free-form retail question about the photo grounded in store catalog
+   */
+  async aiInspectStoreImage({
+    imageBase64,
+    mimeType = 'image/jpeg',
+    task = 'shelf_audit',
+    question = '',
+    catalog = [],
+    categories = [],
+    currency = 'XAF',
+    language = 'en',
+    extraGeminiKeys = [],
+    extraGroqKeys = [],
+  }) {
+    const langName = language === 'fr' ? 'French' : 'English';
+    const taskGuidance = {
+      shelf_audit: 'Audit shelf organization, stock density, empty gaps/out-of-stock holes, label visibility, and merchandising quality. Give a realistic 0-100 score.',
+      price_check: `Read every visible shelf/product price tag in ${currency}, match each product to the Store Catalog, and flag ANY discrepancy between the printed tag price and the catalog price.`,
+      expiry_damage: 'Inspect all visible packaging for printed expiry/best-before/production/lot dates and physical damage (dents, leaks, broken seals, crushed cartons). Flag critical or warning items.',
+      visual_checkout: 'Identify every distinct sellable product placed on the checkout counter, count exact units, and match each one to the Store Catalog ID so the cashier can transfer them directly to POS.',
+      ask_ai: `Answer the store owner's specific visual question accurately and concisely based ONLY on what is visibly present in the photo and the Store Catalog.`,
+    }[task] || 'Analyze this retail store photo and provide structured operational findings.';
+
+    const systemPrompt = `You are MAGIDA AI Vision Intelligence — an expert multimodal retail inspector for supermarkets, groceries, pharmacies, and wholesale depots.
+Task: ${task}
+Objective: ${taskGuidance}
+Respond in ${langName} using STRICT JSON ONLY with this exact schema:
+{
+  "headline": "Short crisp title of what AI sees",
+  "summary": "2-3 sentence actionable visual report grounded strictly in the photo",
+  "score": 85,
+  "findings": [
+    { "severity": "critical" | "warning" | "ok" | "info", "title": "...", "detail": "..." }
+  ],
+  "matched_items": [
+    { "label": "...", "matched_product_id": null, "count": 1, "detected_price": null, "expiry_date": null, "condition": "good" | "damaged" | "near_expiry" | "expired" }
+  ],
+  "price_mismatches": [
+    { "product_name": "...", "matched_product_id": null, "tag_price": 0, "catalog_price": 0, "note": "..." }
+  ],
+  "recommendations": ["Concrete action 1", "Concrete action 2"]
+}
+Rules: Never hallucinate barcodes, expiry dates, or prices that are not visibly readable. Set score to null if not applicable.`;
+
+    const prompt = [
+      `Currency: ${currency}`,
+      question ? `Owner Question: ${String(question).slice(0, 300)}` : '',
+      `Store Categories: ${JSON.stringify(categories.slice(0, 50))}`,
+      `Store Catalog: ${JSON.stringify(catalog.slice(0, 180))}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const res = await this._runVisionJson({
+      systemPrompt,
+      prompt,
+      imageBase64,
+      mimeType,
+      temperature: 0.15,
+      maxTokens: 2200,
+      extraGeminiKeys,
+      extraGroqKeys,
+    });
+    if (!res) return null;
+    return {
+      result: res.parsed,
+      provider: res.provider,
+      tier: res.tier,
     };
   }
 
