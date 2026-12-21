@@ -93,6 +93,9 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
       expensesRes,
       duesRes,
       duePaymentsRes,
+      proformasRes,
+      proformaItemsRes,
+      agentMemoriesRes,
     ] =
       await Promise.all([
         pool.query('SELECT * FROM stores WHERE id = $1', [storeId]),
@@ -116,6 +119,20 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
         // every payment made against each.
         pool.query('SELECT * FROM dues WHERE store_id = $1 ORDER BY id ASC', [storeId]),
         pool.query('SELECT * FROM due_payments WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+        pool
+          .query('SELECT * FROM proformas WHERE store_id = $1 ORDER BY id ASC', [storeId])
+          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+        pool
+          .query(
+            `SELECT pi.* FROM proforma_items pi
+             JOIN proformas p ON p.id = pi.proforma_id
+             WHERE p.store_id = $1 ORDER BY pi.id ASC`,
+            [storeId]
+          )
+          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+        pool
+          .query('SELECT memory_key, memory_value, updated_at FROM agent_memories WHERE store_id = $1 ORDER BY memory_key ASC', [storeId])
+          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
       ]);
 
     // A backup is a file the owner downloads, emails and leaves on USB sticks.
@@ -135,6 +152,9 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
       expenses: expensesRes.rows,
       dues: duesRes.rows,
       due_payments: duePaymentsRes.rows,
+      proformas: proformasRes.rows,
+      proforma_items: proformaItemsRes.rows,
+      agent_memories: agentMemoriesRes.rows,
       stock_movements: stockRes.rows,
       sales: salesRes.rows,
       sale_items: saleItemsRes.rows,
@@ -192,6 +212,9 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
     stock_movements = [],
     dues = [],
     due_payments = [],
+    proformas = [],
+    proforma_items = [],
+    agent_memories = [],
   } = snapshot.data;
 
   if (
@@ -204,7 +227,10 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
     !Array.isArray(sale_items) ||
     !Array.isArray(stock_movements) ||
     !Array.isArray(dues) ||
-    !Array.isArray(due_payments)
+    !Array.isArray(due_payments) ||
+    !Array.isArray(proformas) ||
+    !Array.isArray(proforma_items) ||
+    !Array.isArray(agent_memories)
   ) {
     return res.status(400).json({ error: 'Malformed backup data collections' });
   }
@@ -731,6 +757,88 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
       }
     }
 
+    // Restore saved proformas & items (idempotent on local_id)
+    const itemsByProforma = new Map();
+    for (const pi of proforma_items) {
+      if (!pi || pi.proforma_id === undefined || pi.proforma_id === null) continue;
+      const key = String(pi.proforma_id);
+      if (!itemsByProforma.has(key)) itemsByProforma.set(key, []);
+      itemsByProforma.get(key).push(pi);
+    }
+
+    let restoredProformasCount = 0;
+    for (const pf of proformas) {
+      if (!pf?.proforma_number) continue;
+      let pfLocalId = pf.local_id ? String(pf.local_id) : null;
+      if (pfLocalId) {
+        const existing = await client.query('SELECT id, store_id FROM proformas WHERE local_id = $1', [pfLocalId]);
+        if (existing.rows[0]) {
+          if (existing.rows[0].store_id === storeId) continue;
+          pfLocalId = crypto.randomUUID();
+        }
+      } else {
+        pfLocalId = crypto.randomUUID();
+      }
+      const pfStatus = ['open', 'converted', 'cancelled'].includes(pf.status) ? pf.status : 'open';
+      const insPf = await client.query(
+        `INSERT INTO proformas
+           (local_id, store_id, proforma_number, seller_id, customer_name, customer_phone,
+            subtotal, discount, total, valid_until, note, status, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         RETURNING id`,
+        [
+          pfLocalId,
+          storeId,
+          String(pf.proforma_number).slice(0, 64),
+          resolveRestoredSeller(pf.seller_id),
+          pf.customer_name ? String(pf.customer_name).slice(0, 120) : null,
+          pf.customer_phone ? String(pf.customer_phone).slice(0, 40) : null,
+          backupMoney(pf.subtotal ?? pf.total),
+          backupMoney(pf.discount),
+          backupMoney(pf.total),
+          pf.valid_until ? safeIsoTimestamp(pf.valid_until) : null,
+          pf.note ? String(pf.note).slice(0, 400) : null,
+          pfStatus,
+          safeIsoTimestamp(pf.created_at),
+          pf.updated_at ? safeIsoTimestamp(pf.updated_at) : null,
+        ]
+      );
+      const newPfId = insPf.rows[0].id;
+      restoredProformasCount++;
+      for (const item of itemsByProforma.get(String(pf.id)) || []) {
+        const newProdId = item.product_id ? (productMap.get(item.product_id) ?? null) : null;
+        await client.query(
+          `INSERT INTO proforma_items
+             (proforma_id, product_id, product_name, category_name, quantity, unit_price, subtotal)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          [
+            newPfId,
+            newProdId,
+            String(item.product_name || 'Item').slice(0, 200),
+            item.category_name ? String(item.category_name).slice(0, 100) : null,
+            Math.max(0.01, Number(item.quantity) || 1),
+            backupMoney(item.unit_price),
+            backupMoney(item.subtotal),
+          ]
+        );
+      }
+    }
+
+    // Restore AI agent store memories
+    let restoredMemoriesCount = 0;
+    for (const mem of agent_memories) {
+      const mKey = typeof mem?.memory_key === 'string' ? mem.memory_key.trim().toLowerCase().slice(0, 64) : '';
+      const mVal = typeof mem?.memory_value === 'string' ? mem.memory_value.trim().slice(0, 400) : '';
+      if (!mKey || !mVal) continue;
+      await client.query(
+        `INSERT INTO agent_memories (store_id, memory_key, memory_value, updated_by, updated_at)
+         VALUES ($1,$2,$3,$4,now())
+         ON CONFLICT (store_id, memory_key) DO UPDATE SET memory_value = EXCLUDED.memory_value, updated_at = now()`,
+        [storeId, mKey, mVal, req.user.id]
+      );
+      restoredMemoriesCount++;
+    }
+
     await client.query('COMMIT');
 
     res.json({
@@ -746,6 +854,8 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
         sales_count: restoredSalesCount,
         dues_count: restoredDuesCount,
         due_payments_count: restoredDuePaymentsCount,
+        proformas_count: restoredProformasCount,
+        agent_memories_count: restoredMemoriesCount,
       },
     });
   } catch (err) {

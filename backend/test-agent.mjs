@@ -722,6 +722,28 @@ try {
     assert.strictEqual(fallbackRes.body.mode, 'local_fallback');
     assert.strictEqual(fallbackRes.body.task, 'price_check');
   });
+
+  await test('Production backup export & restore preserves proformas and agent memories with SHA-256 verification', async () => {
+    await executeTool('save_memory', { key: 'backup_rule', value: 'Always verify wholesale cartons' }, ctxA);
+    const expRes = await apiCall('/api/backup/export', { token: tokAdminA });
+    assert.strictEqual(expRes.status, 200);
+    assert.ok(expRes.body.checksum);
+    assert.ok(Array.isArray(expRes.body.data.proformas) && expRes.body.data.proformas.length >= 1);
+    assert.ok(Array.isArray(expRes.body.data.agent_memories) && expRes.body.data.agent_memories.some((m) => m.memory_key === 'backup_rule'));
+    // Ensure third-party AI keys never leak into downloadable backup files
+    assert.strictEqual(expRes.body.data.store.vision_gemini_key, undefined);
+    assert.strictEqual(expRes.body.data.store.vision_groq_key, undefined);
+
+    // Restore into Shop B and verify proforma + memory arrive cleanly
+    const impRes = await apiCall('/api/backup/import', {
+      method: 'POST',
+      token: tokAdminB,
+      body: { snapshot: expRes.body },
+    });
+    assert.strictEqual(impRes.status, 200);
+    assert.ok(impRes.body.restored.proformas_count >= 1);
+    assert.ok(impRes.body.restored.agent_memories_count >= 1);
+  });
 } finally {
   server.close();
   await pool.end().catch(() => {});

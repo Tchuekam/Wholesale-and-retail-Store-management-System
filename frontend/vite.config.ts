@@ -57,8 +57,8 @@ export default defineConfig({
         // App shell + static assets, so a cold start with no connection still boots.
         globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
         navigateFallback: '/index.html',
-        // Never intercept API calls or direct APK/manifest downloads with the SPA shell.
-        navigateFallbackDenylist: [/^\/api\//, /^\/downloads\//],
+        // Never intercept API calls, command center, or direct APK/manifest downloads with the SPA shell.
+        navigateFallbackDenylist: [/^\/api\//, /^\/downloads\//, /^\/command-center(?:\/|$)/],
         // A large product catalog can push the bundle past the default 2 MB cap.
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         cleanupOutdatedCaches: true,
@@ -75,6 +75,11 @@ export default defineConfig({
           {
             // Direct Android APK downloads and release manifests must bypass SW caching.
             urlPattern: /\/downloads\//,
+            handler: 'NetworkOnly',
+          },
+          {
+            // Super-admin Command Center is served as its own app and must never be cached by the POS SW.
+            urlPattern: /\/command-center(?:\/|$)/,
             handler: 'NetworkOnly',
           },
           {

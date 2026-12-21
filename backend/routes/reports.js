@@ -1,6 +1,7 @@
 const express = require('express');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
 const { applyStockMovement } = require('../lib/stock');
 const { buildBriefing } = require('../lib/briefing');
 const { computeBusinessPredictions } = require('../lib/predictions');
@@ -8,6 +9,12 @@ const { aiPool } = require('../lib/aiFallbackPool');
 const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
 
 const router = express.Router();
+
+const receiptEditLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  max: 100,
+  message: 'Too many receipt edits. Please wait a moment and try again.',
+});
 
 // "Today" must mean today in the shop, not on the server. Set REPORT_TZ in .env
 // to the store's IANA timezone.
@@ -617,7 +624,7 @@ router.get('/sales/:id', requireAuth, async (req, res) => {
 // PUT /api/reports/sales/:id — Edit an already-saved receipt/sale safely.
 // Atomically reconciles inventory stock deltas, linked customer spend, and
 // writes a full before/after audit trail in `audit_logs`.
-router.put('/sales/:id', requireAuth, requireManager, async (req, res) => {
+router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async (req, res) => {
   const saleId = parsePositiveInt(req.params.id);
   if (!saleId) return res.status(400).json({ error: 'Invalid sale ID' });
 

@@ -17,10 +17,17 @@ const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
 const { applyStockMovement } = require('../lib/stock');
 const { wrapRouter, parsePositiveInt } = require('../middleware/asyncHandler');
 
 const router = express.Router();
+
+const proformaWriteLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  max: 120,
+  message: 'Too many proforma requests. Please wait a moment and try again.',
+});
 
 const MAX_MONEY = 999999999.99;
 const MAX_QUANTITY = 1000000;
@@ -178,7 +185,7 @@ router.get('/:id', requireAuth, async (req, res) => {
 });
 
 // POST /api/proformas — Save a new proforma quote
-router.post('/', requireAuth, async (req, res) => {
+router.post('/', requireAuth, proformaWriteLimiter, async (req, res) => {
   const storeId = req.user.store_id;
   const userId = req.user.id;
   const body = req.body || {};
@@ -269,7 +276,7 @@ router.post('/', requireAuth, async (req, res) => {
 });
 
 // PUT /api/proformas/:id — Edit an existing saved proforma
-router.put('/:id', requireAuth, async (req, res) => {
+router.put('/:id', requireAuth, proformaWriteLimiter, async (req, res) => {
   const proformaId = parsePositiveInt(req.params.id);
   if (!proformaId) return res.status(400).json({ error: 'Invalid proforma ID' });
 
@@ -393,7 +400,7 @@ router.put('/:id', requireAuth, async (req, res) => {
 });
 
 // POST /api/proformas/:id/convert — Convert open proforma into a completed sale + receipt
-router.post('/:id/convert', requireAuth, async (req, res) => {
+router.post('/:id/convert', requireAuth, proformaWriteLimiter, async (req, res) => {
   const proformaId = parsePositiveInt(req.params.id);
   if (!proformaId) return res.status(400).json({ error: 'Invalid proforma ID' });
 

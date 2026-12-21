@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Allow: /download
+Disallow: /api/
+Disallow: /command-center/

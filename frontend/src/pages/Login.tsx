@@ -469,11 +469,14 @@ export default function Login() {
             )}
 
             <div>
-              <label className="label">
+              <label htmlFor="login-email" className="label">
                 {t('auth.emailOrUser')}
               </label>
               <input
+                id="login-email"
+                name="username"
                 type="text"
+                autoComplete="username"
                 required
                 autoFocus
                 value={email}
@@ -484,12 +487,15 @@ export default function Login() {
             </div>
 
             <div>
-              <label className="label">
+              <label htmlFor="login-password" className="label">
                 {t('auth.password')}
               </label>
               <div className="relative">
                 <input
+                  id="login-password"
+                  name="password"
                   type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -499,6 +505,8 @@ export default function Login() {
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
+                  aria-label={t('auth.password')}
+                  aria-pressed={showPassword}
                   className="absolute right-3.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-600"
                 >
                   {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}

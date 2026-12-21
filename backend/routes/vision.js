@@ -16,12 +16,19 @@ const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
 const { requireAuth, requireAdmin, requireManager } = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
 const { applyStockMovement } = require('../lib/stock');
 const { aiPool } = require('../lib/aiFallbackPool');
 const { wrapRouter, parsePositiveInt, isSafeImageUrl, isValidIsoDate } = require('../middleware/asyncHandler');
 const { storeToday } = require('../lib/storeTime');
 
 const router = express.Router();
+
+const visionAiLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  max: 80,
+  message: 'AI Vision rate limit reached. Please wait a moment and try again.',
+});
 
 const MAX_IMAGE_BASE64_LEN = 7 * 1024 * 1024; // ~5 MB binary image
 const MAX_MONEY = 999999999.99;
@@ -233,7 +240,7 @@ router.get('/capabilities', requireAuth, requireManager, async (req, res) => {
 });
 
 // PUT /api/vision/config — Admin-only per-store optional Gemini / Groq Vision API keys (supports comma-separated pools)
-router.put('/config', requireAuth, requireAdmin, async (req, res) => {
+router.put('/config', requireAuth, requireAdmin, visionAiLimiter, async (req, res) => {
   const storeId = req.user.store_id;
   const { gemini_api_key, groq_api_key, test = false } = req.body || {};
 
@@ -417,7 +424,7 @@ router.delete('/signatures/:id', requireAuth, requireManager, async (req, res) =
 });
 
 // POST /api/vision/analyze
-router.post('/analyze', requireAuth, requireManager, async (req, res) => {
+router.post('/analyze', requireAuth, requireManager, visionAiLimiter, async (req, res) => {
   const { image_base64, mime_type, language, prompt_hint } = req.body || {};
 
   if (typeof image_base64 !== 'string' || image_base64.trim().length < 64) {
@@ -780,7 +787,7 @@ function matchPartyByNameOrPhone(name, phone, list) {
 }
 
 // POST /api/vision/digitize — Point at an article -> instant AI catalog extraction
-router.post('/digitize', requireAuth, async (req, res) => {
+router.post('/digitize', requireAuth, visionAiLimiter, async (req, res) => {
   const { image_base64, mime_type, barcode_hint, language } = req.body || {};
   const img = parseBase64Image(image_base64, mime_type);
   if (img.error) return res.status(img.status).json({ error: img.error });
@@ -1220,7 +1227,7 @@ router.post('/digitize/commit', requireAuth, async (req, res) => {
 // =============================================================================
 
 // POST /api/vision/receipt/scan — AI OCR & smart accounting/stock/dues classification
-router.post('/receipt/scan', requireAuth, requireManager, async (req, res) => {
+router.post('/receipt/scan', requireAuth, requireManager, visionAiLimiter, async (req, res) => {
   const { image_base64, mime_type, language } = req.body || {};
   const img = parseBase64Image(image_base64, mime_type);
   if (img.error) return res.status(img.status).json({ error: img.error });
@@ -1958,7 +1965,7 @@ router.get('/receipts', requireAuth, requireManager, async (req, res) => {
 });
 
 // POST /api/vision/inspect — AI Vision Lab (Shelf Audit, Price Tag Check, Expiry/Damage, Visual Checkout, Visual Q&A)
-router.post('/inspect', requireAuth, requireManager, async (req, res) => {
+router.post('/inspect', requireAuth, requireManager, visionAiLimiter, async (req, res) => {
   const { image_base64, mime_type, task = 'shelf_audit', question = '', language = 'en' } = req.body || {};
   const img = parseBase64Image(image_base64, mime_type);
   if (img.error) return res.status(img.status).json({ error: img.error });
