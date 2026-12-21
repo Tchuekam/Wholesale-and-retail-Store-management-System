@@ -930,6 +930,25 @@ FROM users
 WHERE role IN ('admin', 'manager') AND active = true AND store_id IS NOT NULL
 ON CONFLICT (user_id, store_id) DO NOTHING;
 
+-- =============================================================================
+-- AI AGENT PERSISTENT STORE MEMORY
+-- =============================================================================
+
+-- Per-store owner preferences, supplier notes, target margins, and operating
+-- rules remembered by the MAGIDA AI Agent across sessions and devices.
+CREATE TABLE IF NOT EXISTS agent_memories (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  memory_key TEXT NOT NULL,
+  memory_value TEXT NOT NULL,
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (store_id, memory_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_memories_store ON agent_memories(store_id, updated_at DESC);
+
+
 
 
 

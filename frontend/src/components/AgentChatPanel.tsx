@@ -19,6 +19,13 @@ import {
   Wrench,
   ShieldAlert,
   RefreshCw,
+  Paperclip,
+  Image as ImageIcon,
+  X,
+  Brain,
+  Trash2,
+  KeyRound,
+  BarChart3,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../lib/auth';
@@ -60,13 +67,32 @@ export interface AgentConfirmation {
   resolved?: 'approved' | 'cancelled';
 }
 
+export interface AgentVisual {
+  kind: 'kpi_grid' | 'bar_chart' | 'table';
+  title?: string;
+  items?: { label: string; value: string }[];
+  data?: { label: string; value: number }[];
+  columns?: { key: string; label: string }[];
+  rows?: Record<string, any>[];
+}
+
+export interface AgentAttachment {
+  kind: 'image' | 'file';
+  name: string;
+  mimeType?: string;
+  data?: string;
+  text?: string;
+}
+
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  attachment_name?: string;
   provider?: string;
   executed_tools?: AgentToolLog[];
   artifacts?: AgentArtifact[];
+  visuals?: AgentVisual[];
   citations?: AgentCitation[];
   actions?: AgentAction[];
   pending_confirmation?: AgentConfirmation | null;
@@ -79,18 +105,30 @@ interface PoolSnapshot {
   groq: { totalKeys: number; healthyKeys: number; models?: string[] };
   openrouter?: { totalKeys: number; healthyKeys: number; models?: string[] };
   cerebras?: { totalKeys: number; healthyKeys: number; models?: string[] };
+  mistral?: { totalKeys: number; healthyKeys: number; models?: string[] };
+  github?: { totalKeys: number; healthyKeys: number; models?: string[] };
   storeKeys?: { gemini: number; groq: number };
   stats: { keyRotations: number; modelFallbacks?: number; totalRequests: number };
 }
 
+interface StoreMemoryItem {
+  memory_key: string;
+  memory_value: string;
+  updated_at?: string;
+}
+
 const QUICK_PROMPTS: TranslationKey[] = [
-  'agent.qOverview',
-  'agent.qSalesPdf',
-  'agent.qInventoryCsv',
+  'agent.qExecPack',
+  'agent.qAnomalies',
+  'agent.qCompareStores',
+  'agent.qBasketPairs',
+  'agent.qPeakHours',
+  'agent.qAbc',
   'agent.qReorderPo',
-  'agent.qDues',
-  'agent.qForecast',
-  'agent.qWebSearch',
+  'agent.qFx',
+  'agent.qHealth',
+  'agent.qDeepResearch',
+  'agent.qInventoryCsv',
   'agent.qPool',
 ];
 
@@ -126,11 +164,13 @@ function printHtmlArtifact(artifact: AgentArtifact) {
 export function AgentChatPanel({
   compact = false,
   onNavigate,
+  externalPrompt,
 }: {
   compact?: boolean;
   onNavigate?: () => void;
+  externalPrompt?: { text: string; id: number } | null;
 }) {
-  const { store } = useAuth();
+  const { store, user } = useAuth();
   const { language, t } = useI18n();
   const toast = useToast();
   const navigate = useNavigate();
@@ -146,13 +186,21 @@ export function AgentChatPanel({
     }
   });
   const [input, setInput] = useState('');
+  const [attachment, setAttachment] = useState<AgentAttachment | null>(null);
   const [loading, setLoading] = useState(false);
   const [confirmBusyId, setConfirmBusyId] = useState<string | null>(null);
   const [showPool, setShowPool] = useState(false);
   const [pool, setPool] = useState<PoolSnapshot | null>(null);
+  const [geminiKeyInput, setGeminiKeyInput] = useState('');
+  const [groqKeyInput, setGroqKeyInput] = useState('');
+  const [savingKeys, setSavingKeys] = useState(false);
+  const [showMemories, setShowMemories] = useState(false);
+  const [memories, setMemories] = useState<StoreMemoryItem[]>([]);
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<any>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastExternalPromptId = useRef<number>(0);
 
   const speechSupported =
     typeof window !== 'undefined' &&
@@ -182,22 +230,107 @@ export function AgentChatPanel({
     } catch {}
   }, []);
 
+  const loadMemories = useCallback(async () => {
+    try {
+      const res = await api.get<{ memories: StoreMemoryItem[] }>('/agent/memories', { timeout: 6000, noRetry: true });
+      setMemories(Array.isArray(res?.memories) ? res.memories : []);
+    } catch {}
+  }, []);
+
   useEffect(() => {
     if (showPool) void loadPoolStatus();
   }, [showPool, loadPoolStatus]);
 
+  useEffect(() => {
+    if (showMemories) void loadMemories();
+  }, [showMemories, loadMemories]);
+
+  const handleSaveStoreKeys = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingKeys) return;
+    const payload: { gemini_keys?: string; groq_keys?: string } = {};
+    if (geminiKeyInput.trim()) payload.gemini_keys = geminiKeyInput.trim();
+    if (groqKeyInput.trim()) payload.groq_keys = groqKeyInput.trim();
+    if (!payload.gemini_keys && !payload.groq_keys) return;
+    setSavingKeys(true);
+    try {
+      await api.put('/agent/keys', payload, { timeout: 10_000, noRetry: true });
+      setGeminiKeyInput('');
+      setGroqKeyInput('');
+      toast.success(t('agent.keysSaved'));
+      await loadPoolStatus();
+    } catch (err: any) {
+      toast.error(err?.message || t('agent.error'));
+    } finally {
+      setSavingKeys(false);
+    }
+  };
+
+  const handleDeleteMemory = async (key: string) => {
+    try {
+      await api.del(`/agent/memories/${encodeURIComponent(key)}`, { timeout: 6000, noRetry: true });
+      setMemories((prev) => prev.filter((m) => m.memory_key !== key));
+      toast.success(t('agent.memoryDeleted'));
+    } catch (err: any) {
+      toast.error(err?.message || t('agent.error'));
+    }
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.type.startsWith('image/')) {
+      if (file.size > 5 * 1024 * 1024) {
+        toast.error(t('agent.attachTooLarge'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          setAttachment({
+            kind: 'image',
+            name: file.name,
+            mimeType: file.type || 'image/jpeg',
+            data: reader.result,
+          });
+        }
+      };
+      reader.readAsDataURL(file);
+    } else {
+      if (file.size > 100 * 1024) {
+        toast.error(t('agent.attachTooLarge'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          setAttachment({
+            kind: 'file',
+            name: file.name,
+            text: reader.result,
+          });
+        }
+      };
+      reader.readAsText(file);
+    }
+  };
+
   const sendMessage = useCallback(
     async (text: string) => {
       const clean = text.trim();
-      if (!clean || loading) return;
+      const currentAtt = attachment;
+      if ((!clean && !currentAtt) || loading) return;
       const userMsg: AgentMessage = {
         id: `u-${Date.now()}`,
         role: 'user',
-        content: clean,
+        content: clean || currentAtt?.name || '',
+        attachment_name: currentAtt?.name,
         created_at: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, userMsg]);
       setInput('');
+      setAttachment(null);
       setLoading(true);
       try {
         const history = [...messages, userMsg]
@@ -208,6 +341,7 @@ export function AgentChatPanel({
           provider?: string;
           executed_tools?: AgentToolLog[];
           artifacts?: AgentArtifact[];
+          visuals?: AgentVisual[];
           citations?: AgentCitation[];
           actions?: AgentAction[];
           pending_confirmation?: AgentConfirmation | null;
@@ -219,8 +353,9 @@ export function AgentChatPanel({
             history,
             current_route: location.pathname,
             language,
+            attachment: currentAtt || undefined,
           },
-          { timeout: 45_000, noRetry: true }
+          { timeout: 55_000, noRetry: true }
         );
         const botMsg: AgentMessage = {
           id: `a-${Date.now()}`,
@@ -229,6 +364,7 @@ export function AgentChatPanel({
           provider: res.provider,
           executed_tools: res.executed_tools || [],
           artifacts: res.artifacts || [],
+          visuals: res.visuals || [],
           citations: res.citations || [],
           actions: res.actions || [],
           pending_confirmation: res.pending_confirmation || null,
@@ -236,6 +372,9 @@ export function AgentChatPanel({
           created_at: new Date().toISOString(),
         };
         setMessages((prev) => [...prev, botMsg]);
+        if (showMemories && res.executed_tools?.some((tl) => tl.tool === 'save_memory' || tl.tool === 'delete_memory')) {
+          void loadMemories();
+        }
       } catch (err: any) {
         setMessages((prev) => [
           ...prev,
@@ -251,8 +390,15 @@ export function AgentChatPanel({
         setLoading(false);
       }
     },
-    [loading, messages, location.pathname, language, t]
+    [attachment, loading, messages, location.pathname, language, t, showMemories, loadMemories]
   );
+
+  useEffect(() => {
+    if (externalPrompt && externalPrompt.id !== lastExternalPromptId.current && externalPrompt.text) {
+      lastExternalPromptId.current = externalPrompt.id;
+      void sendMessage(externalPrompt.text);
+    }
+  }, [externalPrompt, sendMessage]);
 
   async function handleConfirm(msgId: string, conf: AgentConfirmation) {
     setConfirmBusyId(msgId);
@@ -331,6 +477,8 @@ export function AgentChatPanel({
       pool.groq.totalKeys +
       (pool.openrouter?.totalKeys || 0) +
       (pool.cerebras?.totalKeys || 0) +
+      (pool.mistral?.totalKeys || 0) +
+      (pool.github?.totalKeys || 0) +
       (pool.storeKeys?.gemini || 0) +
       (pool.storeKeys?.groq || 0)
     : null;
@@ -339,20 +487,36 @@ export function AgentChatPanel({
     <div className="flex flex-col h-full min-h-0">
       {/* Toolbar */}
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-stone-200/70 dark:border-stone-800 shrink-0">
-        <button
-          type="button"
-          onClick={() => setShowPool((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 dark:hover:bg-stone-700 text-[11px] font-semibold text-stone-700 dark:text-stone-300 transition"
-        >
-          <Zap size={12} className="text-amber-500 shrink-0" />
-          <span>{t('agent.poolTitle')}</span>
-        </button>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => {
+              setShowPool((v) => !v);
+              setShowMemories(false);
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 dark:hover:bg-stone-700 text-[11px] font-semibold text-stone-700 dark:text-stone-300 transition"
+          >
+            <Zap size={12} className="text-amber-500 shrink-0" />
+            <span>{t('agent.poolTitle')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowMemories((v) => !v);
+              setShowPool(false);
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 dark:hover:bg-stone-700 text-[11px] font-semibold text-stone-700 dark:text-stone-300 transition"
+          >
+            <Brain size={12} className="text-indigo-500 shrink-0" />
+            <span>{t('agent.memoriesTitle')}</span>
+          </button>
+        </div>
 
         {messages.length > 0 && (
           <button
             type="button"
             onClick={clearChat}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold text-stone-500 hover:text-stone-900 dark:hover:text-stone-100 hover:bg-stone-100 dark:hover:bg-stone-800 transition"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold text-stone-500 hover:text-stone-900 dark:hover:text-stone-100 hover:bg-stone-100 dark:hover:bg-stone-800 transition shrink-0"
           >
             <RotateCcw size={11} />
             <span>{t('agent.newChat')}</span>
@@ -360,9 +524,9 @@ export function AgentChatPanel({
         )}
       </div>
 
-      {/* Collapsible Multi-Provider Fallback Pool Health */}
+      {/* Collapsible Multi-Provider Fallback Pool Health + Admin Key Form */}
       {showPool && (
-        <div className="px-3 py-2.5 border-b border-stone-200/70 dark:border-stone-800 bg-stone-50/80 dark:bg-stone-900/60 space-y-2 text-[11px] shrink-0">
+        <div className="px-3 py-2.5 border-b border-stone-200/70 dark:border-stone-800 bg-stone-50/80 dark:bg-stone-900/60 space-y-2.5 text-[11px] shrink-0 max-h-[280px] overflow-y-auto">
           <div className="flex items-center justify-between">
             <span className="font-bold text-ink-900 dark:text-ink-50">{t('agent.poolTitle')}</span>
             <button
@@ -376,7 +540,7 @@ export function AgentChatPanel({
           </div>
           {pool && (
             <>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                 <PoolChip
                   label="Gemini"
                   healthy={pool.gemini.healthyKeys + (pool.storeKeys?.gemini || 0)}
@@ -405,6 +569,20 @@ export function AgentChatPanel({
                   models={pool.cerebras?.models?.length || 0}
                   t={t}
                 />
+                <PoolChip
+                  label="Mistral"
+                  healthy={pool.mistral?.healthyKeys || 0}
+                  total={pool.mistral?.totalKeys || 0}
+                  models={pool.mistral?.models?.length || 0}
+                  t={t}
+                />
+                <PoolChip
+                  label="GitHub"
+                  healthy={pool.github?.healthyKeys || 0}
+                  total={pool.github?.totalKeys || 0}
+                  models={pool.github?.models?.length || 0}
+                  t={t}
+                />
               </div>
               <div className="flex items-center justify-between text-[10px] text-stone-500">
                 <span>{t('agent.poolRotations', { count: pool.stats.keyRotations })}</span>
@@ -416,6 +594,88 @@ export function AgentChatPanel({
                 </p>
               )}
             </>
+          )}
+
+          {user?.role === 'admin' && (
+            <form onSubmit={handleSaveStoreKeys} className="pt-2 border-t border-stone-200/70 dark:border-stone-800 space-y-1.5">
+              <div className="flex items-center gap-1.5 font-bold text-ink-900 dark:text-ink-50">
+                <KeyRound size={11} className="text-stone-500" />
+                <span>{t('agent.keysTitle')}</span>
+              </div>
+              <p className="text-[10px] text-stone-500">{t('agent.keysHint')}</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <input
+                  type="password"
+                  value={geminiKeyInput}
+                  onChange={(e) => setGeminiKeyInput(e.target.value)}
+                  placeholder={t('agent.keysGeminiPlaceholder')}
+                  className="input !py-1.5 text-[11px]"
+                  autoComplete="off"
+                />
+                <input
+                  type="password"
+                  value={groqKeyInput}
+                  onChange={(e) => setGroqKeyInput(e.target.value)}
+                  placeholder={t('agent.keysGroqPlaceholder')}
+                  className="input !py-1.5 text-[11px]"
+                  autoComplete="off"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingKeys || (!geminiKeyInput.trim() && !groqKeyInput.trim())}
+                className="pill-action text-[11px] !py-1 !px-3"
+              >
+                {savingKeys && <Loader2 size={11} className="animate-spin" />}
+                <span>{t('agent.keysSave')}</span>
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* Collapsible Store Memory Drawer */}
+      {showMemories && (
+        <div className="px-3 py-2.5 border-b border-stone-200/70 dark:border-stone-800 bg-stone-50/80 dark:bg-stone-900/60 space-y-2 text-[11px] shrink-0 max-h-[220px] overflow-y-auto">
+          <div className="flex items-center justify-between">
+            <span className="font-bold text-ink-900 dark:text-ink-50">{t('agent.memoriesTitle')}</span>
+            <button
+              type="button"
+              onClick={loadMemories}
+              className="inline-flex items-center gap-1 text-stone-500 hover:text-stone-900 dark:hover:text-stone-100"
+            >
+              <RefreshCw size={11} />
+              <span>{t('agent.poolRefresh')}</span>
+            </button>
+          </div>
+          {memories.length === 0 ? (
+            <p className="text-[11px] text-stone-500 leading-relaxed">{t('agent.memoriesEmpty')}</p>
+          ) : (
+            <div className="space-y-1.5">
+              {memories.map((m) => (
+                <div
+                  key={m.memory_key}
+                  className="flex items-start justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-white dark:bg-stone-800 border border-stone-200/60 dark:border-stone-700/60"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono text-[10px] font-bold text-indigo-700 dark:text-indigo-300 truncate">
+                      {m.memory_key}
+                    </div>
+                    <div className="text-[11px] text-stone-700 dark:text-stone-200 break-words">
+                      {m.memory_value}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteMemory(m.memory_key)}
+                    aria-label={t('agent.memoryDeleted')}
+                    className="p-1 text-stone-400 hover:text-rose-600 transition shrink-0"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       )}
@@ -460,8 +720,23 @@ export function AgentChatPanel({
                     : 'bg-stone-100 dark:bg-stone-800/80 text-ink-900 dark:text-ink-50 border border-stone-200/60 dark:border-stone-700/60'
                 }`}
               >
-                {msg.content}
+                {msg.attachment_name && (
+                  <div className="inline-flex items-center gap-1 mb-1 px-2 py-0.5 rounded-full bg-white/15 dark:bg-black/15 text-[10px] font-mono">
+                    <Paperclip size={10} />
+                    <span className="truncate max-w-[180px]">{msg.attachment_name}</span>
+                  </div>
+                )}
+                <div>{msg.content}</div>
               </div>
+
+              {/* Inline Visual Analytics Blocks (KPI Grids, Bar Charts, Tables) */}
+              {msg.visuals && msg.visuals.length > 0 && (
+                <div className="w-full max-w-[94%] space-y-2">
+                  {msg.visuals.map((v, vi) => (
+                    <VisualBlock key={vi} visual={v} />
+                  ))}
+                </div>
+              )}
 
               {msg.role === 'assistant' && msg.provider && (
                 <div className="flex flex-wrap items-center gap-1.5 px-1">
@@ -645,9 +920,39 @@ export function AgentChatPanel({
           e.preventDefault();
           void sendMessage(input);
         }}
-        className="p-3 border-t border-stone-200/70 dark:border-stone-800 shrink-0 bg-white/90 dark:bg-stone-900/90"
+        className="p-3 border-t border-stone-200/70 dark:border-stone-800 shrink-0 bg-white/90 dark:bg-stone-900/90 space-y-2"
       >
+        {attachment && (
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/70 text-[11px] font-medium max-w-full">
+            {attachment.kind === 'image' ? <ImageIcon size={12} className="shrink-0" /> : <FileText size={12} className="shrink-0" />}
+            <span className="truncate max-w-[200px]">{attachment.name}</span>
+            <button
+              type="button"
+              onClick={() => setAttachment(null)}
+              aria-label={t('agent.attachRemove')}
+              className="p-0.5 hover:text-rose-600 transition shrink-0"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
         <div className="flex items-center gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*,.csv,.txt,.json,.md"
+            onChange={handleFileChange}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            aria-label={t('agent.attachFile')}
+            title={t('agent.attachFile')}
+            className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700 transition"
+          >
+            <Paperclip size={15} />
+          </button>
           <input
             type="text"
             value={input}
@@ -672,7 +977,7 @@ export function AgentChatPanel({
           )}
           <button
             type="submit"
-            disabled={loading || !input.trim()}
+            disabled={loading || (!input.trim() && !attachment)}
             className="pill-action !py-2 !px-3.5 shrink-0"
             aria-label={t('agent.send')}
           >
@@ -682,6 +987,113 @@ export function AgentChatPanel({
       </form>
     </div>
   );
+}
+
+function VisualBlock({ visual }: { visual: AgentVisual }) {
+  if (visual.kind === 'kpi_grid' && Array.isArray(visual.items) && visual.items.length > 0) {
+    return (
+      <div className="inset-well p-2.5 space-y-2">
+        {visual.title && (
+          <div className="text-[10px] font-bold uppercase tracking-wider text-stone-500">{visual.title}</div>
+        )}
+        <div className="grid grid-cols-2 gap-1.5">
+          {visual.items.map((item, idx) => (
+            <div
+              key={idx}
+              className="px-2.5 py-2 rounded-xl bg-white dark:bg-stone-900 border border-stone-200/60 dark:border-stone-700/60"
+            >
+              <div className="text-[10px] text-stone-500 truncate">{item.label}</div>
+              <div className="text-xs font-bold tabular-nums text-ink-900 dark:text-ink-50 truncate mt-0.5">
+                {item.value}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (visual.kind === 'bar_chart' && Array.isArray(visual.data) && visual.data.length > 0) {
+    const maxVal = Math.max(1, ...visual.data.map((d) => Math.max(0, Number(d.value) || 0)));
+    return (
+      <div className="inset-well p-2.5 space-y-2">
+        {visual.title && (
+          <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-stone-500">
+            <BarChart3 size={11} />
+            <span className="truncate">{visual.title}</span>
+          </div>
+        )}
+        <div className="space-y-1.5">
+          {visual.data.slice(0, 10).map((d, idx) => {
+            const pct = Math.max(2, Math.round((Math.max(0, Number(d.value) || 0) / maxVal) * 100));
+            return (
+              <div key={idx} className="space-y-0.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-medium text-ink-900 dark:text-ink-50 truncate">{d.label}</span>
+                  <span className="font-bold tabular-nums text-stone-600 dark:text-stone-300 shrink-0">
+                    {Number(d.value || 0).toLocaleString()}
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-stone-200/80 dark:bg-stone-800 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-stone-900 dark:bg-stone-200"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  if (visual.kind === 'table' && Array.isArray(visual.columns) && Array.isArray(visual.rows) && visual.rows.length > 0) {
+    return (
+      <div className="inset-well p-2.5 space-y-2 overflow-hidden">
+        {visual.title && (
+          <div className="text-[10px] font-bold uppercase tracking-wider text-stone-500">{visual.title}</div>
+        )}
+        <div className="overflow-x-auto">
+          <table className="w-full text-[11px] border-collapse">
+            <thead>
+              <tr className="border-b border-stone-200/70 dark:border-stone-700/70 text-left text-[10px] text-stone-500 uppercase">
+                {visual.columns.map((c) => (
+                  <th key={c.key} className="py-1 pr-2 font-semibold">
+                    {c.label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {visual.rows.slice(0, 10).map((row, ri) => (
+                <tr key={ri} className="border-b border-stone-200/40 dark:border-stone-800/60 last:border-b-0">
+                  {visual.columns!.map((c) => {
+                    const val = String(row?.[c.key] ?? '');
+                    const isPass = val === 'PASS';
+                    const isWarn = val === 'ACTION NEEDED';
+                    return (
+                      <td key={c.key} className="py-1.5 pr-2 text-ink-900 dark:text-ink-50">
+                        {isPass ? (
+                          <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">{val}</span>
+                        ) : isWarn ? (
+                          <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300">{val}</span>
+                        ) : (
+                          val
+                        )}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  return null;
 }
 
 function PoolChip({

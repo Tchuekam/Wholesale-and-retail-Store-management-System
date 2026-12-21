@@ -27,13 +27,14 @@ const forecast = require('./forecast');
 const { computeBusinessPredictions } = require('./predictions');
 const { performWebResearch } = require('./webResearch');
 const { generateArtifact } = require('./documentGenerator');
+const { executeAdvancedTool, listStoreMemories } = require('./agentAdvancedTools');
 const { STORE_TZ: TZ, storeToday } = require('./storeTime');
 const { pinProblem } = require('./pinPolicy');
 const { JWT_SECRET } = require('../middleware/auth');
 
 const localDate = (col) => `(${col} AT TIME ZONE '${TZ}')::date`;
 const todaySql = () => `(now() AT TIME ZONE '${TZ}')::date`;
-const MAX_AGENT_STEPS = 4;
+const MAX_AGENT_STEPS = 6;
 
 const VALID_NAV_ROUTES = new Set([
   '/admin',
@@ -54,17 +55,19 @@ const VALID_NAV_ROUTES = new Set([
 ]);
 
 const SKILLS_CATALOG = [
-  { id: 'analytics', category: 'Intelligence', name: 'Store Overview & Sales Reports', description: 'Live revenue, profit, COGS, top sellers, period comparisons, Z-Report, and receipt lookup.' },
-  { id: 'predictions', category: 'Intelligence', name: 'Business Forecasting', description: '7/30/90-day forecasts, health score, stockout & customer churn predictions.' },
-  { id: 'catalog', category: 'Catalog', name: 'Product & Category Manager', description: 'Search, create, update products, create categories, and preview bulk price changes.' },
-  { id: 'inventory', category: 'Inventory', name: 'Stock Ledger & Reorder POs', description: 'Adjust stock with audit ledger, compute reorder lists, add suppliers, draft purchase orders.' },
-  { id: 'customers', category: 'Customers', name: 'CRM, Loyalty & Outreach', description: 'Find VIP/at-risk customers, create profiles, adjust points, draft WhatsApp campaigns.' },
-  { id: 'finance', category: 'Finance', name: 'Expenses & Dues Ledger', description: 'Log operating expenses, manage supplier payables & customer credit, record payments.' },
-  { id: 'admin', category: 'Admin', name: 'Staff & Store Settings', description: 'List staff performance, add/toggle staff, and update store details (confirmation-gated).' },
-  { id: 'web_search', category: 'Research', name: 'Live Online Research', description: 'Gemini Google Search grounding with DuckDuckGo & Wikipedia fallback for market research.' },
-  { id: 'documents', category: 'Documents', name: 'Document & Report Studio', description: 'Generate print-ready PDF/HTML, Excel CSV, Markdown, and WhatsApp docs from live store data.' },
-  { id: 'calculator', category: 'Tools', name: 'Pricing, Margin & Tax Calculator', description: 'Compute margins, markups, pack-to-unit pricing, discounts, break-even, and VAT.' },
-  { id: 'navigation', category: 'Navigation', name: 'App Navigation & Control', description: 'Jump directly to any MAGIDA screen and inspect live AI fallback pool health.' },
+  { id: 'analytics', category: 'Intelligence', name: 'Store Overview & Period Comparisons', description: 'Live revenue, profit, COGS, top sellers, period growth comparisons, Z-Report, and receipt lookup.' },
+  { id: 'forensics', category: 'Audit', name: 'Fraud, Loss & Anomaly Detection', description: 'Scan below-floor sales, excessive discounts, damage/loss shrinkage, negative margins, and audit logs.' },
+  { id: 'merchandising', category: 'Intelligence', name: 'Basket Pairs, Peak Hours & ABC Pareto', description: 'Market-basket co-purchase pairs, hourly & weekday sales heatmaps, category margins, and ABC inventory tiers.' },
+  { id: 'predictions', category: 'Intelligence', name: 'Forecasting & What-If Simulator', description: '7/30/90-day forecasts, health score, stockout & churn predictions, and price/cost/expense simulations.' },
+  { id: 'multistore', category: 'Empire', name: 'Multi-Store & Readiness Audit', description: 'Compare all your linked branches side by side, generate empire reports, and score store readiness.' },
+  { id: 'catalog', category: 'Catalog', name: 'Catalog, Bulk Import & Promo Bundles', description: 'Create/update products, bulk import from CSV/text, preview bulk price updates, and design combo posters.' },
+  { id: 'inventory', category: 'Inventory', name: 'Stock Ledger, Auto-POs & Receiving', description: 'Adjust stock, inspect ledger history, auto-draft supplier POs, send/receive POs straight into stock.' },
+  { id: 'customers', category: 'Customers', name: 'CRM, Loyalty & WhatsApp Campaigns', description: 'Segment VIP & at-risk clients, adjust points, launch campaigns with personalized wa.me links.' },
+  { id: 'finance', category: 'Finance', name: 'Expenses, Dues & Live Currency FX', description: 'Log operating expenses, manage supplier payables & credit, record payments, and convert live FX rates.' },
+  { id: 'multimodal', category: 'Vision', name: 'Photo, Receipt & File Analysis', description: 'Attach supplier receipts, shelf photos, product images, or CSV/text files directly in chat.' },
+  { id: 'web_search', category: 'Research', name: 'Deep Research & Web Page Reader', description: 'Multi-angle online research with Google Search grounding, DuckDuckGo, Wikipedia, and safe HTTPS page reading.' },
+  { id: 'documents', category: 'Documents', name: 'Executive PDF Packs, Posters & RFQs', description: 'Generate chart-rich Executive Reviews, Multi-Store PDFs, Promo Posters, Supplier RFQs, Invoices & Excel CSVs.' },
+  { id: 'memory', category: 'Memory', name: 'Store Memory, Staff & Device Control', description: 'Remember permanent store rules across chats, manage staff accounts, inspect/revoke paired POS devices.' },
 ];
 
 function splitKeys(raw) {
@@ -1359,8 +1362,14 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
       return aiPool.getPoolStatus();
     }
 
-    default:
+    default: {
+      const adv = await executeAdvancedTool(toolName, args, ctx, {
+        confirmed,
+        executeCoreTool: (tName, tArgs, tCtx, tOpts) => executeTool(tName, tArgs, tCtx, tOpts),
+      });
+      if (adv !== null) return adv;
       return { error: `Unknown tool: ${toolName}` };
+    }
   }
 }
 
@@ -1370,9 +1379,22 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
 
 function buildAgentSystemPrompt(ctx) {
   const isFr = ctx.language === 'fr';
-  return `You are MAGIDA AI Agent — an omnipresent, autonomous retail & wholesale business operator embedded inside the MAGIDA Store Management & POS app.
-Store: "${ctx.store.name}" | Currency: ${ctx.store.currency} | User role: ${ctx.role} | Current screen: ${ctx.currentRoute || '/admin'} | Today: ${storeToday()}
+  const memoryBlock =
+    Array.isArray(ctx.memories) && ctx.memories.length > 0
+      ? `\nPERSISTENT STORE MEMORY (always honor these saved facts & rules):\n${ctx.memories
+          .map((m) => `- ${m.memory_key}: ${m.memory_value}`)
+          .join('\n')}\n`
+      : '';
+  let attachmentBlock = '';
+  if (ctx.attachment?.kind === 'image') {
+    attachmentBlock = `\nATTACHED IMAGE: "${ctx.attachment.name}" (${ctx.attachment.mimeType}). Call analyze_attached_image({ mode: "receipt"|"product"|"shelf" }) to read and extract structured data from it.\n`;
+  } else if (ctx.attachment?.kind === 'file') {
+    attachmentBlock = `\nATTACHED FILE: "${ctx.attachment.name}" (${ctx.attachment.text.length} chars). Preview:\n---\n${ctx.attachment.text.slice(0, 6000)}\n---\nYou can parse rows from this file and use bulk_import_products, create_supplier, create_expense, or generate a clean report.\n`;
+  }
 
+  return `You are MAGIDA Super-Agent — an omnipresent, autonomous retail & wholesale business operator embedded inside the MAGIDA Store Management & POS app.
+Store: "${ctx.store.name}" | Currency: ${ctx.store.currency} | User role: ${ctx.role} | Current screen: ${ctx.currentRoute || '/admin'} | Today: ${storeToday()}
+${memoryBlock}${attachmentBlock}
 Respond in STRICT JSON ONLY on every turn — either call a tool OR return your final answer:
 
 To call a tool:
@@ -1381,48 +1403,102 @@ To call a tool:
 To finish and answer the user:
 { "action": "final", "reply": "Clear, helpful, well-structured response in ${isFr ? 'French' : 'English'} (match user's language: French, English, or Cameroonian Pidgin)", "suggestions": ["short follow-up 1", "short follow-up 2"] }
 
-AVAILABLE TOOLS:
+AVAILABLE TOOLS (65 skills):
+[Analytics & Forecasting]
 - get_store_overview({ period: "today"|"yesterday"|"week"|"month"|"quarter"|"year" })
 - get_sales_report({ period })
 - get_predictions({ horizon: 7|30|90 })
 - get_daily_briefing({})
 - get_z_report({ date?: "YYYY-MM-DD" })
 - search_sales({ query?, limit? })
+- compare_periods({ days? })
+- analyze_basket_pairs({ days? })
+- analyze_hourly_heatmap({ days? })
+- analyze_abc_inventory({ days? })
+- analyze_category_performance({ days? })
+- run_what_if_simulation({ price_change_pct?, cost_change_pct?, expense_change_pct?, volume_change_pct? })
+
+[Forensics & Loss Prevention]
+- detect_anomalies({ days? })
+- get_audit_logs({ action?, limit? })
+- get_stock_history({ product_id? | product_name?, limit? })
+- check_store_health_checklist({})
+
+[Multi-Store Empire]
+- list_my_stores({})
+- compare_my_stores({ days? })
+
+[Catalog, Pricing & Promotions]
 - search_products({ query?, low_stock_only?, limit? })
 - create_category({ name })
 - create_product({ name, price, cost?, min_price?, stock_quantity?, unit?, category_name?, barcode?, sku?, low_stock_threshold? })
 - update_product({ product_id? | name_match?, name?, price?, min_price?, cost?, category_name?, low_stock_threshold?, barcode?, active? })
-- bulk_price_update({ percent_change, category_name? })  [requires confirmation]
+- bulk_import_products({ products: [{ name, price, cost?, stock_quantity?, unit?, category_name?, barcode?, sku?, low_stock_threshold? }] }) [confirmation if >5 rows]
+- bulk_price_update({ percent_change, category_name? }) [confirmation]
+- create_promo_bundle({ product_names: [...], discount_pct?, title? }) — computes margin + generates printable A4 Promo Poster
+- calculate_pricing({ cost, price?, pack_size?, target_margin_percent?, tax_percent? })
+
+[Inventory & Autonomous Procurement]
 - adjust_stock({ product_id? | product_name?, type: "restock"|"damage"|"loss"|"return"|"adjustment", quantity, note? })
 - get_reorder_list({})
 - list_suppliers({})
 - create_supplier({ name, phone?, email?, address?, lead_time_days?, notes? })
 - list_purchase_orders({})
 - create_purchase_order({ supplier_name? | supplier_id?, note?, items: [{ product_name, quantity, unit_cost }] })
+- auto_draft_reorder_pos({}) [confirmation] — auto-groups all low-stock SKUs by supplier and drafts POs
+- update_purchase_order_status({ po_id, status: "sent"|"cancelled" })
+- receive_purchase_order({ po_id }) [confirmation] — receives PO items directly into live stock
+
+[Customers, Loyalty & WhatsApp Outreach]
 - search_customers({ query?, segment?: "vip"|"at_risk"|"lost" })
 - create_customer({ name, phone?, email?, notes? })
 - adjust_loyalty_points({ customer_id, points, note? })
+- create_customer_campaign({ name, segment: "vip"|"at_risk"|"lost"|"all", message }) — saves campaign & creates personalized wa.me links
+
+[Finance, Dues & Live Currency FX]
 - list_dues({ due_type?: "payable"|"receivable" })
 - create_due({ due_type: "payable"|"receivable", party_name, total_amount, amount_paid?, party_phone?, due_date?, reference?, note? })
 - record_due_payment({ due_id, amount, payment_method?: "cash"|"momo"|"om"|"card"|"other", reference?, note? })
 - list_expenses({ period })
 - create_expense({ category, amount, description? })
-- list_staff({}) [admin only]
-- create_staff({ name, role: "seller"|"manager", email?, pin?, max_discount_percent? }) [admin only, confirmation]
-- toggle_staff_active({ staff_id, active }) [admin only, confirmation]
-- update_store_settings({ name?, address?, phone?, email?, currency?, receipt_footer?, momo_number?, om_number? }) [admin only, confirmation]
-- web_search({ query }) — live online research (market prices, suppliers, trends, regulations, general knowledge)
+- get_exchange_rates({ base?, target?, amount? }) — live zero-key FX rates (USD, EUR, XAF, NGN, GBP, CNY, etc.)
+
+[Admin, Staff, Devices & Backups]
+- list_staff({}) [admin]
+- create_staff({ name, role: "seller"|"manager", email?, pin?, max_discount_percent? }) [admin, confirmation]
+- toggle_staff_active({ staff_id, active }) [admin, confirmation]
+- update_store_settings({ name?, address?, phone?, email?, currency?, receipt_footer?, momo_number?, om_number? }) [admin, confirmation]
+- list_devices({})
+- revoke_device({ device_id }) [admin, confirmation]
+- export_store_backup_summary({})
+
+[Multimodal Vision, Deep Online Research & Persistent Memory]
+- analyze_attached_image({ mode: "receipt"|"product"|"shelf" })
+- web_search({ query }) — fast live search
+- deep_research({ topic }) — multi-angle research + reads top HTTPS source
+- fetch_web_page({ url }) — read text of any public HTTPS webpage
+- save_memory({ key, value }) — permanently remember a store rule, supplier note, or target
+- list_memories({})
+- delete_memory({ key })
+
+[Document & Report Studio]
+- generate_executive_pack({ period?, format?: "html"|"markdown", title? }) — rich PDF with embedded SVG chart, KPIs, ABC & loss audit
+- generate_multi_store_report({ days?, format?: "html"|"csv", title? }) — multi-branch comparison PDF/CSV with chart
+- generate_supplier_rfq({ supplier_name?, items?, format?: "html"|"markdown", title? }) — Request for Quotation PDF
 - generate_document({ doc_type: "sales_report"|"inventory_valuation"|"price_list"|"dues_statement"|"expense_report"|"z_report"|"purchase_order"|"proforma_invoice"|"custom", format: "html"|"csv"|"markdown"|"txt", title?, subtitle?, period?, date?, supplier_name?, customer_name?, body?, columns?, rows?, notes?, signature_labels? })
-- calculate_pricing({ cost, price?, pack_size?, target_margin_percent?, tax_percent? })
+
+[Navigation & Diagnostics]
 - navigate_to({ route, label? }) — routes: ${Array.from(VALID_NAV_ROUTES).join(', ')}
 - get_ai_pool_status({})
 
 RULES:
-1. NEVER invent or hallucinate store numbers. Always call a tool first when answering about sales, stock, profit, customers, staff, or dues.
-2. When a tool returns "needs_confirmation": true, immediately return a clear "final" reply telling the user what is queued for approval and that they can press Approve to run it.
-3. For document requests ("PDF", "report", "invoice", "quote", "export", "Excel", "CSV", "plan", "letter", "contract"), call generate_document (default format "html" for PDF/print, "csv" for Excel/spreadsheet).
-4. For external facts, supplier prices, market info, or online research, call web_search and summarize with concrete takeaways.
-5. Keep replies concise, crisp, and actionable. Do not output raw JSON inside "reply".`;
+1. NEVER invent or hallucinate store numbers. Always call tools first when answering about sales, stock, profit, anomalies, branches, customers, staff, or dues.
+2. You can chain up to ${MAX_AGENT_STEPS} tool calls in one turn (e.g., check reorder list + fetch FX rates + generate RFQ PDF).
+3. When a tool returns "needs_confirmation": true, immediately return a clear "final" reply telling the user what is queued for approval and that they can press Approve to run it.
+4. When the user says "remember..." / "always note..." / "retiens...", call save_memory so it persists across future sessions.
+5. For document requests ("PDF", "executive pack", "poster", "RFQ", "report", "invoice", "quote", "CSV", "Excel"), call the matching document generator tool.
+6. For external facts, supplier benchmarks, regulations, or market analysis, call web_search, deep_research, or fetch_web_page.
+7. Keep replies concise, crisp, and actionable. Do not output raw JSON inside "reply".`;
 }
 
 // =============================================================================
@@ -1436,15 +1512,302 @@ async function runOfflineFallbackAgent(message, ctx) {
   const artifacts = [];
   const citations = [];
   const actions = [];
+  const visuals = [];
 
   const run = async (tool, args = {}) => {
     const res = await executeTool(tool, args, ctx);
     executedTools.push({ tool, status: res?.error ? 'error' : 'ok', summary: res?.status || 'done' });
     if (res?.artifact) artifacts.push(res.artifact);
+    if (res?.visual) visuals.push(res.visual);
     if (Array.isArray(res?.results)) citations.push(...res.results);
-    if (res?.navigate) actions.push({ kind: 'navigate', to: res.navigate, label: res.label || res.navigate });
+    if (res?.navigate && !actions.some((a) => a.to === res.navigate)) {
+      actions.push({ kind: 'navigate', to: res.navigate, label: res.label || res.navigate });
+    }
     return res;
   };
+
+  // Attached image analysis
+  if (ctx.attachment?.kind === 'image') {
+    const mode = /(receipt|invoice|facture|reçu|recu|bill)/i.test(lower)
+      ? 'receipt'
+      : /(shelf|count|compter|rayon|stock)/i.test(lower)
+        ? 'shelf'
+        : 'product';
+    const res = await run('analyze_attached_image', { mode });
+    return {
+      reply: res.error
+        ? res.error
+        : isFr
+          ? `Image analysée en mode ${mode} via ${res.provider}.`
+          : `Analyzed attached image in ${mode} mode via ${res.provider}.`,
+      provider: res.provider || 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Créer ce produit', 'Ouvrir Compteur Visuel'] : ['Open Visual Counter', 'Store overview'],
+    };
+  }
+
+  // Attached CSV / text file summary
+  if (ctx.attachment?.kind === 'file') {
+    const lines = ctx.attachment.text.split(/\r?\n/).filter((l) => l.trim());
+    return {
+      reply: isFr
+        ? `Fichier reçu : « ${ctx.attachment.name} » (${lines.length} lignes non vides). Ajoutez une clé Gemini ou Groq dans le panneau Pool IA pour analyser et importer automatiquement vos lignes dans MAGIDA.`
+        : `Received file "${ctx.attachment.name}" (${lines.length} non-empty lines). Add a free Gemini or Groq key in the AI Fallback Pool panel to automatically parse and bulk-import its rows into MAGIDA.`,
+      provider: 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions: [{ kind: 'navigate', to: '/admin/products', label: 'Products' }],
+      visuals,
+      suggestions: isFr ? ['Vérifier le pool IA', 'Voir les produits'] : ['Check AI fallback pool', 'Store overview'],
+    };
+  }
+
+  // Live currency FX conversion
+  const fxMatch = message.match(/(\d+(?:[.,]\d+)?)?\s*\b(USD|EUR|XAF|XOF|NGN|GBP|CAD|GHS|KES|ZAR|CNY|MAD)\b(?:\s*(?:to|in|en|vers|->|=)\s*\b(USD|EUR|XAF|XOF|NGN|GBP|CAD|GHS|KES|ZAR|CNY|MAD)\b)?/i);
+  if (fxMatch && /(exchange|rate|convert|fx|change|devise|\bto\b|\ben\b|\bvers\b)/i.test(lower)) {
+    const amount = Number(String(fxMatch[1] || '1').replace(',', '.')) || 1;
+    const base = fxMatch[2].toUpperCase();
+    const target = (fxMatch[3] || ctx.store.currency || 'XAF').toUpperCase();
+    const fx = await run('get_exchange_rates', { base, target, amount });
+    if (fx?.ok && fx.rate) {
+      visuals.push({
+        kind: 'kpi_grid',
+        title: `Live FX Rate (${fx.base} -> ${fx.target})`,
+        items: [
+          { label: `${fx.amount} ${fx.base}`, value: `${Number(fx.converted).toLocaleString()} ${fx.target}` },
+          { label: 'Unit Rate', value: `1 ${fx.base} = ${fx.rate} ${fx.target}` },
+        ],
+      });
+      return {
+        reply: isFr
+          ? `Taux en direct : ${fx.amount} ${fx.base} = ${Number(fx.converted).toLocaleString()} ${fx.target} (1 ${fx.base} = ${fx.rate} ${fx.target}).`
+          : `Live FX rate: ${fx.amount} ${fx.base} = ${Number(fx.converted).toLocaleString()} ${fx.target} (1 ${fx.base} = ${fx.rate} ${fx.target}).`,
+        provider: 'Local Agent + OpenFX',
+        tier: 7,
+        executed_tools: executedTools,
+        artifacts,
+        citations,
+        actions,
+        visuals,
+        suggestions: isFr ? ['Rapport exécutif PDF', 'Vérifier les anomalies'] : ['Generate executive pack PDF', 'Audit losses & anomalies'],
+      };
+    }
+  }
+
+  // Executive Pack PDF
+  if (/(executive\s*pack|executive\s*report|board\s*report|rapport\s*ex[eé]cutif|bilan\s*complet)/i.test(lower)) {
+    await run('generate_executive_pack', { period: 'month', format: 'html' });
+    return {
+      reply: isFr
+        ? 'Votre Rapport Exécutif complet (indicateurs clés, graphique des ventes, top produits, classement ABC et audit des pertes) est prêt à télécharger ou imprimer en PDF.'
+        : 'Your Executive Business Review Pack (KPIs, SVG daily revenue chart, top products, ABC tiers & loss audit) is ready to download or print to PDF below.',
+      provider: 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Comparer mes boutiques', 'Auditer les anomalies'] : ['Compare my stores', 'Audit losses & anomalies'],
+    };
+  }
+
+  // Supplier RFQ PDF
+  if (/(rfq|request for quotation|demande de prix|demande de devis)/i.test(lower)) {
+    await run('generate_supplier_rfq', {});
+    return {
+      reply: isFr
+        ? 'Votre Demande de Prix fournisseur (RFQ) basée sur vos articles à réapprovisionner est prête ci-dessous.'
+        : 'Your Supplier Request for Quotation (RFQ) based on reorder needs is ready to download or print below.',
+      provider: 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Exporter valorisation stock CSV', 'Rapport exécutif PDF'] : ['Export inventory CSV', 'Generate executive pack PDF'],
+    };
+  }
+
+  // Multi-store comparison
+  if (/(compare.*store|compare.*branch|my stores|multi[- ]store|mes boutiques|comparer.*boutique)/i.test(lower)) {
+    const comp = await run('compare_my_stores', { days: 30 });
+    if (/(pdf|report|rapport|csv|export)/i.test(lower)) {
+      await run('generate_multi_store_report', { days: 30, format: /csv/i.test(lower) ? 'csv' : 'html' });
+    }
+    const summary = (comp.branches || [])
+      .map((b) => `• ${b.name} (${b.role}): ${Math.round(b.revenue).toLocaleString()} ${b.currency} rev, ${Math.round(b.net_profit).toLocaleString()} net, ${b.low_stock_count} low stock`)
+      .join('\n');
+    return {
+      reply: isFr
+        ? `Comparaison de vos ${comp.branch_count} boutique(s) (30 derniers jours) :\n${summary}`
+        : `Comparison across your ${comp.branch_count} store(s) (last 30 days):\n${summary}`,
+      provider: 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Rapport multi-boutiques PDF', 'Auditer les anomalies'] : ['Generate multi-store PDF report', 'Audit losses & anomalies'],
+    };
+  }
+
+  // Forensic anomaly / loss audit
+  if (/(anomal|fraud|shrinkage|loss audit|audit.*perte|below floor|remise.*abus|vol\b|casse)/i.test(lower)) {
+    const a = await run('detect_anomalies', { days: 30 });
+    return {
+      reply: isFr
+        ? `Audit des pertes & anomalies (30j) : ${a.below_floor_count} vente(s) sous prix plancher (${a.below_floor_revenue_lost.toLocaleString()} ${a.currency} perdus), ${a.over_limit_discounts_count} remise(s) hors limite, ${a.shrinkage_events} perte/casse (${a.shrinkage_value.toLocaleString()} ${a.currency}), ${a.negative_margin_products.length} article(s) à marge négative, ${a.missing_cost_products_count} produit(s) sans prix d’achat.`
+        : `Loss & Anomaly Audit (30d): ${a.below_floor_count} below-floor sale(s) (${a.below_floor_revenue_lost.toLocaleString()} ${a.currency} lost), ${a.over_limit_discounts_count} over-limit discount(s), ${a.shrinkage_events} damage/loss event(s) (${a.shrinkage_value.toLocaleString()} ${a.currency}), ${a.negative_margin_products.length} negative-margin SKU(s), ${a.missing_cost_products_count} product(s) missing cost price.`,
+      provider: 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Score de préparation boutique', 'Rapport exécutif PDF'] : ['Store health checklist', 'Generate executive pack PDF'],
+    };
+  }
+
+  // Market basket pairs
+  if (/(basket|bought together|cross[- ]sell|panier|achet[eé]s ensemble|bundle|combo)/i.test(lower)) {
+    const bp = await run('analyze_basket_pairs', { days: 60 });
+    return {
+      reply: bp.pairs.length > 0
+        ? (isFr
+          ? `${bp.pairs.length} paires d’articles fréquemment achetés ensemble détectées sur 60 jours. Utilisez-les pour créer des packs promotionnels !`
+          : `Found ${bp.pairs.length} top co-purchased product pairs over the last 60 days — great candidates for combo bundles and shelf placement.`)
+        : (isFr ? 'Pas encore assez de ventes multi-articles pour analyser les paniers.' : 'Not enough multi-item baskets recorded yet to compute product pairs.'),
+      provider: 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Heures de pointe', 'Analyse ABC stock'] : ['Peak hours heatmap', 'ABC inventory analysis'],
+    };
+  }
+
+  // Peak hours / weekday heatmap
+  if (/(peak hour|busy|heatmap|heures de pointe|meilleur jour|best day|affluence)/i.test(lower)) {
+    const hm = await run('analyze_hourly_heatmap', { days: 30 });
+    return {
+      reply: hm.peak_day
+        ? (isFr
+          ? `Analyse d’affluence (30j) : jour le plus fort = ${hm.peak_day}, heure de pointe = ${hm.peak_hour || '—'}. Planifiez vos caissiers et réapprovisionnements avant ce pic.`
+          : `Traffic & Sales Heatmap (30d): Strongest day is ${hm.peak_day}, peak hour is ${hm.peak_hour || '—'}. Schedule staff and stock shelves ahead of peak hours.`)
+        : (isFr ? 'Enregistrez quelques ventes pour voir votre courbe horaire.' : 'Record sales to unlock hourly and weekday peak analysis.'),
+      provider: 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Analyse ABC stock', 'Paires de produits'] : ['ABC inventory analysis', 'Frequently bought together'],
+    };
+  }
+
+  // ABC inventory classification
+  if (/(abc|pareto|class a|classe a|dead stock capital)/i.test(lower)) {
+    const abc = await run('analyze_abc_inventory', { days: 60 });
+    return {
+      reply: isFr
+        ? `Classification ABC (60j) : Classe A = ${abc.summary.A.count} articles (80% du CA), Classe B = ${abc.summary.B.count}, Classe C = ${abc.summary.C.count} immobilisant ${Math.round(abc.summary.C.stock_value).toLocaleString()} ${abc.currency}.`
+        : `ABC Inventory Classification (60d): Class A = ${abc.summary.A.count} SKUs driving 80% of revenue, Class B = ${abc.summary.B.count} SKUs, Class C = ${abc.summary.C.count} SKUs tying up ${Math.round(abc.summary.C.stock_value).toLocaleString()} ${abc.currency}.`,
+      provider: 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Que dois-je recommander ?', 'Rapport exécutif PDF'] : ['What should I reorder?', 'Generate executive pack PDF'],
+    };
+  }
+
+  // Store health readiness checklist
+  if (/(health check|readiness|checklist|audit boutique|sant[eé] boutique|pr[eê]t)/i.test(lower)) {
+    const hc = await run('check_store_health_checklist');
+    return {
+      reply: isFr
+        ? `Score de préparation de la boutique : ${hc.health_score_pct}% (${hc.passed}/${hc.total} contrôles validés).`
+        : `Store Readiness Score: ${hc.health_score_pct}% (${hc.passed}/${hc.total} checks passed).`,
+      provider: 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Auditer les anomalies', 'Rapport exécutif PDF'] : ['Audit losses & anomalies', 'Generate executive pack PDF'],
+    };
+  }
+
+  // Persistent memory read / save
+  if (/(memor|souvenir|remember|retiens|rappelle)/i.test(lower)) {
+    const saveMatch = message.match(/(?:remember|retiens)(?:\s+that|\s+que)?\s+(.+)/i);
+    if (saveMatch && saveMatch[1]?.trim().length >= 4) {
+      const val = saveMatch[1].trim();
+      const key = `note_${Date.now().toString(36).slice(-4)}`;
+      await run('save_memory', { key, value: val });
+      return {
+        reply: isFr ? `Mémorisé pour cette boutique : « ${val} ».` : `Saved to store memory: "${val}".`,
+        provider: 'Local Agent Engine',
+        tier: 7,
+        executed_tools: executedTools,
+        artifacts,
+        citations,
+        actions,
+        visuals,
+        suggestions: isFr ? ['Afficher mes mémoires', 'Résumé du jour'] : ['List store memories', 'Daily briefing'],
+      };
+    }
+    const mem = await run('list_memories');
+    return {
+      reply: mem.count > 0
+        ? mem.memories.map((m) => `• ${m.memory_key}: ${m.memory_value}`).join('\n')
+        : (isFr ? 'Aucune mémoire enregistrée pour cette boutique. Dites « Retiens que... » pour enregistrer une règle.' : 'No saved store memories yet. Say "Remember that..." to save permanent rules.'),
+      provider: 'Local Agent Engine',
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Rapport exécutif PDF', 'Vérifier le pool IA'] : ['Generate executive pack PDF', 'Check AI fallback pool'],
+    };
+  }
+
+  // Deep research
+  if (/(deep research|recherche approfondie|market analysis|analyse de march[eé]|analyse du march[eé])/i.test(lower)) {
+    const topic = message.replace(/^(deep research|recherche approfondie|market analysis|analyse (?:de|du) march[eé])\s*(on|about|for|sur|:)?\s*/i, '').trim() || message;
+    const dr = await run('deep_research', { topic });
+    return {
+      reply: dr.summary
+        ? (isFr ? `Recherche approfondie sur « ${topic} » (${dr.sources_count} sources) :\n\n${dr.summary}` : `Deep research on "${topic}" (${dr.sources_count} sources):\n\n${dr.summary}`)
+        : (isFr ? 'Les sources de recherche en ligne sont temporairement inaccessibles.' : 'Online research sources are temporarily unreachable.'),
+      provider: `Local Agent + ${dr.source || 'Deep Web'}`,
+      tier: 7,
+      executed_tools: executedTools,
+      artifacts,
+      citations,
+      actions,
+      visuals,
+      suggestions: isFr ? ['Rapport exécutif PDF', 'Taux USD vers XAF'] : ['Generate executive pack PDF', 'Convert 100 USD to XAF'],
+    };
+  }
 
   // Document generation requests
   if (/(pdf|report|rapport|export|csv|excel|document|bon de commande|purchase order|devis|proforma|price list|liste de prix)/i.test(lower)) {
@@ -1462,14 +1825,15 @@ async function runOfflineFallbackAgent(message, ctx) {
         ? `Votre document (${docType}, format ${format.toUpperCase()}) a été généré à partir des données en direct de la boutique. Vous pouvez le télécharger ou l’imprimer en PDF ci-dessous.`
         : `Your ${docType.replace(/_/g, ' ')} (${format.toUpperCase()}) has been generated from live store data. Download or print it to PDF below.`,
       provider: 'Local Agent Engine',
-      tier: 5,
+      tier: 7,
       executed_tools: executedTools,
       artifacts,
       citations,
       actions,
+      visuals,
       suggestions: isFr
-        ? ['Exporter la liste de prix CSV', 'Voir les prévisions']
-        : ['Export price list CSV', 'Show business forecast'],
+        ? ['Rapport exécutif PDF', 'Exporter la liste de prix CSV']
+        : ['Generate executive pack PDF', 'Export price list CSV'],
     };
   }
 
@@ -1482,12 +1846,13 @@ async function runOfflineFallbackAgent(message, ctx) {
         ? (isFr ? `Résultats de recherche pour « ${cleaned} » :\n\n${web.summary}` : `Web research results for "${cleaned}":\n\n${web.summary}`)
         : (isFr ? 'Les sources de recherche en ligne sont temporairement inaccessibles.' : 'Online search sources are temporarily unreachable.'),
       provider: `Local Agent + ${web.source || 'Web'}`,
-      tier: 5,
+      tier: 7,
       executed_tools: executedTools,
       artifacts,
       citations,
       actions,
-      suggestions: isFr ? ['Générer un rapport des ventes PDF', 'Résumé du jour'] : ['Generate sales report PDF', 'Daily briefing'],
+      visuals,
+      suggestions: isFr ? ['Recherche approfondie', 'Rapport exécutif PDF'] : ['Run deep research', 'Generate executive pack PDF'],
     };
   }
 
@@ -1509,12 +1874,13 @@ async function runOfflineFallbackAgent(message, ctx) {
       return {
         reply: isFr ? `Navigation prête vers ${label}.` : `Ready to open ${label}.`,
         provider: 'Local Agent Engine',
-        tier: 5,
+        tier: 7,
         executed_tools: executedTools,
         artifacts,
         citations,
         actions,
-        suggestions: isFr ? ['Résumé du jour', 'Produits en stock faible'] : ['Daily briefing', 'Low stock items'],
+        visuals,
+        suggestions: isFr ? ['Rapport exécutif PDF', 'Auditer les anomalies'] : ['Generate executive pack PDF', 'Audit losses & anomalies'],
       };
     }
   }
@@ -1528,12 +1894,13 @@ async function runOfflineFallbackAgent(message, ctx) {
         ? (isFr ? `${reorder.count} produit(s) à réapprovisionner :\n${top}` : `${reorder.count} product(s) need restocking:\n${top}`)
         : (isFr ? 'Aucun produit en rupture ou stock critique.' : 'All active products are well stocked right now.'),
       provider: 'Local Agent Engine',
-      tier: 5,
+      tier: 7,
       executed_tools: executedTools,
       artifacts,
       citations,
       actions: [{ kind: 'navigate', to: '/admin/purchasing', label: 'Purchasing' }],
-      suggestions: isFr ? ['Générer un bon de commande PDF', 'Résumé du jour'] : ['Generate purchase order PDF', 'Daily briefing'],
+      visuals,
+      suggestions: isFr ? ['Générer une demande de prix RFQ', 'Générer un bon de commande PDF'] : ['Generate supplier RFQ PDF', 'Generate purchase order PDF'],
     };
   }
 
@@ -1541,33 +1908,45 @@ async function runOfflineFallbackAgent(message, ctx) {
   if (/(api key|pool|quota|fallback|limit|clé api|statut ia)/i.test(lower)) {
     const status = await run('get_ai_pool_status');
     return {
-      reply: `AI Fallback Pool: Gemini ${status.gemini.healthyKeys}/${status.gemini.totalKeys} healthy (${status.gemini.models.length} models), Groq ${status.groq.healthyKeys}/${status.groq.totalKeys} healthy (${status.groq.models.length} models), OpenRouter ${status.openrouter.totalKeys}, Cerebras ${status.cerebras.totalKeys}. Total rotations: ${status.stats.keyRotations}.`,
+      reply: `AI Fallback Pool (6 Cloud Tiers + Local): Gemini ${status.gemini.healthyKeys}/${status.gemini.totalKeys}, Groq ${status.groq.healthyKeys}/${status.groq.totalKeys}, OpenRouter ${status.openrouter.totalKeys}, Cerebras ${status.cerebras.totalKeys}, Mistral ${status.mistral?.totalKeys || 0}, GitHub Models ${status.github?.totalKeys || 0}. Rotations: ${status.stats.keyRotations}.`,
       provider: 'Local Agent Engine',
-      tier: 5,
+      tier: 7,
       executed_tools: executedTools,
       artifacts,
       citations,
       actions: [],
-      suggestions: isFr ? ['Résumé du jour', 'Exporter rapport ventes PDF'] : ['Daily briefing', 'Export sales report PDF'],
+      visuals,
+      suggestions: isFr ? ['Rapport exécutif PDF', 'Auditer les anomalies'] : ['Generate executive pack PDF', 'Audit losses & anomalies'],
     };
   }
 
   // Default: live store overview grounded in real DB
   const period = /(month|mois|30)/i.test(lower) ? 'month' : /(week|semaine|7)/i.test(lower) ? 'week' : 'today';
   const ov = await run('get_store_overview', { period });
+  visuals.push({
+    kind: 'kpi_grid',
+    title: `${ctx.store.name} — ${ov.period}`,
+    items: [
+      { label: 'Revenue', value: `${Math.round(ov.revenue).toLocaleString()} ${ov.currency}` },
+      { label: 'Gross Profit', value: `${Math.round(ov.gross_profit).toLocaleString()} ${ov.currency}` },
+      { label: 'Expenses', value: `${Math.round(ov.expenses).toLocaleString()} ${ov.currency}` },
+      { label: 'Net Profit', value: `${Math.round(ov.net_profit).toLocaleString()} ${ov.currency}` },
+    ],
+  });
   return {
     reply: isFr
-      ? `${ov.period} — Chiffre d’affaires : ${ov.revenue.toLocaleString()} ${ov.currency} (${ov.sales_count} ventes), bénéfice brut : ${ov.gross_profit.toLocaleString()} ${ov.currency}, dépenses : ${ov.expenses.toLocaleString()} ${ov.currency}, net : ${ov.net_profit.toLocaleString()} ${ov.currency}. ${ov.inventory?.low_stock_count || 0} produit(s) en stock faible.\n\nAjoutez des clés Gemini ou Groq dans les variables Railway (GEMINI_API_KEYS, GROQ_API_KEYS) pour activer le raisonnement avancé multi-étapes.`
-      : `${ov.period} — Revenue: ${ov.revenue.toLocaleString()} ${ov.currency} (${ov.sales_count} sales), Gross profit: ${ov.gross_profit.toLocaleString()} ${ov.currency}, Expenses: ${ov.expenses.toLocaleString()} ${ov.currency}, Net: ${ov.net_profit.toLocaleString()} ${ov.currency}. ${ov.inventory?.low_stock_count || 0} low-stock SKU(s).\n\nTip: Configure GEMINI_API_KEYS / GROQ_API_KEYS (comma-separated) for full multi-step AI reasoning with automatic free-tier fallback.`,
+      ? `${ov.period} — Chiffre d’affaires : ${ov.revenue.toLocaleString()} ${ov.currency} (${ov.sales_count} ventes), bénéfice brut : ${ov.gross_profit.toLocaleString()} ${ov.currency}, dépenses : ${ov.expenses.toLocaleString()} ${ov.currency}, net : ${ov.net_profit.toLocaleString()} ${ov.currency}. ${ov.inventory?.low_stock_count || 0} produit(s) en stock faible.\n\nAjoutez vos clés Gemini ou Groq directement dans le panneau Pool IA ci-dessus pour débloquer le raisonnement autonome multi-étapes.`
+      : `${ov.period} — Revenue: ${ov.revenue.toLocaleString()} ${ov.currency} (${ov.sales_count} sales), Gross profit: ${ov.gross_profit.toLocaleString()} ${ov.currency}, Expenses: ${ov.expenses.toLocaleString()} ${ov.currency}, Net: ${ov.net_profit.toLocaleString()} ${ov.currency}. ${ov.inventory?.low_stock_count || 0} low-stock SKU(s).\n\nTip: Paste free Gemini or Groq keys directly into the AI Fallback Pool panel above for full multi-step autonomous reasoning.`,
     provider: 'Local Agent Engine',
-    tier: 5,
+    tier: 7,
     executed_tools: executedTools,
     artifacts,
     citations,
     actions: [{ kind: 'navigate', to: '/admin/reports', label: 'Reports' }],
+    visuals,
     suggestions: isFr
-      ? ['Générer un rapport PDF', 'Produits à commander', 'Rechercher prix marché']
-      : ['Generate sales report PDF', 'What should I reorder?', 'Search market prices online'],
+      ? ['Rapport exécutif PDF', 'Auditer les anomalies', 'Comparer mes boutiques']
+      : ['Generate executive pack PDF', 'Audit losses & anomalies', 'Compare my stores'],
   };
 }
 
@@ -1575,25 +1954,32 @@ async function runOfflineFallbackAgent(message, ctx) {
 // Main Agent Entry Point
 // =============================================================================
 
-async function runAgentTurn({ message, history = [], currentRoute = '/admin', language = 'en', storeId, userId, role }) {
+async function runAgentTurn({ message, history = [], currentRoute = '/admin', language = 'en', attachment = null, storeId, userId, role }) {
   const cleanMsg = String(message || '').trim().slice(0, 1500);
-  if (!cleanMsg) {
+  if (!cleanMsg && !attachment) {
     return { error: 'Message is required', status: 400 };
   }
+  const effectiveMsg = cleanMsg || (attachment?.kind === 'image' ? 'Analyze this attached image' : 'Analyze this attached file');
 
-  const [store, storeKeys] = await Promise.all([getStoreProfile(storeId), getStoreAiKeys(storeId)]);
-  const ctx = { storeId, userId, role, language, currentRoute, store, ...storeKeys };
+  const [store, storeKeys, memories] = await Promise.all([
+    getStoreProfile(storeId),
+    getStoreAiKeys(storeId),
+    listStoreMemories(storeId),
+  ]);
+  const ctx = { storeId, userId, role, language, currentRoute, store, memories, attachment, ...storeKeys };
 
   const hasCloudKeys =
     aiPool.geminiState.length > 0 ||
     aiPool.groqState.length > 0 ||
     aiPool.openrouterState.length > 0 ||
     aiPool.cerebrasState.length > 0 ||
+    aiPool.mistralState.length > 0 ||
+    aiPool.githubState.length > 0 ||
     storeKeys.extraGeminiKeys.length > 0 ||
     storeKeys.extraGroqKeys.length > 0;
 
   if (!hasCloudKeys) {
-    return runOfflineFallbackAgent(cleanMsg, ctx);
+    return runOfflineFallbackAgent(effectiveMsg, ctx);
   }
 
   const systemPrompt = buildAgentSystemPrompt(ctx);
@@ -1602,7 +1988,7 @@ async function runAgentTurn({ message, history = [], currentRoute = '/admin', la
     .map((m) => `${m.role === 'assistant' ? 'ASSISTANT' : 'USER'}: ${String(m.content || '').slice(0, 500)}`)
     .join('\n');
 
-  const transcript = [safeHistory ? `RECENT CONVERSATION:\n${safeHistory}` : '', `USER REQUEST:\n${cleanMsg}`]
+  const transcript = [safeHistory ? `RECENT CONVERSATION:\n${safeHistory}` : '', `USER REQUEST:\n${effectiveMsg}`]
     .filter(Boolean)
     .join('\n\n');
 
@@ -1611,9 +1997,10 @@ async function runAgentTurn({ message, history = [], currentRoute = '/admin', la
   const artifacts = [];
   const citations = [];
   const actions = [];
+  const visuals = [];
   let pendingConfirmation = null;
   let lastProvider = 'Local Agent Engine';
-  let lastTier = 5;
+  let lastTier = 7;
 
   for (let step = 0; step < MAX_AGENT_STEPS; step++) {
     const prompt = observations.length
@@ -1624,7 +2011,7 @@ async function runAgentTurn({ message, history = [], currentRoute = '/admin', la
       systemPrompt,
       prompt,
       temperature: 0.2,
-      maxTokens: 1100,
+      maxTokens: 1200,
       responseJson: true,
       enableModelCascade: true,
       extraGeminiKeys: storeKeys.extraGeminiKeys,
@@ -1633,7 +2020,7 @@ async function runAgentTurn({ message, history = [], currentRoute = '/admin', la
 
     if (!llm.success || !llm.text) {
       if (executedTools.length > 0) break;
-      return runOfflineFallbackAgent(cleanMsg, ctx);
+      return runOfflineFallbackAgent(effectiveMsg, ctx);
     }
 
     lastProvider = llm.provider;
@@ -1651,6 +2038,7 @@ async function runAgentTurn({ message, history = [], currentRoute = '/admin', la
         artifacts,
         citations,
         actions,
+        visuals,
         suggestions: [],
       };
     }
@@ -1664,6 +2052,7 @@ async function runAgentTurn({ message, history = [], currentRoute = '/admin', la
         artifacts,
         citations,
         actions,
+        visuals,
         pending_confirmation: pendingConfirmation,
         suggestions: Array.isArray(decision.suggestions) ? decision.suggestions.slice(0, 4).map(String) : [],
       };
@@ -1701,21 +2090,27 @@ async function runAgentTurn({ message, history = [], currentRoute = '/admin', la
           status: toolResult?.error ? 'error' : 'ok',
           summary: toolResult?.status || (toolResult?.error ? toolResult.error : 'done'),
         });
+        if (toolResult?.visual) {
+          visuals.push(toolResult.visual);
+        }
+        if (Array.isArray(toolResult?.results)) {
+          for (const r of toolResult.results) {
+            if (r?.url && !citations.some((c) => c.url === r.url)) citations.push(r);
+          }
+        }
+        if (toolResult?.navigate && VALID_NAV_ROUTES.has(toolResult.navigate)) {
+          if (!actions.some((a) => a.to === toolResult.navigate)) {
+            actions.push({ kind: 'navigate', to: toolResult.navigate, label: toolResult.label || toolResult.navigate });
+          }
+        }
         if (toolResult?.artifact) {
           artifacts.push(toolResult.artifact);
-          observations.push(`TOOL ${toolName} RESULT: Generated document "${toolResult.artifact.title}" (${toolResult.artifact.filename}). Ready for download/print.`);
+          const { artifact: _omit, ...rest } = toolResult;
+          observations.push(
+            `TOOL ${toolName} RESULT: Generated document "${toolResult.artifact.title}" (${toolResult.artifact.filename}). Ready for download/print. Meta: ${JSON.stringify(rest).slice(0, 1200)}`
+          );
         } else {
-          if (Array.isArray(toolResult?.results)) {
-            for (const r of toolResult.results) {
-              if (r?.url && !citations.some((c) => c.url === r.url)) citations.push(r);
-            }
-          }
-          if (toolResult?.navigate && VALID_NAV_ROUTES.has(toolResult.navigate)) {
-            if (!actions.some((a) => a.to === toolResult.navigate)) {
-              actions.push({ kind: 'navigate', to: toolResult.navigate, label: toolResult.label || toolResult.navigate });
-            }
-          }
-          observations.push(`TOOL ${toolName} RESULT: ${JSON.stringify(toolResult).slice(0, 3500)}`);
+          observations.push(`TOOL ${toolName} RESULT: ${JSON.stringify(toolResult).slice(0, 3800)}`);
         }
       }
       continue;
@@ -1736,6 +2131,7 @@ async function runAgentTurn({ message, history = [], currentRoute = '/admin', la
     artifacts,
     citations,
     actions,
+    visuals,
     pending_confirmation: pendingConfirmation,
     suggestions: [],
   };

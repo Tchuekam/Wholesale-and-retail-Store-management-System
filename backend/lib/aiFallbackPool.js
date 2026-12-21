@@ -24,6 +24,8 @@ const DEFAULT_GEMINI_KEYS = [];
 const DEFAULT_GROQ_KEYS = [];
 const DEFAULT_OPENROUTER_KEYS = [];
 const DEFAULT_CEREBRAS_KEYS = [];
+const DEFAULT_MISTRAL_KEYS = [];
+const DEFAULT_GITHUB_KEYS = [];
 
 const DEFAULT_GEMINI_BACKUP_MODELS = [
   'gemini-2.5-flash',
@@ -45,6 +47,16 @@ const DEFAULT_OPENROUTER_MODELS = [
 const DEFAULT_CEREBRAS_MODELS = [
   'llama-3.3-70b',
   'llama3.1-8b',
+];
+
+const DEFAULT_MISTRAL_MODELS = [
+  'mistral-small-latest',
+  'open-mistral-nemo',
+];
+
+const DEFAULT_GITHUB_MODELS = [
+  'gpt-4o-mini',
+  'Meta-Llama-3.1-70B-Instruct',
 ];
 
 function parseList(envVar, defaults) {
@@ -118,6 +130,14 @@ class AIFallbackPool {
       process.env.CEREBRAS_API_KEYS || process.env.CEREBRAS_API_KEY,
       DEFAULT_CEREBRAS_KEYS
     );
+    this.mistralKeys = parseList(
+      process.env.MISTRAL_API_KEYS || process.env.MISTRAL_API_KEY,
+      DEFAULT_MISTRAL_KEYS
+    );
+    this.githubKeys = parseList(
+      process.env.GITHUB_MODELS_TOKENS || process.env.GITHUB_MODELS_TOKEN,
+      DEFAULT_GITHUB_KEYS
+    );
 
     this.geminiModel = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
     this.geminiVisionModel = process.env.GEMINI_VISION_MODEL || this.geminiModel;
@@ -139,11 +159,19 @@ class AIFallbackPool {
     this.cerebrasModels = uniqueStrings(
       parseList(process.env.CEREBRAS_MODELS, DEFAULT_CEREBRAS_MODELS)
     );
+    this.mistralModels = uniqueStrings(
+      parseList(process.env.MISTRAL_MODELS, DEFAULT_MISTRAL_MODELS)
+    );
+    this.githubModels = uniqueStrings(
+      parseList(process.env.GITHUB_MODELS, DEFAULT_GITHUB_MODELS)
+    );
 
     this.geminiState = this.geminiKeys.map((key, i) => makeKeyState(key, 'gemini', i + 1, 8, false));
     this.groqState = this.groqKeys.map((key, i) => makeKeyState(key, 'groq', i + 1, 7, false));
     this.openrouterState = this.openrouterKeys.map((key, i) => makeKeyState(key, 'openrouter', i + 1, 9, false));
     this.cerebrasState = this.cerebrasKeys.map((key, i) => makeKeyState(key, 'cerebras', i + 1, 8, false));
+    this.mistralState = this.mistralKeys.map((key, i) => makeKeyState(key, 'mistral', i + 1, 8, false));
+    this.githubState = this.githubKeys.map((key, i) => makeKeyState(key, 'github', i + 1, 8, false));
 
     // Per-(provider, masked, model) cooldown map so hitting 429 on one model
     // allows the same key to immediately serve backup free-tier models.
@@ -155,6 +183,8 @@ class AIFallbackPool {
       groqSuccess: 0,
       openrouterSuccess: 0,
       cerebrasSuccess: 0,
+      mistralSuccess: 0,
+      githubSuccess: 0,
       localFallback: 0,
       keyRotations: 0,
       modelFallbacks: 0,
@@ -374,6 +404,20 @@ class AIFallbackPool {
     });
   }
 
+  async _callMistral(keyState, options) {
+    return this._callOpenAICompatible('https://api.mistral.ai/v1/chat/completions', keyState, {
+      ...options,
+      model: options.model || this.mistralModels[0],
+    });
+  }
+
+  async _callGitHubModels(keyState, options) {
+    return this._callOpenAICompatible('https://models.inference.ai.azure.com/chat/completions', keyState, {
+      ...options,
+      model: options.model || this.githubModels[0],
+    });
+  }
+
   /**
    * Generate completion with multi-provider, multi-key, multi-model auto-failover.
    *
@@ -486,6 +530,50 @@ class AIFallbackPool {
           } catch (err) {
             this._recordFailure(keyState, err, err.isRateLimit, model);
             errors.push(`Cerebras #${keyState.index} [${model}]: ${err.message || err}`);
+          }
+        }
+      }
+    }
+
+    // --- Tier 5: Mistral Free Tier (optional) ---
+    if (this.mistralState.length > 0) {
+      for (const model of this.mistralModels) {
+        for (const keyState of this._sortCandidates(this.mistralState, 'mistral', model)) {
+          try {
+            const result = await this._callMistral(keyState, { ...options, model });
+            this._recordSuccess(keyState, model);
+            this.stats.mistralSuccess += 1;
+            return {
+              success: true,
+              text: result,
+              provider: `Mistral (${model}) [Key #${keyState.index}]`,
+              tier: 5,
+            };
+          } catch (err) {
+            this._recordFailure(keyState, err, err.isRateLimit, model);
+            errors.push(`Mistral #${keyState.index} [${model}]: ${err.message || err}`);
+          }
+        }
+      }
+    }
+
+    // --- Tier 6: GitHub Models Free Tier (optional) ---
+    if (this.githubState.length > 0) {
+      for (const model of this.githubModels) {
+        for (const keyState of this._sortCandidates(this.githubState, 'github', model)) {
+          try {
+            const result = await this._callGitHubModels(keyState, { ...options, model });
+            this._recordSuccess(keyState, model);
+            this.stats.githubSuccess += 1;
+            return {
+              success: true,
+              text: result,
+              provider: `GitHub Models (${model}) [Key #${keyState.index}]`,
+              tier: 6,
+            };
+          } catch (err) {
+            this._recordFailure(keyState, err, err.isRateLimit, model);
+            errors.push(`GitHub #${keyState.index} [${model}]: ${err.message || err}`);
           }
         }
       }
@@ -928,6 +1016,8 @@ Respond with STRICT JSON ONLY.`;
       groq: this._formatPool(this.groqState, this.groqModel, this.groqModels),
       openrouter: this._formatPool(this.openrouterState, this.openrouterModels[0], this.openrouterModels),
       cerebras: this._formatPool(this.cerebrasState, this.cerebrasModels[0], this.cerebrasModels),
+      mistral: this._formatPool(this.mistralState, this.mistralModels[0], this.mistralModels),
+      github: this._formatPool(this.githubState, this.githubModels[0], this.githubModels),
       stats: this.stats,
     };
   }

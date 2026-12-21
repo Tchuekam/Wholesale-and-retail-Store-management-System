@@ -45,6 +45,34 @@ function fmtNum(val, currency = '') {
   return currency ? `${formatted} ${currency}` : formatted;
 }
 
+function buildSvgBarChart({ title = '', data = [], currency = '' }) {
+  if (!Array.isArray(data) || data.length === 0) return '';
+  const items = data.slice(0, 12);
+  const maxVal = Math.max(1, ...items.map((d) => Math.abs(Number(d.value) || 0)));
+  const barW = Math.max(24, Math.floor(540 / items.length) - 8);
+  const svgW = Math.max(320, items.length * (barW + 8) + 24);
+  const svgH = 148;
+  const chartH = 96;
+
+  const bars = items
+    .map((d, idx) => {
+      const val = Math.max(0, Number(d.value) || 0);
+      const h = Math.max(3, Math.round((val / maxVal) * chartH));
+      const x = 12 + idx * (barW + 8);
+      const y = 20 + (chartH - h);
+      const lbl = String(d.label || '').slice(0, 10);
+      return `<rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="4" fill="#1c1917"/>
+        <text x="${x + barW / 2}" y="${y - 4}" text-anchor="middle" font-size="9" fill="#44403c">${escapeHtml(fmtNum(val))}</text>
+        <text x="${x + barW / 2}" y="${chartH + 36}" text-anchor="middle" font-size="9" fill="#78716c">${escapeHtml(lbl)}</text>`;
+    })
+    .join('');
+
+  return `<div class="chart-wrap">
+    ${title ? `<div class="chart-title">${escapeHtml(title)}${currency ? ` (${escapeHtml(currency)})` : ''}</div>` : ''}
+    <svg viewBox="0 0 ${svgW} ${svgH}" width="100%" height="${svgH}" xmlns="http://www.w3.org/2000/svg">${bars}</svg>
+  </div>`;
+}
+
 /**
  * Renders a print-ready A4 HTML document with clean corporate styling.
  */
@@ -55,11 +83,14 @@ function buildHtmlDocument({
   generatedDate = new Date().toISOString().slice(0, 10),
   reference = '',
   summaryCards = [],
+  chart = null,
+  sections = [],
   columns = [],
   rows = [],
   notes = [],
   bodyText = '',
   signatureLabels = [],
+  posterMode = false,
 }) {
   const currency = store.currency || 'XAF';
   const cardsHtml = summaryCards.length
@@ -70,6 +101,31 @@ function buildHtmlDocument({
           )}</div></div>`
         )
         .join('')}</div>`
+    : '';
+
+  const chartHtml = chart && Array.isArray(chart.data) && chart.data.length > 0
+    ? buildSvgBarChart({ title: chart.title, data: chart.data, currency: chart.money ? currency : '' })
+    : '';
+
+  const sectionsHtml = Array.isArray(sections) && sections.length > 0
+    ? sections
+        .map((sec) => {
+          const secCols = Array.isArray(sec.columns) ? sec.columns : [];
+          const secRows = Array.isArray(sec.rows) ? sec.rows : [];
+          const secTable = secCols.length && secRows.length
+            ? `<table><thead><tr>${secCols.map((col) => `<th class="${col.align === 'right' ? 'r' : ''}">${escapeHtml(col.label)}</th>`).join('')}</tr></thead><tbody>${secRows
+                .map(
+                  (row) =>
+                    `<tr>${secCols
+                      .map((col) => `<td class="${col.align === 'right' ? 'r' : ''}">${escapeHtml(col.money ? fmtNum(row[col.key], currency) : row[col.key] ?? '')}</td>`)
+                      .join('')}</tr>`
+                )
+                .join('')}</tbody></table>`
+            : '';
+          const secBody = sec.body ? `<div class="prose"><p>${escapeHtml(sec.body).replace(/\n/g, '<br/>')}</p></div>` : '';
+          return `<div class="section"><h2>${escapeHtml(sec.title || '')}</h2>${secBody}${secTable}</div>`;
+        })
+        .join('')
     : '';
 
   const tableHtml =
@@ -137,6 +193,11 @@ function buildHtmlDocument({
   .signatures { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 32px; margin-top: 42px; font-size: 11px; color: #57534e; }
   .sig-line { border-bottom: 1px solid #44403c; height: 28px; margin-bottom: 6px; }
   .footer { margin-top: 32px; padding-top: 10px; border-top: 1px solid #e7e5e4; font-size: 10px; color: #78716c; display: flex; justify-content: space-between; }
+  .chart-wrap { border: 1px solid #e7e5e4; border-radius: 10px; padding: 12px 14px; margin-bottom: 18px; background: #fff; }
+  .chart-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #57534e; margin-bottom: 6px; }
+  .section { margin: 18px 0; }
+  .section h2 { font-size: 13.5px; margin: 0 0 8px; padding-bottom: 4px; border-bottom: 1px solid #e7e5e4; color: #1c1917; }
+  ${posterMode ? '.header { background: #1c1917; color: #fff; padding: 24px; border-radius: 16px; border: none; } .meta, .doc-title .sub { color: #d6d3d1; } .card-value { font-size: 26px; }' : ''}
   @media print { body { padding: 0; } }
 </style>
 </head>
@@ -154,8 +215,10 @@ function buildHtmlDocument({
     </div>
   </div>
   ${cardsHtml}
+  ${chartHtml}
   ${bodyHtml}
   ${tableHtml}
+  ${sectionsHtml}
   ${notesHtml}
   ${sigHtml}
   <div class="footer">
@@ -209,11 +272,14 @@ function generateArtifact({
   reference = '',
   store = {},
   summaryCards = [],
+  chart = null,
+  sections = [],
   columns = [],
   rows = [],
   notes = [],
   bodyText = '',
   signatureLabels = [],
+  posterMode = false,
   dateStamp = new Date().toISOString().slice(0, 10),
 }) {
   const fmt = ['html', 'csv', 'markdown', 'txt'].includes(format) ? format : 'html';
@@ -269,11 +335,14 @@ function generateArtifact({
       generatedDate: dateStamp,
       reference,
       summaryCards,
+      chart,
+      sections,
       columns,
       rows,
       notes,
       bodyText,
       signatureLabels,
+      posterMode,
     }),
   };
 }

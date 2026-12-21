@@ -29,7 +29,7 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toStri
 
 const { AIFallbackPool } = require('./lib/aiFallbackPool.js');
 const { generateArtifact, escapeHtml } = require('./lib/documentGenerator.js');
-const { stripHtml, safeUrl } = require('./lib/webResearch.js');
+const { stripHtml, safeUrl, assertPublicHttpsUrl, isPrivateIp } = require('./lib/webResearch.js');
 
 let passed = 0;
 let failed = 0;
@@ -175,6 +175,87 @@ await test('webResearch sanitizes HTML and blocks unsafe URL schemes', () => {
   assert.strictEqual(safeUrl('https://example.com/item'), 'https://example.com/item');
 });
 
+await test('cascades across all 6 cloud tiers through Mistral to GitHub Models', async () => {
+  await withEnv(
+    {
+      GEMINI_API_KEYS: 'gem_dead',
+      GEMINI_BACKUP_MODELS: '',
+      GROQ_API_KEYS: 'gsk_dead',
+      GROQ_BACKUP_MODELS: '',
+      OPENROUTER_API_KEYS: 'sk-or-dead',
+      OPENROUTER_MODELS: 'test/or',
+      CEREBRAS_API_KEYS: 'csk_dead',
+      CEREBRAS_MODELS: 'llama-3.3-70b',
+      MISTRAL_API_KEYS: 'mis_dead',
+      MISTRAL_MODELS: 'mistral-small-latest',
+      GITHUB_MODELS_TOKENS: 'ghp_live',
+      GITHUB_MODELS: 'gpt-4o-mini',
+    },
+    async () => {
+      const p = new AIFallbackPool();
+      const orig = globalThis.fetch;
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('models.inference.ai.azure.com')) {
+          return new Response(JSON.stringify({ choices: [{ message: { content: 'GITHUB_MODELS_OK' } }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: { message: '429 rate limited' } }), { status: 429 });
+      };
+      try {
+        const res = await p.generateCompletion({ prompt: 'Hello', enableModelCascade: true });
+        assert.strictEqual(res.success, true);
+        assert.strictEqual(res.tier, 6);
+        assert.strictEqual(res.text, 'GITHUB_MODELS_OK');
+        const st = p.getPoolStatus();
+        assert.strictEqual(st.mistral.totalKeys, 1);
+        assert.strictEqual(st.github.totalKeys, 1);
+      } finally {
+        globalThis.fetch = orig;
+      }
+    }
+  );
+});
+
+await test('assertPublicHttpsUrl blocks HTTP, loopback, RFC1918, metadata & internal hostnames (SSRF)', async () => {
+  const blocked = [
+    'http://example.com',
+    'https://localhost/admin',
+    'https://127.0.0.1/secret',
+    'https://169.254.169.254/latest/meta-data/',
+    'https://10.0.0.1/internal',
+    'https://192.168.1.50/router',
+    'https://[::1]/',
+    'https://db.internal/metrics',
+  ];
+  for (const u of blocked) {
+    const check = await assertPublicHttpsUrl(u);
+    assert.strictEqual(check.ok, false, `Expected blocked URL: ${u}`);
+  }
+  assert.strictEqual(isPrivateIp('100.64.0.1'), true);
+  assert.strictEqual(isPrivateIp('8.8.8.8'), false);
+});
+
+await test('documentGenerator renders SVG bar chart, sections, and posterMode while escaping XSS', () => {
+  const doc = generateArtifact({
+    format: 'html',
+    posterMode: true,
+    title: 'Executive Promo <script>x()</script>',
+    store: { name: 'Super Shop', currency: 'XAF' },
+    chart: {
+      title: 'Revenue Trend',
+      money: true,
+      data: [
+        { label: '<b>Mon</b>', value: 12000 },
+        { label: 'Tue', value: 25000 },
+      ],
+    },
+    sections: [{ title: 'Audit', body: '<img src=x onerror=alert(1)> OK' }],
+  });
+  assert.ok(doc.content.includes('<svg'));
+  assert.ok(doc.content.includes('<rect'));
+  assert.ok(!doc.content.includes('<script>x()</script>'));
+  assert.ok(!doc.content.includes('<img src=x onerror=alert(1)>'));
+});
+
 // =============================================================================
 // Part 2: Live PostgreSQL integration suite
 // =============================================================================
@@ -203,6 +284,8 @@ delete process.env.GEMINI_API_KEYS;
 delete process.env.GROQ_API_KEYS;
 delete process.env.OPENROUTER_API_KEYS;
 delete process.env.CEREBRAS_API_KEYS;
+delete process.env.MISTRAL_API_KEYS;
+delete process.env.GITHUB_MODELS_TOKENS;
 
 const pool = require('./db.js');
 const { runMigrations } = require('./lib/migrate.js');
@@ -322,10 +405,105 @@ try {
     assert.strictEqual(Number(pr.rows[0].price), 2750);
   });
 
-  await test('GET /api/agent/status reports multi-provider pool health with zero raw secrets', async () => {
+  await test('GET /api/agent/status reports 6-provider pool health with zero raw secrets', async () => {
     const res = await apiCall('/api/agent/status', { token: tokAdminA });
     assert.strictEqual(res.status, 200);
-    assert.ok(res.body.gemini && res.body.groq && res.body.openrouter && res.body.cerebras);
+    assert.ok(res.body.gemini && res.body.groq && res.body.openrouter && res.body.cerebras && res.body.mistral && res.body.github);
+  });
+
+  await test('v2 forensics, retail analytics, multi-store, readiness, executive PDF & promo bundle work end-to-end', async () => {
+    const p2 = await executeTool('create_product', { name: 'Sugar 1kg', price: 900, cost: 650, stock_quantity: 2, low_stock_threshold: 5, category_name: 'Groceries' }, ctxA);
+    assert.strictEqual(p2.status, 'created');
+    const prod2Id = p2.product.id;
+
+    // Seed multi-store memberships for Owner A across Shop A & Shop B
+    await pool.query("INSERT INTO store_memberships (user_id, store_id, role) VALUES ($1,$2,'admin'),($1,$3,'admin') ON CONFLICT DO NOTHING", [adminA.id, storeA, storeB]);
+
+    // Seed a multi-item sale with one below-floor line so forensics + basket + heatmap + ABC trigger
+    const saleRes = await pool.query(
+      `INSERT INTO sales (local_id, store_id, seller_id, receipt_number, subtotal, discount, total, payment_method, status)
+       VALUES ($1,$2,$3,'RCP-TEST-1',3400,0,3400,'cash','completed') RETURNING id`,
+      [crypto.randomUUID(), storeA, sellerA.id]
+    );
+    const saleId = saleRes.rows[0].id;
+    await pool.query(
+      `INSERT INTO sale_items (sale_id, product_id, product_name, quantity, unit_price, min_price, cost_price, subtotal, below_min_price)
+       VALUES ($1,$2,'Nido 400g',1,2500,2750,2000,2500,true), ($1,$3,'Sugar 1kg',1,900,900,650,900,false)`,
+      [saleId, prodAId, prod2Id]
+    );
+
+    const anomalies = await executeTool('detect_anomalies', { days: 30 }, ctxA);
+    assert.ok(anomalies.below_floor_count >= 1);
+    assert.strictEqual(anomalies.visual.kind, 'kpi_grid');
+
+    const pairs = await executeTool('analyze_basket_pairs', { days: 60 }, ctxA);
+    assert.ok(pairs.pairs.length >= 1);
+
+    const heat = await executeTool('analyze_hourly_heatmap', { days: 30 }, ctxA);
+    assert.ok(heat.peak_day);
+    assert.strictEqual(heat.visual.kind, 'bar_chart');
+
+    const abc = await executeTool('analyze_abc_inventory', { days: 60 }, ctxA);
+    assert.ok(abc.summary.A.count >= 1);
+
+    const comp = await executeTool('compare_my_stores', { days: 30 }, ctxA);
+    assert.strictEqual(comp.branch_count, 2);
+
+    const multiDoc = await executeTool('generate_multi_store_report', { days: 30 }, ctxA);
+    assert.ok(multiDoc.artifact.content.includes('<svg'));
+
+    const health = await executeTool('check_store_health_checklist', {}, ctxA);
+    assert.ok(typeof health.health_score_pct === 'number');
+    assert.strictEqual(health.visual.kind, 'table');
+
+    const execPack = await executeTool('generate_executive_pack', { period: 'month' }, ctxA);
+    assert.ok(execPack.artifact.content.includes('<svg'));
+
+    const bundle = await executeTool('create_promo_bundle', { product_names: ['Nido', 'Sugar'], discount_pct: 10 }, ctxA);
+    assert.ok(bundle.bundle_price < bundle.regular_price);
+    assert.ok(bundle.artifact.content.includes('Special Combo'));
+
+    const rfq = await executeTool('generate_supplier_rfq', { supplier_name: 'CamDistro' }, ctxA);
+    assert.ok(rfq.artifact.content.includes('CamDistro'));
+  });
+
+  await test('persistent store memory, bulk import gate, and admin-only store key config', async () => {
+    const saved = await executeTool('save_memory', { key: 'margin_floor', value: 'Minimum 15% gross margin' }, ctxA);
+    assert.strictEqual(saved.status, 'saved');
+
+    const listRes = await apiCall('/api/agent/memories', { token: tokAdminA });
+    assert.strictEqual(listRes.status, 200);
+    assert.ok(listRes.body.memories.some((m) => m.memory_key === 'margin_floor'));
+
+    // Shop B cannot see Shop A's memories
+    const listB = await apiCall('/api/agent/memories', { token: tokAdminB });
+    assert.strictEqual(listB.body.memories.length, 0);
+
+    const delRes = await apiCall('/api/agent/memories/margin_floor', { method: 'DELETE', token: tokAdminA });
+    assert.strictEqual(delRes.status, 200);
+
+    // Bulk import >5 rows requires confirmation
+    const sixRows = Array.from({ length: 6 }, (_, i) => ({ name: `BulkItem ${i + 1}`, price: 1000 }));
+    const gate = await executeTool('bulk_import_products', { products: sixRows }, ctxA);
+    assert.strictEqual(gate.needs_confirmation, true);
+
+    // Admin can save store keys; seller gets 403
+    const managerA = (await pool.query(
+      "INSERT INTO users (store_id, name, email, password_hash, role, active) VALUES ($1,'Manager A','mgra@a.cm',$2,'manager',true) RETURNING id",
+      [storeA, hash]
+    )).rows[0];
+    const tokManagerA = jwt.sign({ id: managerA.id, store_id: storeA, role: 'manager', tv: 1 }, process.env.JWT_SECRET, { expiresIn: '1h' });
+
+    const forbiddenMgr = await apiCall('/api/agent/keys', { method: 'PUT', token: tokManagerA, body: { gemini_keys: 'k1' } });
+    assert.strictEqual(forbiddenMgr.status, 403);
+    const forbiddenSeller = await apiCall('/api/agent/keys', { method: 'PUT', token: tokSellerA, body: { gemini_keys: 'k1' } });
+    assert.strictEqual(forbiddenSeller.status, 403);
+
+    const okKeys = await apiCall('/api/agent/keys', { method: 'PUT', token: tokAdminA, body: { gemini_keys: 'gem_k1,gem_k2', groq_keys: 'gsk_k1' } });
+    assert.strictEqual(okKeys.status, 200);
+    const stAfter = await apiCall('/api/agent/status', { token: tokAdminA });
+    assert.strictEqual(stAfter.body.storeKeys.gemini, 2);
+    assert.strictEqual(stAfter.body.storeKeys.groq, 1);
   });
 } finally {
   server.close();

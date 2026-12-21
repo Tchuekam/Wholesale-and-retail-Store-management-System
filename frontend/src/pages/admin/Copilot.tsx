@@ -102,10 +102,27 @@ interface SkillItem {
   description: string;
 }
 
+const SKILL_PROMPTS: Record<string, TranslationKey> = {
+  analytics: 'agent.qOverview',
+  forensics: 'agent.qAnomalies',
+  merchandising: 'agent.qBasketPairs',
+  predictions: 'agent.qForecast',
+  multistore: 'agent.qCompareStores',
+  catalog: 'agent.qInventoryCsv',
+  inventory: 'agent.qReorderPo',
+  customers: 'agent.qDues',
+  finance: 'agent.qFx',
+  multimodal: 'agent.qPhotoTip',
+  web_search: 'agent.qDeepResearch',
+  documents: 'agent.qExecPack',
+  memory: 'agent.qMemories',
+};
+
 export default function Copilot() {
   const t = useT();
   const [tab, setTab] = useState<'agent' | 'briefing'>('agent');
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [launchPrompt, setLaunchPrompt] = useState<{ text: string; id: number } | null>(null);
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [loading, setLoading] = useState(false);
@@ -187,7 +204,7 @@ export default function Copilot() {
       {tab === 'agent' ? (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
           <div className="lg:col-span-2 card overflow-hidden h-[68vh] min-h-[480px] flex flex-col">
-            <AgentChatPanel />
+            <AgentChatPanel externalPrompt={launchPrompt} />
           </div>
           <div className="card p-4 space-y-3">
             <div className="flex items-center gap-2 text-xs font-bold text-ink-900 dark:text-ink-50">
@@ -195,15 +212,27 @@ export default function Copilot() {
               <span>{t('agent.skillsTitle')}</span>
             </div>
             <div className="space-y-2 max-h-[58vh] overflow-y-auto pr-1">
-              {skills.map((skill) => (
-                <div key={skill.id} className="inset-well p-3 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-ink-900 dark:text-ink-50">{skill.name}</span>
-                    <span className="badge badge-neutral text-[9px] py-0">{skill.category}</span>
-                  </div>
-                  <p className="text-[11px] text-stone-500 leading-relaxed">{skill.description}</p>
-                </div>
-              ))}
+              {skills.map((skill) => {
+                const promptKey = SKILL_PROMPTS[skill.id] || 'agent.qOverview';
+                return (
+                  <button
+                    key={skill.id}
+                    type="button"
+                    onClick={() => setLaunchPrompt({ text: t(promptKey), id: Date.now() })}
+                    className="w-full text-left inset-well p-3 space-y-1 hover:border-stone-400 dark:hover:border-stone-600 transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-ink-900 dark:text-ink-50">{skill.name}</span>
+                      <span className="badge badge-neutral text-[9px] py-0">{skill.category}</span>
+                    </div>
+                    <p className="text-[11px] text-stone-500 leading-relaxed">{skill.description}</p>
+                    <div className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300 pt-0.5">
+                      <span>{t('agent.skillTry')}</span>
+                      <ArrowRight size={10} />
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
