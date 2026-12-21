@@ -130,8 +130,12 @@ async function verifyAccessToken(token, db = pool) {
     return { ok: false, status: 401, error: 'Invalid or expired token' };
   }
 
-  // Pairing and Google signup onboarding tokens are never valid API access tokens
-  if (payload.type === 'magida_pairing' || payload.type === 'magida_google_signup') {
+  // Pairing, Google signup, and agent confirmation tokens are never valid API access tokens
+  if (
+    payload.type === 'magida_pairing' ||
+    payload.type === 'magida_google_signup' ||
+    payload.type === 'magida_agent_confirm'
+  ) {
     return { ok: false, status: 401, error: 'Invalid token type' };
   }
 

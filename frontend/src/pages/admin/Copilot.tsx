@@ -8,6 +8,7 @@ import {
 import { api } from '../../lib/api';
 import { formatMoney, formatNumber } from '../../lib/format';
 import { PageHeader } from '../../components/ui/Surface';
+import { AgentChatPanel } from '../../components/AgentChatPanel';
 import { useT, type TranslationKey } from '../../lib/i18n';
 
 interface Insight {
@@ -94,14 +95,32 @@ const STATUS_BADGE: Record<string, string> = {
   lost: 'badge-danger',
 };
 
+interface SkillItem {
+  id: string;
+  category: string;
+  name: string;
+  description: string;
+}
+
 export default function Copilot() {
   const t = useT();
+  const [tab, setTab] = useState<'agent' | 'briefing'>('agent');
+  const [skills, setSkills] = useState<SkillItem[]>([]);
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const loadingRef = useRef(false);
+
+  useEffect(() => {
+    api
+      .get<{ skills: SkillItem[] }>('/agent/skills', { timeout: 6000, noRetry: true })
+      .then((res) => {
+        if (Array.isArray(res?.skills)) setSkills(res.skills);
+      })
+      .catch(() => {});
+  }, []);
 
   const ask = useCallback(
     async (text: string) => {
@@ -136,8 +155,60 @@ export default function Copilot() {
   };
 
   return (
-    <div className="space-y-6 max-w-4xl">
-      <PageHeader title={t('copilot.title')} subtitle={t('copilot.subtitle')} />
+    <div className="space-y-5 max-w-6xl pb-10">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <PageHeader title={t('agent.title')} subtitle={t('agent.subtitle')} />
+        <div className="inline-flex items-center p-1 rounded-full bg-stone-100 dark:bg-stone-800 border border-stone-200/70 dark:border-stone-700/70 self-start sm:self-auto shrink-0">
+          <button
+            type="button"
+            onClick={() => setTab('agent')}
+            className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition ${
+              tab === 'agent'
+                ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 shadow-xs'
+                : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-stone-100'
+            }`}
+          >
+            {t('agent.tabAgent')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('briefing')}
+            className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition ${
+              tab === 'briefing'
+                ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 shadow-xs'
+                : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-stone-100'
+            }`}
+          >
+            {t('agent.tabBriefing')}
+          </button>
+        </div>
+      </div>
+
+      {tab === 'agent' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
+          <div className="lg:col-span-2 card overflow-hidden h-[68vh] min-h-[480px] flex flex-col">
+            <AgentChatPanel />
+          </div>
+          <div className="card p-4 space-y-3">
+            <div className="flex items-center gap-2 text-xs font-bold text-ink-900 dark:text-ink-50">
+              <Sparkles size={15} className="text-stone-500" />
+              <span>{t('agent.skillsTitle')}</span>
+            </div>
+            <div className="space-y-2 max-h-[58vh] overflow-y-auto pr-1">
+              {skills.map((skill) => (
+                <div key={skill.id} className="inset-well p-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-ink-900 dark:text-ink-50">{skill.name}</span>
+                    <span className="badge badge-neutral text-[9px] py-0">{skill.category}</span>
+                  </div>
+                  <p className="text-[11px] text-stone-500 leading-relaxed">{skill.description}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-6 max-w-4xl">
 
       {/* Ask Box (Tactile Input Card) */}
       <form onSubmit={submit} className="card p-4 sm:p-5 space-y-3">
@@ -326,6 +397,8 @@ export default function Copilot() {
               ))}
             </div>
           )}
+        </div>
+      )}
         </div>
       )}
     </div>

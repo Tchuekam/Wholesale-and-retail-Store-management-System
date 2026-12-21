@@ -85,6 +85,7 @@ jobs:
           node test-v160-live-e2e.mjs
           node test-security-regressions.mjs
           node test-google-auth.mjs
+          node test-agent.mjs
           node test-command-center.mjs
           node test-optional-auth.mjs
           node test-extreme-forensic-suite.mjs

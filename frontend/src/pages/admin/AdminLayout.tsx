@@ -8,6 +8,7 @@ import {
 import { useAuth } from '../../lib/auth';
 import { SyncIndicator } from '../../components/SyncIndicator';
 import { StoreSwitcher } from '../../components/StoreSwitcher';
+import { GlobalAgentWidget } from '../../components/GlobalAgentWidget';
 import { CanvasField } from '../../components/ui/Surface';
 import { LanguageToggle } from '../../components/LanguageCard';
 import { useT, type TranslationKey } from '../../lib/i18n';
@@ -496,6 +497,7 @@ export default function AdminLayout() {
           </div>
         </div>
       </div>
+      <GlobalAgentWidget />
     </CanvasField>
   );
 }

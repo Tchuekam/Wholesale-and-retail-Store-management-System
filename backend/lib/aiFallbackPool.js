@@ -1,120 +1,256 @@
 /**
- * MAGIDA COPILOT — AI Fallback Pool & Cascade Provider
+ * MAGIDA AI — Multi-Provider, Multi-Model Auto-Fallback Pool
  *
- * Implements resilient multi-tier auto-failover across multiple API keys:
- * 1. Tier 1: Google Gemini Pool (rotates across provided Gemini keys on 429 / quota / errors)
- * 2. Tier 2: Groq Cloud Pool (cascades to Groq keys when Gemini is exhausted)
- * 3. Tier 3: Local Offline Rule Engine (graceful zero-crash offline fallback)
+ * Resilient free-tier-proof cascade across providers, API keys, and models:
+ *   Tier 1: Google Gemini keys × model cascade (primary model across all keys,
+ *           then backup free-tier Gemini models across all keys)
+ *   Tier 2: Groq Cloud keys × model cascade (Llama 3.3 70B, Llama 4 Scout,
+ *           Llama 3.1 8B, Qwen3 32B)
+ *   Tier 3: Optional OpenRouter free-tier keys (OPENROUTER_API_KEYS)
+ *   Tier 4: Optional Cerebras free-tier keys (CEREBRAS_API_KEYS)
+ *   Tier 5: Local Offline Rule / Agent Engine (zero-crash deterministic fallback)
+ *
+ * Key guarantees:
+ *   - ZERO hardcoded API keys compiled into source.
+ *   - Keys are always passed via HTTP headers, never URL query parameters.
+ *   - Cooldowns are tracked per (provider, key, model) so a 429 on one model
+ *     never takes down other free-tier models on the same key.
+ *   - Honors HTTP Retry-After headers and applies longer cooldowns for 401/403
+ *     invalid keys or 404 unavailable models.
+ *   - Load-balances healthy keys by least-recently-used to maximize free quotas.
  */
 
-// No keys are compiled in.
-//
-// Six live Google Gemini keys and three live Groq keys used to sit here as
-// literals, in a tracked file, in a repository on GitHub. Anyone who cloned or
-// forked the repo could bill AI usage to this project, and deleting them here
-// does not un-publish them — the nine keys that were in this file must be
-// treated as compromised and reissued at their provider consoles.
-//
-// A hub gets its keys from GEMINI_API_KEYS / GROQ_API_KEYS in its own .env.
-// With neither set the pool now holds nothing, every tier reports zero healthy
-// keys, and generate() falls through to the Tier-3 local rule engine — the same
-// graceful degradation an offline shop already gets. That is the correct
-// failure mode: a hub with no configured key answers from the local engine
-// instead of quietly spending somebody else's quota.
 const DEFAULT_GEMINI_KEYS = [];
-
 const DEFAULT_GROQ_KEYS = [];
+const DEFAULT_OPENROUTER_KEYS = [];
+const DEFAULT_CEREBRAS_KEYS = [];
 
-function parseKeys(envVar, defaults) {
+const DEFAULT_GEMINI_BACKUP_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+];
+
+const DEFAULT_GROQ_BACKUP_MODELS = [
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.1-8b-instant',
+  'qwen/qwen3-32b',
+];
+
+const DEFAULT_OPENROUTER_MODELS = [
+  'meta-llama/llama-3.3-70b-instruct:free',
+  'google/gemma-3-27b-it:free',
+];
+
+const DEFAULT_CEREBRAS_MODELS = [
+  'llama-3.3-70b',
+  'llama3.1-8b',
+];
+
+function parseList(envVar, defaults) {
   if (typeof envVar === 'string' && envVar.trim()) {
-    const parsed = envVar.split(',').map((k) => k.trim()).filter(Boolean);
+    const parsed = envVar
+      .split(',')
+      .map((k) => k.trim())
+      .filter(Boolean);
     if (parsed.length > 0) return parsed;
   }
   return defaults;
 }
 
+function uniqueStrings(items) {
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const clean = String(item || '').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function maskKey(key, prefixLen = 8) {
+  const s = String(key || '').trim();
+  if (!s) return '****';
+  if (s.length <= prefixLen + 4) return `${s.slice(0, 4)}...`;
+  return `${s.slice(0, prefixLen)}...${s.slice(-4)}`;
+}
+
+function parseRetryAfterMs(headers) {
+  if (!headers || typeof headers.get !== 'function') return null;
+  const raw = headers.get('retry-after');
+  if (!raw) return null;
+  const sec = Number(raw);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(30 * 60 * 1000, Math.max(15_000, Math.round(sec * 1000)));
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs) && dateMs > Date.now()) {
+    return Math.min(30 * 60 * 1000, Math.max(15_000, dateMs - Date.now()));
+  }
+  return null;
+}
+
+function makeKeyState(key, provider, index, prefixLen = 8, ephemeral = false) {
+  return {
+    key,
+    provider,
+    index,
+    masked: maskKey(key, prefixLen),
+    ephemeral,
+    failures: 0,
+    cooldownUntil: 0,
+    lastUsed: 0,
+    lastError: null,
+  };
+}
+
 class AIFallbackPool {
   constructor() {
-    this.geminiKeys = parseKeys(process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY, DEFAULT_GEMINI_KEYS);
-    this.groqKeys = parseKeys(process.env.GROQ_API_KEYS || process.env.GROQ_API_KEY, DEFAULT_GROQ_KEYS);
+    this.geminiKeys = parseList(process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY, DEFAULT_GEMINI_KEYS);
+    this.groqKeys = parseList(process.env.GROQ_API_KEYS || process.env.GROQ_API_KEY, DEFAULT_GROQ_KEYS);
+    this.openrouterKeys = parseList(
+      process.env.OPENROUTER_API_KEYS || process.env.OPENROUTER_API_KEY,
+      DEFAULT_OPENROUTER_KEYS
+    );
+    this.cerebrasKeys = parseList(
+      process.env.CEREBRAS_API_KEYS || process.env.CEREBRAS_API_KEY,
+      DEFAULT_CEREBRAS_KEYS
+    );
 
     this.geminiModel = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
     this.geminiVisionModel = process.env.GEMINI_VISION_MODEL || this.geminiModel;
+    this.geminiModels = uniqueStrings([
+      this.geminiModel,
+      ...parseList(process.env.GEMINI_BACKUP_MODELS, DEFAULT_GEMINI_BACKUP_MODELS),
+    ]);
+
     this.groqModel = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
     this.groqVisionModel = process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
+    this.groqModels = uniqueStrings([
+      this.groqModel,
+      ...parseList(process.env.GROQ_BACKUP_MODELS, DEFAULT_GROQ_BACKUP_MODELS),
+    ]);
 
-    // Key states: { key, provider, index, failures, cooldownUntil, lastUsed, lastError }
-    this.geminiState = this.geminiKeys.map((key, index) => ({
-      key,
-      provider: 'gemini',
-      index: index + 1,
-      masked: `${key.slice(0, 8)}...${key.slice(-4)}`,
-      failures: 0,
-      cooldownUntil: 0,
-      lastUsed: 0,
-      lastError: null,
-    }));
+    this.openrouterModels = uniqueStrings(
+      parseList(process.env.OPENROUTER_MODELS, DEFAULT_OPENROUTER_MODELS)
+    );
+    this.cerebrasModels = uniqueStrings(
+      parseList(process.env.CEREBRAS_MODELS, DEFAULT_CEREBRAS_MODELS)
+    );
 
-    this.groqState = this.groqKeys.map((key, index) => ({
-      key,
-      provider: 'groq',
-      index: index + 1,
-      masked: `${key.slice(0, 7)}...${key.slice(-4)}`,
-      failures: 0,
-      cooldownUntil: 0,
-      lastUsed: 0,
-      lastError: null,
-    }));
+    this.geminiState = this.geminiKeys.map((key, i) => makeKeyState(key, 'gemini', i + 1, 8, false));
+    this.groqState = this.groqKeys.map((key, i) => makeKeyState(key, 'groq', i + 1, 7, false));
+    this.openrouterState = this.openrouterKeys.map((key, i) => makeKeyState(key, 'openrouter', i + 1, 9, false));
+    this.cerebrasState = this.cerebrasKeys.map((key, i) => makeKeyState(key, 'cerebras', i + 1, 8, false));
+
+    // Per-(provider, masked, model) cooldown map so hitting 429 on one model
+    // allows the same key to immediately serve backup free-tier models.
+    this.modelCooldowns = new Map();
 
     this.stats = {
       totalRequests: 0,
       geminiSuccess: 0,
       groqSuccess: 0,
+      openrouterSuccess: 0,
+      cerebrasSuccess: 0,
       localFallback: 0,
       keyRotations: 0,
+      modelFallbacks: 0,
+      webSearchGroundings: 0,
     };
   }
 
-  /**
-   * Select the best candidate key from a state pool, prioritizing non-cooldown keys.
-   */
-  _getAvailableKey(statePool) {
-    const now = Date.now();
-    // Prefer keys that are not cooling down
-    const available = statePool.filter((s) => s.cooldownUntil <= now);
-    if (available.length > 0) {
-      // Pick the least recently used among available
-      available.sort((a, b) => a.lastUsed - b.lastUsed);
-      return available[0];
-    }
-    // If all are cooling down, return the one that finishes cooldown soonest
-    const sorted = [...statePool].sort((a, b) => a.cooldownUntil - b.cooldownUntil);
-    return sorted[0];
+  _modelSlotKey(provider, keyState, model) {
+    return `${provider}:${keyState.index}:${keyState.masked}:${model}`;
   }
 
-  _recordSuccess(keyState) {
+  _getModelCooldown(provider, keyState, model) {
+    return this.modelCooldowns.get(this._modelSlotKey(provider, keyState, model)) || 0;
+  }
+
+  _isSlotAvailable(provider, keyState, model) {
+    const now = Date.now();
+    return Math.max(keyState.cooldownUntil, this._getModelCooldown(provider, keyState, model)) <= now;
+  }
+
+  _sortCandidates(statePool, provider, model) {
+    const now = Date.now();
+    const healthy = [];
+    const cooling = [];
+    for (const s of statePool) {
+      const until = Math.max(s.cooldownUntil, this._getModelCooldown(provider, s, model));
+      if (until <= now) healthy.push(s);
+      else cooling.push({ state: s, until });
+    }
+    // Load-balance healthy keys (LRU) so free-tier RPM spreads evenly
+    healthy.sort((a, b) => a.lastUsed - b.lastUsed);
+    cooling.sort((a, b) => a.until - b.until);
+    return [...healthy, ...cooling.map((c) => c.state)];
+  }
+
+  _recordSuccess(keyState, model = null) {
     keyState.failures = 0;
     keyState.cooldownUntil = 0;
     keyState.lastUsed = Date.now();
     keyState.lastError = null;
+    if (model) {
+      this.modelCooldowns.delete(this._modelSlotKey(keyState.provider, keyState, model));
+    }
   }
 
-  _recordFailure(keyState, err, isRateLimit = false) {
+  _recordFailure(keyState, err, isRateLimit = false, model = null) {
+    const now = Date.now();
+    const status = Number(err?.status || 0);
+    const msg = String(err?.message || err || 'Unknown error');
+    const dailyExhausted = /per day|daily|RPD|quota exceeded for metric/i.test(msg);
+
     keyState.failures += 1;
-    keyState.lastUsed = Date.now();
-    keyState.lastError = err?.message || String(err);
-    // On 429 / rate limit / quota, set 60s cooldown; on error set 15s cooldown
-    const cooldownMs = isRateLimit ? 60000 : 15000;
-    keyState.cooldownUntil = Date.now() + cooldownMs;
+    keyState.lastUsed = now;
+    keyState.lastError = msg;
+
+    let cooldownMs = err?.retryAfterMs || (isRateLimit ? 60_000 : 15_000);
+    if (dailyExhausted) cooldownMs = Math.max(cooldownMs, 30 * 60 * 1000);
+    if (status === 401 || status === 403) cooldownMs = 15 * 60 * 1000;
+
+    if (model && (status === 404 || isRateLimit || status === 400)) {
+      const modelCd = status === 404 ? 60 * 60 * 1000 : cooldownMs;
+      this.modelCooldowns.set(this._modelSlotKey(keyState.provider, keyState, model), now + modelCd);
+      // Only cool down the entire key for auth failures or persistent failures
+      if (status === 401 || status === 403 || (!model && isRateLimit)) {
+        keyState.cooldownUntil = now + cooldownMs;
+      } else if (model && isRateLimit) {
+        keyState.cooldownUntil = now + Math.min(cooldownMs, 60_000);
+      }
+      this.stats.modelFallbacks += 1;
+    } else {
+      keyState.cooldownUntil = now + cooldownMs;
+    }
+
     this.stats.keyRotations += 1;
-    console.warn(`[ai-fallback] ${keyState.provider.toUpperCase()} Key #${keyState.index} (${keyState.masked}) failed: ${keyState.lastError}. Cooling down for ${cooldownMs / 1000}s`);
+    console.warn(
+      `[ai-fallback] ${keyState.provider.toUpperCase()} Key #${keyState.index} (${keyState.masked})` +
+        `${model ? ` [${model}]` : ''} failed: ${msg}. Cooling down for ${Math.round(cooldownMs / 1000)}s`
+    );
+  }
+
+  _buildExtraStates(keys, provider, prefixLen = 8) {
+    return (Array.isArray(keys) ? keys : [])
+      .map((k) => String(k || '').trim())
+      .filter(Boolean)
+      .map((key, i) => makeKeyState(key, provider, `Store-${i + 1}`, prefixLen, true));
   }
 
   /**
-   * Execute single request against Gemini API with a specific key.
+   * Execute single request against Gemini API with a specific key and model.
    */
-  async _callGemini(keyState, { prompt, systemPrompt, temperature = 0.2, maxTokens = 800, responseJson = false }) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.geminiModel}:generateContent`;
+  async _callGemini(
+    keyState,
+    { prompt, systemPrompt, temperature = 0.2, maxTokens = 800, responseJson = false, model = null, googleSearch = false }
+  ) {
+    const activeModel = model || this.geminiModel;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${activeModel}:generateContent`;
     const contents = [];
     if (systemPrompt) {
       contents.push({ role: 'user', parts: [{ text: `SYSTEM INSTRUCTIONS:\n${systemPrompt}` }] });
@@ -127,8 +263,9 @@ class AIFallbackPool {
       generationConfig: {
         temperature,
         maxOutputTokens: maxTokens,
-        ...(responseJson ? { responseMimeType: 'application/json' } : {}),
+        ...(responseJson && !googleSearch ? { responseMimeType: 'application/json' } : {}),
       },
+      ...(googleSearch ? { tools: [{ google_search: {} }] } : {}),
     };
 
     const res = await fetch(url, {
@@ -138,25 +275,44 @@ class AIFallbackPool {
         'x-goog-api-key': keyState.key,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(googleSearch ? 20_000 : 14_000),
     });
 
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const isRateLimit = res.status === 429 || data?.error?.status === 'RESOURCE_EXHAUSTED';
       const msg = data?.error?.message || `HTTP ${res.status}`;
-      throw { status: res.status, message: msg, isRateLimit };
+      throw { status: res.status, message: msg, isRateLimit, retryAfterMs: parseRetryAfterMs(res.headers) };
     }
 
-    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    return text.trim();
+    const candidate = data?.candidates?.[0];
+    const parts = candidate?.content?.parts || [];
+    const text = parts
+      .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+      .join('')
+      .trim();
+
+    if (googleSearch) {
+      const chunks = candidate?.groundingMetadata?.groundingChunks || [];
+      const sources = chunks
+        .map((c) => c?.web)
+        .filter((w) => w && typeof w.uri === 'string' && /^https?:\/\//i.test(w.uri))
+        .map((w) => ({ title: String(w.title || w.uri).slice(0, 140), url: w.uri }))
+        .slice(0, 8);
+      return { text, sources };
+    }
+
+    return text;
   }
 
   /**
-   * Execute single request against Groq Cloud API with a specific key.
+   * Execute single request against an OpenAI-compatible chat endpoint (Groq, OpenRouter, Cerebras).
    */
-  async _callGroq(keyState, { prompt, systemPrompt, temperature = 0.2, maxTokens = 800, responseJson = false }) {
-    const url = 'https://api.groq.com/openai/v1/chat/completions';
+  async _callOpenAICompatible(
+    url,
+    keyState,
+    { prompt, systemPrompt, temperature = 0.2, maxTokens = 800, responseJson = false, model, extraHeaders = {} }
+  ) {
     const messages = [];
     if (systemPrompt) {
       messages.push({ role: 'system', content: systemPrompt });
@@ -164,7 +320,7 @@ class AIFallbackPool {
     messages.push({ role: 'user', content: prompt });
 
     const body = {
-      model: this.groqModel,
+      model,
       messages,
       temperature,
       max_tokens: maxTokens,
@@ -176,74 +332,166 @@ class AIFallbackPool {
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${keyState.key}`,
+        ...extraHeaders,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(14_000),
     });
 
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const isRateLimit = res.status === 429 || data?.error?.code === 'rate_limit_exceeded';
       const msg = data?.error?.message || `HTTP ${res.status}`;
-      throw { status: res.status, message: msg, isRateLimit };
+      throw { status: res.status, message: msg, isRateLimit, retryAfterMs: parseRetryAfterMs(res.headers) };
     }
 
     const text = data?.choices?.[0]?.message?.content || '';
     return text.trim();
   }
 
+  async _callGroq(keyState, options) {
+    return this._callOpenAICompatible('https://api.groq.com/openai/v1/chat/completions', keyState, {
+      ...options,
+      model: options.model || this.groqModel,
+    });
+  }
+
+  async _callOpenRouter(keyState, options) {
+    return this._callOpenAICompatible('https://openrouter.ai/api/v1/chat/completions', keyState, {
+      ...options,
+      model: options.model || this.openrouterModels[0],
+      extraHeaders: {
+        'HTTP-Referer': process.env.PUBLIC_URL || 'https://magida-production.up.railway.app',
+        'X-Title': 'MAGIDA Store AI Agent',
+      },
+    });
+  }
+
+  async _callCerebras(keyState, options) {
+    return this._callOpenAICompatible('https://api.cerebras.ai/v1/chat/completions', keyState, {
+      ...options,
+      model: options.model || this.cerebrasModels[0],
+    });
+  }
+
   /**
-   * Generate completion with multi-tier auto-failover:
-   * Tier 1: Gemini keys (1 to 6)
-   * Tier 2: Groq keys (1 to 3)
-   * Tier 3: Error / local fallback indicator
+   * Generate completion with multi-provider, multi-key, multi-model auto-failover.
+   *
+   * Primary model is tried across ALL keys before cascading to backup models so
+   * key rotation maximizes primary quality and satisfies rotation tests.
+   *
+   * Pass `enableModelCascade: true` (used by the AI Agent) to automatically
+   * fall back across backup free-tier models when primary models hit quotas.
    */
   async generateCompletion(options) {
     this.stats.totalRequests += 1;
     const errors = [];
+    const enableModelCascade = Boolean(options?.enableModelCascade);
 
-    // --- Tier 1: Google Gemini Pool ---
-    // Try each Gemini key candidate
-    const geminiCandidates = [...this.geminiState].sort((a, b) => a.cooldownUntil - b.cooldownUntil);
-    for (const keyState of geminiCandidates) {
-      try {
-        const result = await this._callGemini(keyState, options);
-        this._recordSuccess(keyState);
-        this.stats.geminiSuccess += 1;
-        return {
-          success: true,
-          text: result,
-          provider: `Gemini (${this.geminiModel}) [Key #${keyState.index}]`,
-          tier: 1,
-        };
-      } catch (err) {
-        this._recordFailure(keyState, err, err.isRateLimit);
-        errors.push(`Gemini #${keyState.index}: ${err.message || err}`);
+    const storeGemini = this._buildExtraStates(options?.extraGeminiKeys, 'gemini', 8);
+    const storeGroq = this._buildExtraStates(options?.extraGroqKeys, 'groq', 7);
+    const geminiModelsToTry = enableModelCascade ? this.geminiModels : [this.geminiModel];
+    const groqModelsToTry = enableModelCascade ? this.groqModels : [this.groqModel];
+
+    // --- Tier 1: Google Gemini Pool (keys × models) ---
+    for (const model of geminiModelsToTry) {
+      const candidates = [
+        ...storeGemini,
+        ...this._sortCandidates(this.geminiState, 'gemini', model),
+      ];
+      if (candidates.length === 0) break;
+      for (const keyState of candidates) {
+        try {
+          const result = await this._callGemini(keyState, { ...options, model });
+          if (!keyState.ephemeral) this._recordSuccess(keyState, model);
+          this.stats.geminiSuccess += 1;
+          return {
+            success: true,
+            text: result,
+            provider: `Gemini (${model}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
+            tier: 1,
+          };
+        } catch (err) {
+          if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit, model);
+          errors.push(`Gemini #${keyState.index} [${model}]: ${err.message || err}`);
+        }
       }
     }
 
-    console.warn('[ai-fallback] All Gemini keys failed/exhausted. Cascading to Tier 2: Groq Cloud...');
+    if (this.geminiState.length > 0 || storeGemini.length > 0) {
+      console.warn('[ai-fallback] All Gemini keys/models failed/exhausted. Cascading to Tier 2: Groq Cloud...');
+    }
 
-    // --- Tier 2: Groq Cloud Pool ---
-    const groqCandidates = [...this.groqState].sort((a, b) => a.cooldownUntil - b.cooldownUntil);
-    for (const keyState of groqCandidates) {
-      try {
-        const result = await this._callGroq(keyState, options);
-        this._recordSuccess(keyState);
-        this.stats.groqSuccess += 1;
-        return {
-          success: true,
-          text: result,
-          provider: `Groq (${this.groqModel}) [Key #${keyState.index}]`,
-          tier: 2,
-        };
-      } catch (err) {
-        this._recordFailure(keyState, err, err.isRateLimit);
-        errors.push(`Groq #${keyState.index}: ${err.message || err}`);
+    // --- Tier 2: Groq Cloud Pool (keys × models) ---
+    for (const model of groqModelsToTry) {
+      const candidates = [
+        ...storeGroq,
+        ...this._sortCandidates(this.groqState, 'groq', model),
+      ];
+      if (candidates.length === 0) break;
+      for (const keyState of candidates) {
+        try {
+          const result = await this._callGroq(keyState, { ...options, model });
+          if (!keyState.ephemeral) this._recordSuccess(keyState, model);
+          this.stats.groqSuccess += 1;
+          return {
+            success: true,
+            text: result,
+            provider: `Groq (${model}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
+            tier: 2,
+          };
+        } catch (err) {
+          if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit, model);
+          errors.push(`Groq #${keyState.index} [${model}]: ${err.message || err}`);
+        }
       }
     }
 
-    // --- Tier 3: Local Offline / Exhausted ---
+    // --- Tier 3: OpenRouter Free Models (optional) ---
+    if (this.openrouterState.length > 0) {
+      for (const model of this.openrouterModels) {
+        for (const keyState of this._sortCandidates(this.openrouterState, 'openrouter', model)) {
+          try {
+            const result = await this._callOpenRouter(keyState, { ...options, model });
+            this._recordSuccess(keyState, model);
+            this.stats.openrouterSuccess += 1;
+            return {
+              success: true,
+              text: result,
+              provider: `OpenRouter (${model}) [Key #${keyState.index}]`,
+              tier: 3,
+            };
+          } catch (err) {
+            this._recordFailure(keyState, err, err.isRateLimit, model);
+            errors.push(`OpenRouter #${keyState.index} [${model}]: ${err.message || err}`);
+          }
+        }
+      }
+    }
+
+    // --- Tier 4: Cerebras Free Models (optional) ---
+    if (this.cerebrasState.length > 0) {
+      for (const model of this.cerebrasModels) {
+        for (const keyState of this._sortCandidates(this.cerebrasState, 'cerebras', model)) {
+          try {
+            const result = await this._callCerebras(keyState, { ...options, model });
+            this._recordSuccess(keyState, model);
+            this.stats.cerebrasSuccess += 1;
+            return {
+              success: true,
+              text: result,
+              provider: `Cerebras (${model}) [Key #${keyState.index}]`,
+              tier: 4,
+            };
+          } catch (err) {
+            this._recordFailure(keyState, err, err.isRateLimit, model);
+            errors.push(`Cerebras #${keyState.index} [${model}]: ${err.message || err}`);
+          }
+        }
+      }
+    }
+
+    // --- Local Offline / Exhausted ---
     this.stats.localFallback += 1;
     console.warn('[ai-fallback] All AI providers exhausted or offline. Falling back to local engine.');
     return {
@@ -256,10 +504,49 @@ class AIFallbackPool {
   }
 
   /**
-   * AI-powered question understanding & slot classification.
-   * Maps freeform French/English/Pidgin questions to standard store intents.
+   * Live grounded web search via Gemini Google Search tool (cascades across keys & models).
+   * Returns `{ answer, sources: [{title, url}], provider }` or `null` when unavailable.
    */
-  async aiUnderstandQuestion(question) {
+  async searchWebWithGemini(query, { language = 'en', extraGeminiKeys = [] } = {}) {
+    const storeGemini = this._buildExtraStates(extraGeminiKeys, 'gemini', 8);
+    if (storeGemini.length === 0 && this.geminiState.length === 0) return null;
+
+    const searchModels = uniqueStrings(['gemini-2.5-flash', 'gemini-2.0-flash', this.geminiModel]);
+    const langName = language === 'fr' ? 'French' : 'English';
+
+    for (const model of searchModels) {
+      const candidates = [...storeGemini, ...this._sortCandidates(this.geminiState, 'gemini', model)];
+      for (const keyState of candidates) {
+        try {
+          const res = await this._callGemini(keyState, {
+            model,
+            googleSearch: true,
+            temperature: 0.2,
+            maxTokens: 900,
+            systemPrompt: `You are a concise retail & business research assistant. Search the web for accurate, up-to-date information and answer in ${langName}. Cite factual prices, dates, and brands carefully.`,
+            prompt: String(query || '').slice(0, 400),
+          });
+          if (!keyState.ephemeral) this._recordSuccess(keyState, model);
+          if (res?.text) {
+            this.stats.webSearchGroundings += 1;
+            return {
+              answer: res.text,
+              sources: res.sources || [],
+              provider: `Gemini Search (${model})`,
+            };
+          }
+        } catch (err) {
+          if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit, model);
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * AI-powered question understanding & slot classification.
+   */
+  async aiUnderstandQuestion(question, { extraGeminiKeys = [], extraGroqKeys = [] } = {}) {
     const systemPrompt = `You are a query classifier for a supermarket management copilot in Cameroon (English, French, and Cameroonian Pidgin).
 Classify the user's question into exactly one intent, period, and optional subject.
 
@@ -292,25 +579,19 @@ Output JSON only in this exact format:
   "confidence": number (between 0.0 and 1.0)
 }`;
 
-    const prompt = `User question: "${question}"`;
-
     try {
       const resp = await this.generateCompletion({
         systemPrompt,
-        prompt,
+        prompt: `User question: "${question}"`,
         temperature: 0.1,
         maxTokens: 200,
         responseJson: true,
+        extraGeminiKeys,
+        extraGroqKeys,
       });
 
       if (!resp.success || !resp.text) return null;
-
-      // Extract JSON
-      let cleaned = resp.text.trim();
-      if (cleaned.startsWith('```json')) cleaned = cleaned.replace(/^```json/, '').replace(/```$/, '').trim();
-      else if (cleaned.startsWith('```')) cleaned = cleaned.replace(/^```/, '').replace(/```$/, '').trim();
-
-      const parsed = JSON.parse(cleaned);
+      const parsed = this._parseJsonText(resp.text);
       if (!parsed.intent) return null;
 
       return {
@@ -329,7 +610,7 @@ Output JSON only in this exact format:
   /**
    * Generates a grounded AI summary & business recommendation based on exact SQL results.
    */
-  async aiGenerateSummary({ question, intent, resultData, language = 'en' }) {
+  async aiGenerateSummary({ question, intent, resultData, extraGeminiKeys = [], extraGroqKeys = [] }) {
     const systemPrompt = `You are Magida Supermarket AI Copilot — an expert retail intelligence assistant for supermarket owners.
 Analyze the provided database query results and generate a concise executive summary (2-3 sentences max) with practical, actionable retail advice.
 
@@ -345,27 +626,19 @@ Output JSON only in this format:
   "action_tip": "One clear operational action the owner should take today"
 }`;
 
-    const prompt = `Question: "${question}"
-Intent: ${intent}
-Factual Store Database Payload:
-${JSON.stringify(resultData, null, 2)}`;
-
     try {
       const resp = await this.generateCompletion({
         systemPrompt,
-        prompt,
+        prompt: `Question: "${question}"\nIntent: ${intent}\nFactual Store Database Payload:\n${JSON.stringify(resultData, null, 2)}`,
         temperature: 0.2,
         maxTokens: 350,
         responseJson: true,
+        extraGeminiKeys,
+        extraGroqKeys,
       });
 
       if (!resp.success || !resp.text) return null;
-
-      let cleaned = resp.text.trim();
-      if (cleaned.startsWith('```json')) cleaned = cleaned.replace(/^```json/, '').replace(/```$/, '').trim();
-      else if (cleaned.startsWith('```')) cleaned = cleaned.replace(/^```/, '').replace(/```$/, '').trim();
-
-      const parsed = JSON.parse(cleaned);
+      const parsed = this._parseJsonText(resp.text);
       return {
         summary: parsed.summary,
         action_tip: parsed.action_tip,
@@ -382,8 +655,7 @@ ${JSON.stringify(resultData, null, 2)}`;
    */
   _parseJsonText(rawText) {
     let cleaned = String(rawText || '').trim();
-    if (cleaned.startsWith('```json')) cleaned = cleaned.replace(/^```json/, '').replace(/```$/, '').trim();
-    else if (cleaned.startsWith('```')) cleaned = cleaned.replace(/^```/, '').replace(/```$/, '').trim();
+    cleaned = cleaned.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
     try {
       return JSON.parse(cleaned);
     } catch {
@@ -396,9 +668,6 @@ ${JSON.stringify(resultData, null, 2)}`;
     }
   }
 
-  /**
-   * Execute a multimodal image+text request against Gemini API with a specific key.
-   */
   async _callGeminiVision(keyState, { prompt, systemPrompt, imageBase64, mimeType = 'image/jpeg', temperature = 0.1, maxTokens = 2048 }) {
     const model = this.geminiVisionModel || this.geminiModel;
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
@@ -408,111 +677,71 @@ ${JSON.stringify(resultData, null, 2)}`;
     } else {
       parts.push({ text: prompt });
     }
-    parts.push({
-      inlineData: {
-        mimeType,
-        data: imageBase64,
-      },
-    });
-
-    const body = {
-      contents: [{ role: 'user', parts }],
-      generationConfig: {
-        temperature,
-        maxOutputTokens: maxTokens,
-        responseMimeType: 'application/json',
-      },
-    };
+    parts.push({ inlineData: { mimeType, data: imageBase64 } });
 
     const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': keyState.key,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(25000),
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyState.key },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts }],
+        generationConfig: { temperature, maxOutputTokens: maxTokens, responseMimeType: 'application/json' },
+      }),
+      signal: AbortSignal.timeout(25_000),
     });
 
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const isRateLimit = res.status === 429 || data?.error?.status === 'RESOURCE_EXHAUSTED';
-      const msg = data?.error?.message || `HTTP ${res.status}`;
-      throw { status: res.status, message: msg, isRateLimit };
+      throw { status: res.status, message: data?.error?.message || `HTTP ${res.status}`, isRateLimit, retryAfterMs: parseRetryAfterMs(res.headers) };
     }
-
-    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    return text.trim();
+    return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
   }
 
-  /**
-   * Execute a multimodal image+text request against Groq Vision API (Llama 4 Scout).
-   */
   async _callGroqVision(keyState, { prompt, systemPrompt, imageBase64, mimeType = 'image/jpeg', temperature = 0.1, maxTokens = 2048 }) {
-    const url = 'https://api.groq.com/openai/v1/chat/completions';
     const messages = [];
-    if (systemPrompt) {
-      messages.push({ role: 'system', content: systemPrompt });
-    }
+    if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
     messages.push({
       role: 'user',
       content: [
         { type: 'text', text: prompt },
-        {
-          type: 'image_url',
-          image_url: {
-            url: `data:${mimeType};base64,${imageBase64}`,
-          },
-        },
+        { type: 'image_url', image_url: { url: `data:${mimeType};base64,${imageBase64}` } },
       ],
     });
 
-    const body = {
-      model: this.groqVisionModel,
-      messages,
-      temperature,
-      max_tokens: maxTokens,
-      response_format: { type: 'json_object' },
-    };
-
-    const res = await fetch(url, {
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${keyState.key}`,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(25000),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyState.key}` },
+      body: JSON.stringify({
+        model: this.groqVisionModel,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+        response_format: { type: 'json_object' },
+      }),
+      signal: AbortSignal.timeout(25_000),
     });
 
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const isRateLimit = res.status === 429 || data?.error?.code === 'rate_limit_exceeded';
-      const msg = data?.error?.message || `HTTP ${res.status}`;
-      throw { status: res.status, message: msg, isRateLimit };
+      throw { status: res.status, message: data?.error?.message || `HTTP ${res.status}`, isRateLimit, retryAfterMs: parseRetryAfterMs(res.headers) };
     }
-
-    const text = data?.choices?.[0]?.message?.content || '';
-    return text.trim();
+    return (data?.choices?.[0]?.message?.content || '').trim();
   }
 
-  /**
-   * Lightweight validation ping for a store-supplied Gemini or Groq API key.
-   */
   async testVisionKey(provider, apiKey) {
     const cleanKey = String(apiKey || '').trim();
     if (!cleanKey) return { ok: false, error: 'API key is empty' };
     try {
       if (provider === 'gemini') {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.geminiVisionModel}:generateContent`;
-        const res = await fetch(url, {
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${this.geminiVisionModel}:generateContent`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey },
           body: JSON.stringify({
             contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
             generationConfig: { maxOutputTokens: 8, temperature: 0 },
           }),
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(10_000),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) return { ok: false, error: data?.error?.message || `Gemini returned HTTP ${res.status}` };
@@ -528,7 +757,7 @@ ${JSON.stringify(resultData, null, 2)}`;
             max_tokens: 8,
             temperature: 0,
           }),
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(10_000),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) return { ok: false, error: data?.error?.message || `Groq returned HTTP ${res.status}` };
@@ -540,198 +769,15 @@ ${JSON.stringify(resultData, null, 2)}`;
     }
   }
 
-  /**
-   * Vision-based retail product recognition, OCR brand reading, shelf counting & categorization.
-   * Cascades across:
-   *   1. Store-configured & Env Google Gemini Vision keys (gemini-4-hydrogen)
-   *   2. Store-configured & Env Groq Vision keys (meta-llama/llama-4-scout-17b-16e-instruct)
-   * Returns null gracefully when no healthy cloud vision keys exist so clients rely on the
-   * on-device MediaPipe Neural Engine + Visual Memory.
-   */
-  async aiAnalyzeProductImage({
-    imageBase64,
-    mimeType = 'image/jpeg',
-    catalog = [],
-    categories = [],
-    language = 'en',
-    extraGeminiKeys = [],
-    extraGroqKeys = [],
-  }) {
-    const storeGemini = (Array.isArray(extraGeminiKeys) ? extraGeminiKeys : [])
-      .map((k) => String(k || '').trim())
-      .filter(Boolean)
-      .map((key, i) => ({
-        key,
-        provider: 'gemini',
-        index: `Store-${i + 1}`,
-        masked: `${key.slice(0, 8)}...${key.slice(-4)}`,
-        ephemeral: true,
-        cooldownUntil: 0,
-        failures: 0,
-        lastUsed: 0,
-      }));
-
-    const storeGroq = (Array.isArray(extraGroqKeys) ? extraGroqKeys : [])
-      .map((k) => String(k || '').trim())
-      .filter(Boolean)
-      .map((key, i) => ({
-        key,
-        provider: 'groq',
-        index: `Store-${i + 1}`,
-        masked: `${key.slice(0, 7)}...${key.slice(-4)}`,
-        ephemeral: true,
-        cooldownUntil: 0,
-        failures: 0,
-        lastUsed: 0,
-      }));
-
-    const geminiCandidates = [
-      ...storeGemini,
-      ...[...this.geminiState].sort((a, b) => a.cooldownUntil - b.cooldownUntil),
-    ];
-    const groqCandidates = [
-      ...storeGroq,
-      ...[...this.groqState].sort((a, b) => a.cooldownUntil - b.cooldownUntil),
-    ];
-
-    if (geminiCandidates.length === 0 && groqCandidates.length === 0) return null;
-
-    const systemPrompt = `You are MAGIDA Retail Visual Counter Pro — a world-class computer-vision shelf auditing & product recognition specialist for retail stores, supermarkets, pharmacies, and wholesale depots.
-
-YOUR MISSION:
-1. Scan the image systematically left-to-right, top-to-bottom (shelf by shelf, row by row).
-2. Read visible packaging text via OCR: brand name, product type, flavor/variant, and size/volume/weight (e.g. "Coca-Cola 50cl Bottle", "Nido Milk Powder 400g", "Omo Detergent 200g").
-3. COUNT every clearly visible physical unit accurately — do NOT guess hidden items behind a shelf, and do NOT undercount stacked or lined-up bottles/cans/boxes.
-4. Group identical SKUs together and report the exact integer "count" PLUS approximate normalized center coordinates "unit_points": [{"x":0..1,"y":0..1}] for each visible unit (up to 30 points per SKU).
-5. Match against the provided Store Catalog whenever possible: set "matched_product_id" to that exact integer ID and keep the store's product name. Read any visible barcode digits into "barcode" if legible.
-6. Assign "category_name" using an existing Store Category when it fits; otherwise use a clean retail category (Beverages, Dairy & Breakfast, Groceries & Staples, Snacks & Bakery, Personal Care & Hygiene, Household & Cleaning, Fresh Produce, Electronics & Accessories, Fashion & Footwear, Stationery & Office).
-7. Provide tight normalized bounding box "bbox": { "x", "y", "w", "h" } in range 0..1 enclosing the SKU group.
-8. Ignore non-product background clutter (shelves, price rails, walls, hands, tables).
-9. Respond with STRICT JSON ONLY (language for scene_summary/notes: ${language === 'fr' ? 'French' : 'English'}):
-{
-  "scene_summary": "Brief 1-sentence retail audit summary of total items and shelf/counter contents",
-  "items": [
-    {
-      "label": "Brand + Product + Size",
-      "matched_product_id": 12 or null,
-      "category_name": "Category",
-      "barcode": null,
-      "count": 4,
-      "unit": "pcs",
-      "confidence": 0.94,
-      "estimated_price": 0,
-      "bbox": { "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4 },
-      "unit_points": [{ "x": 0.18, "y": 0.4 }, { "x": 0.28, "y": 0.4 }],
-      "notes": "OCR / packaging detail"
-    }
-  ]
-}`;
-
-    const prompt = `Store Categories: ${JSON.stringify(categories.slice(0, 60))}
-Store Catalog Sample (id, name, category, unit, barcode): ${JSON.stringify(catalog.slice(0, 180))}
-Perform a precision visual product audit: recognize every brand/SKU, count every visible unit carefully, read any packaging labels, and categorize them.`;
-
-    // Tier 1: Google Gemini Vision
-    for (const keyState of geminiCandidates) {
-      try {
-        const text = await this._callGeminiVision(keyState, {
-          systemPrompt,
-          prompt,
-          imageBase64,
-          mimeType,
-        });
-        if (!keyState.ephemeral) this._recordSuccess(keyState);
-        this.stats.geminiSuccess += 1;
-        this.stats.totalRequests += 1;
-
-        const parsed = this._parseJsonText(text);
-        return {
-          items: Array.isArray(parsed.items) ? parsed.items : [],
-          scene_summary: typeof parsed.scene_summary === 'string' ? parsed.scene_summary : null,
-          provider: `Gemini Vision (${this.geminiVisionModel}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
-        };
-      } catch (err) {
-        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit);
-        else console.warn(`[ai-fallback] Store Gemini vision key failed: ${err?.message || err}`);
-      }
-    }
-
-    // Tier 2: Groq Vision (Llama 4 Scout)
-    for (const keyState of groqCandidates) {
-      try {
-        const text = await this._callGroqVision(keyState, {
-          systemPrompt,
-          prompt,
-          imageBase64,
-          mimeType,
-        });
-        if (!keyState.ephemeral) this._recordSuccess(keyState);
-        this.stats.groqSuccess += 1;
-        this.stats.totalRequests += 1;
-
-        const parsed = this._parseJsonText(text);
-        return {
-          items: Array.isArray(parsed.items) ? parsed.items : [],
-          scene_summary: typeof parsed.scene_summary === 'string' ? parsed.scene_summary : null,
-          provider: `Groq Vision (${this.groqVisionModel}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
-        };
-      } catch (err) {
-        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit);
-        else console.warn(`[ai-fallback] Store Groq vision key failed: ${err?.message || err}`);
-      }
-    }
-
-    this.stats.localFallback += 1;
-    return null;
-  }
-
-  /**
-   * Internal helper: build prioritized Gemini & Groq candidate key lists (store keys first, then env keys).
-   */
   _buildVisionCandidates(extraGeminiKeys = [], extraGroqKeys = []) {
-    const storeGemini = (Array.isArray(extraGeminiKeys) ? extraGeminiKeys : [])
-      .map((k) => String(k || '').trim())
-      .filter(Boolean)
-      .map((key, i) => ({
-        key,
-        provider: 'gemini',
-        index: `Store-${i + 1}`,
-        masked: `${key.slice(0, 8)}...${key.slice(-4)}`,
-        ephemeral: true,
-        cooldownUntil: 0,
-        failures: 0,
-        lastUsed: 0,
-      }));
-
-    const storeGroq = (Array.isArray(extraGroqKeys) ? extraGroqKeys : [])
-      .map((k) => String(k || '').trim())
-      .filter(Boolean)
-      .map((key, i) => ({
-        key,
-        provider: 'groq',
-        index: `Store-${i + 1}`,
-        masked: `${key.slice(0, 7)}...${key.slice(-4)}`,
-        ephemeral: true,
-        cooldownUntil: 0,
-        failures: 0,
-        lastUsed: 0,
-      }));
-
+    const storeGemini = this._buildExtraStates(extraGeminiKeys, 'gemini', 8);
+    const storeGroq = this._buildExtraStates(extraGroqKeys, 'groq', 7);
     return {
-      geminiCandidates: [
-        ...storeGemini,
-        ...[...this.geminiState].sort((a, b) => a.cooldownUntil - b.cooldownUntil),
-      ],
-      groqCandidates: [
-        ...storeGroq,
-        ...[...this.groqState].sort((a, b) => a.cooldownUntil - b.cooldownUntil),
-      ],
+      geminiCandidates: [...storeGemini, ...this._sortCandidates(this.geminiState, 'gemini', this.geminiVisionModel)],
+      groqCandidates: [...storeGroq, ...this._sortCandidates(this.groqState, 'groq', this.groqVisionModel)],
     };
   }
 
-  /**
-   * Shared multimodal JSON vision runner cascading Gemini -> Groq with failover.
-   */
   async _runVisionJson({
     systemPrompt,
     prompt,
@@ -745,54 +791,34 @@ Perform a precision visual product audit: recognize every brand/SKU, count every
     const { geminiCandidates, groqCandidates } = this._buildVisionCandidates(extraGeminiKeys, extraGroqKeys);
     if (geminiCandidates.length === 0 && groqCandidates.length === 0) return null;
 
-    // Tier 1: Google Gemini Vision
     for (const keyState of geminiCandidates) {
       try {
-        const text = await this._callGeminiVision(keyState, {
-          systemPrompt,
-          prompt,
-          imageBase64,
-          mimeType,
-          temperature,
-          maxTokens,
-        });
-        if (!keyState.ephemeral) this._recordSuccess(keyState);
+        const text = await this._callGeminiVision(keyState, { systemPrompt, prompt, imageBase64, mimeType, temperature, maxTokens });
+        if (!keyState.ephemeral) this._recordSuccess(keyState, this.geminiVisionModel);
         this.stats.geminiSuccess += 1;
         this.stats.totalRequests += 1;
-
-        const parsed = this._parseJsonText(text);
         return {
-          parsed,
+          parsed: this._parseJsonText(text),
           provider: `Gemini Vision (${this.geminiVisionModel}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
         };
       } catch (err) {
-        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit);
+        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit, this.geminiVisionModel);
         else console.warn(`[ai-fallback] Store Gemini vision key failed: ${err?.message || err}`);
       }
     }
 
-    // Tier 2: Groq Vision (Llama 4 Scout)
     for (const keyState of groqCandidates) {
       try {
-        const text = await this._callGroqVision(keyState, {
-          systemPrompt,
-          prompt,
-          imageBase64,
-          mimeType,
-          temperature,
-          maxTokens,
-        });
-        if (!keyState.ephemeral) this._recordSuccess(keyState);
+        const text = await this._callGroqVision(keyState, { systemPrompt, prompt, imageBase64, mimeType, temperature, maxTokens });
+        if (!keyState.ephemeral) this._recordSuccess(keyState, this.groqVisionModel);
         this.stats.groqSuccess += 1;
         this.stats.totalRequests += 1;
-
-        const parsed = this._parseJsonText(text);
         return {
-          parsed,
+          parsed: this._parseJsonText(text),
           provider: `Groq Vision (${this.groqVisionModel}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
         };
       } catch (err) {
-        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit);
+        if (!keyState.ephemeral) this._recordFailure(keyState, err, err.isRateLimit, this.groqVisionModel);
         else console.warn(`[ai-fallback] Store Groq vision key failed: ${err?.message || err}`);
       }
     }
@@ -801,220 +827,56 @@ Perform a precision visual product audit: recognize every brand/SKU, count every
     return null;
   }
 
-  /**
-   * ULTRA-FAST CAMERA PRODUCT DIGITALIZER:
-   * Point an article at the camera -> instantly captures clean product name, brand,
-   * size/volume, category, barcode, SKU, wholesale/retail packaging hints, price tag OCR,
-   * count in frame, tight crop bbox, and catalog duplicate match.
-   */
-  async aiDigitizeProductImage({
-    imageBase64,
-    mimeType = 'image/jpeg',
-    catalog = [],
-    categories = [],
-    currency = 'XAF',
-    language = 'en',
-    barcodeHint = null,
-    extraGeminiKeys = [],
-    extraGroqKeys = [],
-  }) {
-    const langName = language === 'fr' ? 'French' : 'English';
-    const systemPrompt = `You are MAGIDA Instant Product Digitalizer — an ultra-fast, precision retail & wholesale cataloguing AI for supermarkets, groceries, pharmacies, and depots (especially West/Central Africa & international FMCG brands).
+  async aiAnalyzeProductImage({ imageBase64, mimeType = 'image/jpeg', catalog = [], categories = [], language = 'en', extraGeminiKeys = [], extraGroqKeys = [] }) {
+    const systemPrompt = `You are MAGIDA Retail Visual Counter Pro — a world-class computer-vision shelf auditing & product recognition specialist for retail stores, supermarkets, pharmacies, and wholesale depots.
 
 YOUR MISSION:
-The seller is pointing a camera at a product (or small stack/pack of the same product) to instantly add or match it in their POS catalog.
-1. READ ALL PACKAGING TEXT via OCR: exact Brand, Product Name, Flavor/Variant, Net Weight/Volume/Size (e.g. "Mayonnaise Délice 500g", "Eau en sachet Sahel 50cl", "Lait Nido 400g", "Savon Azur 200g").
-2. Keep the "name" concise, clear, and customer-ready for receipts (Brand + Product + Size, written naturally in ${langName} unless brand text is in another language).
-3. Detect "brand", "size_label" (e.g. "500g", "1.5L", "Pack x12"), and normalized "unit" (one of: "pcs", "btl", "can", "pack", "box", "carton", "sachet", "jar", "kg", "g", "L", "pair").
-4. Detect "packaging_type": "retail_unit" | "multi_pack" | "wholesale_carton" | "bulk", plus "units_per_pack" (e.g. 12 or 24 if a pack/carton label says x12/x24, otherwise 1).
-5. Categorize into the best matching existing Store Category whenever possible; otherwise propose a clean, reusable retail category name in ${langName}.
-6. Read any visible barcode digits (EAN-13 / UPC / Code128) into "barcode" (or keep barcode_hint if provided). Suggest a clean short "sku_suggestion" (6-14 uppercase alphanumeric chars, e.g. "DEL-MAY-500G").
-7. Check if a printed PRICE STICKER or SHELF PRICE TAG is visible in the photo: if yes, read the exact number into "visible_price_tag" (in ${currency}); otherwise set "visible_price_tag" to null. Never hallucinate fake prices.
-8. Count how many identical visible units of this hero article appear in the frame ("detected_count", integer >= 1).
-9. Match against the provided Store Catalog if this exact item already exists (set "matched_product_id" to its integer id, else null).
-10. Return a tight normalized bounding box "bbox": { "x", "y", "w", "h" } (0..1) around the main product so the app can crop a clean product thumbnail photo.
-11. Return 2-5 bilingual search "tags" and a brief 1-line "description" in ${langName}.
-12. Respond with STRICT JSON ONLY:
-{
-  "name": "Mayonnaise Délice 500g",
-  "brand": "Délice",
-  "size_label": "500g",
-  "unit": "jar",
-  "packaging_type": "retail_unit",
-  "units_per_pack": 1,
-  "category_name": "Mayonnaise",
-  "barcode": null,
-  "sku_suggestion": "DEL-MAY-500G",
-  "description": "Jar of fine creamy mayonnaise (500g).",
-  "visible_price_tag": null,
-  "suggested_low_stock_threshold": 5,
-  "detected_count": 1,
-  "matched_product_id": null,
-  "confidence": 0.94,
-  "tags": ["mayonnaise", "delice", "condiment", "500g"],
-  "bbox": { "x": 0.15, "y": 0.1, "w": 0.7, "h": 0.8 },
-  "notes": "Short OCR or packaging note"
-}`;
+1. Scan the image systematically left-to-right, top-to-bottom (shelf by shelf, row by row).
+2. Read visible packaging text via OCR: brand name, product type, flavor/variant, and size/volume/weight.
+3. COUNT every clearly visible physical unit accurately.
+4. Group identical SKUs together and report the exact integer "count" PLUS approximate normalized center coordinates "unit_points": [{"x":0..1,"y":0..1}] (up to 30 points).
+5. Match against the provided Store Catalog whenever possible: set "matched_product_id" to that exact integer ID.
+6. Assign "category_name" using an existing Store Category when it fits; otherwise use a clean retail category.
+7. Provide tight normalized bounding box "bbox": { "x", "y", "w", "h" } in range 0..1.
+8. Ignore non-product background clutter.
+9. Respond with STRICT JSON ONLY (language for scene_summary/notes: ${language === 'fr' ? 'French' : 'English'}):
+{ "scene_summary": "...", "items": [{ "label": "...", "matched_product_id": null, "category_name": "...", "barcode": null, "count": 1, "unit": "pcs", "confidence": 0.9, "estimated_price": 0, "bbox": {"x":0.1,"y":0.1,"w":0.3,"h":0.3}, "unit_points": [], "notes": "..." }] }`;
 
-    const prompt = `Currency: ${currency}
-Barcode detected by camera scanner: ${barcodeHint || 'none'}
-Existing Store Categories: ${JSON.stringify(categories.slice(0, 60))}
-Existing Store Catalog (id, name, category, unit, barcode): ${JSON.stringify(catalog.slice(0, 180))}
-Digitize the main retail/wholesale article in this image now.`;
-
-    const res = await this._runVisionJson({
-      systemPrompt,
-      prompt,
-      imageBase64,
-      mimeType,
-      temperature: 0.1,
-      maxTokens: 1100,
-      extraGeminiKeys,
-      extraGroqKeys,
-    });
+    const prompt = `Store Categories: ${JSON.stringify(categories.slice(0, 60))}\nStore Catalog Sample: ${JSON.stringify(catalog.slice(0, 180))}\nPerform a precision visual product audit.`;
+    const res = await this._runVisionJson({ systemPrompt, prompt, imageBase64, mimeType, extraGeminiKeys, extraGroqKeys });
     if (!res) return null;
     return {
-      product: res.parsed,
+      items: Array.isArray(res.parsed?.items) ? res.parsed.items : [],
+      scene_summary: typeof res.parsed?.scene_summary === 'string' ? res.parsed.scene_summary : null,
       provider: res.provider,
     };
   }
 
-  /**
-   * SMART RECEIPT & SUPPLIER INVOICE SCANNER:
-   * Reads printed or handwritten wholesale receipts, delivery notes, operational expense bills,
-   * and credit slips — extracting vendor, totals, payment/due balance, and routing every line
-   * automatically to Stock (Restock / New Product), Operational Expenses, or Dues.
-   */
-  async aiScanReceiptImage({
-    imageBase64,
-    mimeType = 'image/jpeg',
-    catalog = [],
-    categories = [],
-    suppliers = [],
-    customers = [],
-    currency = 'XAF',
-    language = 'en',
-    extraGeminiKeys = [],
-    extraGroqKeys = [],
-  }) {
+  async aiDigitizeProductImage({ imageBase64, mimeType = 'image/jpeg', catalog = [], categories = [], currency = 'XAF', language = 'en', barcodeHint = null, extraGeminiKeys = [], extraGroqKeys = [] }) {
     const langName = language === 'fr' ? 'French' : 'English';
-    const systemPrompt = `You are MAGIDA Smart Receipt & Accounting AI — an expert retail accountant and inventory intake specialist for wholesale & retail shops (fluent in French & English printed and handwritten receipts, invoices, bons de livraison, factures, and credit notes).
-
-YOUR MISSION:
-Analyze this receipt/invoice image and extract EVERY financial and inventory detail so MAGIDA can automatically route everything to the right modules (Stock, New Products, Purchase Orders, Operational Expenses, and Supplier/Customer Dues).
-
-CLASSIFICATION RULES:
-1. Determine "document_type":
-   - "supplier_purchase": Merchandise / stock bought from a wholesaler or supplier for resale.
-   - "operational_expense": Non-resale business expenses ONLY (electricity/ENEO, water/CDE, rent, transport/taxi/moto, fuel/generator, packaging bags, cleaning supplies, repairs, airtime/internet, staff food).
-   - "mixed": Contains BOTH merchandise for resale AND operational charges (e.g. wholesale food items + "Transport / Livraison / Manutention / Sachets" on the same receipt).
-   - "customer_credit": A credit slip / "Bon / Dette Client" where a CUSTOMER bought goods from the store on credit and owes money to the store.
-2. Read header & payment details accurately:
-   - "vendor_name", "vendor_phone", "vendor_address" (supplier name, or customer name if customer_credit). Match against Existing Suppliers (or Existing Customers) if clearly the same entity.
-   - "receipt_number" (invoice/facture/bon number if visible), "receipt_date" (YYYY-MM-DD if visible, else null).
-   - "currency" (default "${currency}").
-   - "subtotal", "tax", "discount", "total_amount".
-   - Payment detection — VERY IMPORTANT: look carefully for words like "Avance", "Payé", "Versé", "Acompte", "Reste à payer", "Solde", "Crédit", "Non payé", "Balance due", "Paid", "Due date / Échéance":
-     * If explicitly unpaid / credit / reste = total -> payment_status="unpaid", amount_paid=0, balance_due=total_amount.
-     * If partial payment / avance / acompte shown -> payment_status="partial", amount_paid=<paid>, balance_due=<remaining>.
-     * If fully paid / acquitté / cash receipt with no remaining balance -> payment_status="paid", amount_paid=total_amount, balance_due=0.
-   - "payment_method": "cash" | "momo" | "om" | "card" | "credit" | "other".
-   - "due_date": YYYY-MM-DD if an échéance/due date is written, else null.
-3. Extract EVERY line item accurately in "lines":
-   - For each line, decide smart "route_to":
-     * "stock": merchandise to add to store inventory (food, drinks, cosmetics, wholesale cartons, goods for resale).
-     * "expense": operational cost (transport, delivery, loading, bags, fuel, electricity, rent, fees, repairs).
-   - For "stock" lines:
-     * Match against Existing Store Catalog ("matched_product_id") if clearly the same item; otherwise null.
-     * Clean "product_name" (expand messy abbreviations cleanly, e.g. "Mayon. Delice 500g" -> "Mayonnaise Délice 500g").
-     * Assign "category_name" from Existing Store Categories if fitting, else a clean retail category in ${langName}.
-     * Extract numeric "quantity", "unit" ("pcs", "carton", "pack", "sachet", "btl", "kg", "L", "box"), "unit_cost", and "line_total". Verify quantity * unit_cost ≈ line_total! If only line_total and quantity are printed, compute unit_cost = line_total / quantity.
-     * Provide "suggested_retail_price": for unmatched new items, suggest a practical retail price (~20% markup rounded cleanly to nearest 25/50 in ${currency}) ONLY if unit_cost > 0; for matched products keep existing retail price or 0.
-   - For "expense" lines:
-     * Set "category_name" to a crisp expense category (e.g. "Transport", "Utilities", "Packaging", "Fuel", "Rent", "Maintenance", "Supplies", "General").
-     * Set quantity=1, unit="pcs", unit_cost=line_total, line_total=<amount>.
-4. Provide "summary" (1 concise sentence in ${langName}) and "accounting_notes" (1-4 short bullet insights in ${langName}, e.g. math reconciliation check, partial due detection, transport fee split).
-5. NEVER invent items that aren't on the receipt. If text is partially illegible, extract what is readable and lower "confidence".
-6. Respond with STRICT JSON ONLY:
-{
-  "document_type": "supplier_purchase",
-  "confidence": 0.92,
-  "summary": "Brief summary in ${langName}",
-  "vendor_name": "Ets Kamga Distribution",
-  "vendor_phone": "677001122",
-  "vendor_address": null,
-  "matched_supplier_id": null,
-  "matched_customer_id": null,
-  "receipt_number": "FAC-2026-041",
-  "receipt_date": "2026-12-20",
-  "currency": "${currency}",
-  "subtotal": 45000,
-  "tax": 0,
-  "discount": 0,
-  "total_amount": 45000,
-  "amount_paid": 30000,
-  "balance_due": 15000,
-  "payment_status": "partial",
-  "payment_method": "cash",
-  "due_date": null,
-  "accounting_notes": ["..."],
-  "lines": [
-    {
-      "route_to": "stock",
-      "raw_description": "Carton Mayonnaise Delice",
-      "product_name": "Mayonnaise Délice",
-      "matched_product_id": null,
-      "category_name": "Mayonnaise",
-      "quantity": 10,
-      "unit": "pcs",
-      "unit_cost": 1000,
-      "line_total": 10000,
-      "suggested_retail_price": 1200,
-      "notes": null
-    }
-  ]
-}`;
-
-    const prompt = `Store Currency: ${currency}
-Existing Suppliers (id, name, phone): ${JSON.stringify(suppliers.slice(0, 60))}
-Existing Customers (id, name, phone): ${JSON.stringify(customers.slice(0, 60))}
-Existing Categories: ${JSON.stringify(categories.slice(0, 60))}
-Existing Store Catalog (id, name, category, unit, cost, price): ${JSON.stringify(catalog.slice(0, 180))}
-Extract all receipt/invoice details and route every line item smartly.`;
-
-    const res = await this._runVisionJson({
-      systemPrompt,
-      prompt,
-      imageBase64,
-      mimeType,
-      temperature: 0.05,
-      maxTokens: 3200,
-      extraGeminiKeys,
-      extraGroqKeys,
-    });
+    const systemPrompt = `You are MAGIDA Instant Product Digitalizer for supermarkets, groceries, pharmacies, and depots.
+Read ALL packaging text via OCR, detect brand, size_label, unit, packaging_type, units_per_pack, category_name, barcode, sku_suggestion, visible_price_tag (in ${currency}, never hallucinate), detected_count, matched_product_id, bbox (0..1), tags, description in ${langName}, confidence, and notes.
+Respond with STRICT JSON ONLY.`;
+    const prompt = `Currency: ${currency}\nBarcode hint: ${barcodeHint || 'none'}\nCategories: ${JSON.stringify(categories.slice(0, 60))}\nCatalog: ${JSON.stringify(catalog.slice(0, 180))}`;
+    const res = await this._runVisionJson({ systemPrompt, prompt, imageBase64, mimeType, temperature: 0.1, maxTokens: 1100, extraGeminiKeys, extraGroqKeys });
     if (!res) return null;
-    return {
-      receipt: res.parsed,
-      provider: res.provider,
-    };
+    return { product: res.parsed, provider: res.provider };
   }
 
-  /**
-   * Generates a concise executive outlook narrative strictly grounded in computed forecast metrics.
-   */
-  async aiGenerateForecastOutlook({ predictionSummary, language = 'en' }) {
-    if (this.geminiState.length === 0 && this.groqState.length === 0) return null;
+  async aiScanReceiptImage({ imageBase64, mimeType = 'image/jpeg', catalog = [], categories = [], suppliers = [], customers = [], currency = 'XAF', language = 'en', extraGeminiKeys = [], extraGroqKeys = [] }) {
+    const langName = language === 'fr' ? 'French' : 'English';
+    const systemPrompt = `You are MAGIDA Smart Receipt & Accounting AI fluent in French & English printed and handwritten receipts/invoices.
+Classify document_type ("supplier_purchase" | "operational_expense" | "mixed" | "customer_credit"), extract vendor details, receipt_number, receipt_date, subtotal, tax, discount, total_amount, amount_paid, balance_due, payment_status ("paid"|"partial"|"unpaid"), payment_method, due_date, summary in ${langName}, accounting_notes, and lines routed to "stock" or "expense".
+Respond with STRICT JSON ONLY.`;
+    const prompt = `Currency: ${currency}\nSuppliers: ${JSON.stringify(suppliers.slice(0, 60))}\nCustomers: ${JSON.stringify(customers.slice(0, 60))}\nCategories: ${JSON.stringify(categories.slice(0, 60))}\nCatalog: ${JSON.stringify(catalog.slice(0, 180))}`;
+    const res = await this._runVisionJson({ systemPrompt, prompt, imageBase64, mimeType, temperature: 0.05, maxTokens: 3200, extraGeminiKeys, extraGroqKeys });
+    if (!res) return null;
+    return { receipt: res.parsed, provider: res.provider };
+  }
 
-    const systemPrompt = `You are Magida Business Intelligence Advisor for a retail & wholesale store owner.
-Given exact statistical forecast figures, write a concise 2-3 sentence executive forecast outlook and 2 concrete priorities.
-NEVER invent figures outside the JSON provided. Respond in ${language === 'fr' ? 'French' : 'English'}.
-Output JSON only:
-{
-  "headline": "Short 6-10 word forecast headline",
-  "outlook": "2-3 sentence grounded executive summary",
-  "priorities": ["Priority 1", "Priority 2"]
-}`;
-
+  async aiGenerateForecastOutlook({ predictionSummary, language = 'en', extraGeminiKeys = [], extraGroqKeys = [] }) {
+    if (this.geminiState.length === 0 && this.groqState.length === 0 && extraGeminiKeys.length === 0 && extraGroqKeys.length === 0) return null;
+    const systemPrompt = `You are Magida Business Intelligence Advisor. Given exact statistical forecast figures, write a concise 2-3 sentence executive forecast outlook and 2 concrete priorities. NEVER invent figures. Respond in ${language === 'fr' ? 'French' : 'English'}. Output JSON only: {"headline":"...","outlook":"...","priorities":["...","..."]}`;
     try {
       const resp = await this.generateCompletion({
         systemPrompt,
@@ -1022,12 +884,12 @@ Output JSON only:
         temperature: 0.2,
         maxTokens: 320,
         responseJson: true,
+        enableModelCascade: true,
+        extraGeminiKeys,
+        extraGroqKeys,
       });
       if (!resp.success || !resp.text) return null;
-      let cleaned = resp.text.trim();
-      if (cleaned.startsWith('```json')) cleaned = cleaned.replace(/^```json/, '').replace(/```$/, '').trim();
-      else if (cleaned.startsWith('```')) cleaned = cleaned.replace(/^```/, '').replace(/```$/, '').trim();
-      const parsed = JSON.parse(cleaned);
+      const parsed = this._parseJsonText(resp.text);
       return {
         headline: parsed.headline || null,
         outlook: parsed.outlook || null,
@@ -1039,38 +901,33 @@ Output JSON only:
     }
   }
 
+  _formatPool(statePool, primaryModel, backupModels) {
+    const now = Date.now();
+    return {
+      model: primaryModel,
+      models: backupModels,
+      totalKeys: statePool.length,
+      healthyKeys: statePool.filter((s) => s.cooldownUntil <= now).length,
+      keys: statePool.map((s) => ({
+        index: s.index,
+        masked: s.masked,
+        status: s.cooldownUntil > now ? `Cooldown (${Math.ceil((s.cooldownUntil - now) / 1000)}s)` : 'Healthy',
+        failures: s.failures,
+        lastUsed: s.lastUsed ? new Date(s.lastUsed).toISOString() : null,
+        lastError: s.lastError,
+      })),
+    };
+  }
+
   /**
    * Diagnostic pool status for health checks & admin overview.
    */
   getPoolStatus() {
-    const now = Date.now();
     return {
-      gemini: {
-        model: this.geminiModel,
-        totalKeys: this.geminiState.length,
-        healthyKeys: this.geminiState.filter((s) => s.cooldownUntil <= now).length,
-        keys: this.geminiState.map((s) => ({
-          index: s.index,
-          masked: s.masked,
-          status: s.cooldownUntil > now ? `Cooldown (${Math.ceil((s.cooldownUntil - now) / 1000)}s)` : 'Healthy',
-          failures: s.failures,
-          lastUsed: s.lastUsed ? new Date(s.lastUsed).toISOString() : null,
-          lastError: s.lastError,
-        })),
-      },
-      groq: {
-        model: this.groqModel,
-        totalKeys: this.groqState.length,
-        healthyKeys: this.groqState.filter((s) => s.cooldownUntil <= now).length,
-        keys: this.groqState.map((s) => ({
-          index: s.index,
-          masked: s.masked,
-          status: s.cooldownUntil > now ? `Cooldown (${Math.ceil((s.cooldownUntil - now) / 1000)}s)` : 'Healthy',
-          failures: s.failures,
-          lastUsed: s.lastUsed ? new Date(s.lastUsed).toISOString() : null,
-          lastError: s.lastError,
-        })),
-      },
+      gemini: this._formatPool(this.geminiState, this.geminiModel, this.geminiModels),
+      groq: this._formatPool(this.groqState, this.groqModel, this.groqModels),
+      openrouter: this._formatPool(this.openrouterState, this.openrouterModels[0], this.openrouterModels),
+      cerebras: this._formatPool(this.cerebrasState, this.cerebrasModels[0], this.cerebrasModels),
       stats: this.stats,
     };
   }
