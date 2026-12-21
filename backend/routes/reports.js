@@ -10,8 +10,7 @@ const router = express.Router();
 
 // "Today" must mean today in the shop, not on the server. Set REPORT_TZ in .env
 // to the store's IANA timezone.
-const RAW_TZ = process.env.REPORT_TZ || 'Africa/Douala';
-const TZ = /^[A-Za-z0-9_+\-/]{1,64}$/.test(RAW_TZ) ? RAW_TZ : 'UTC';
+const { STORE_TZ: TZ } = require('../lib/storeTime');
 
 /** Local wall-clock timestamp for a column, e.g. localTs('s.created_at'). */
 const localTs = (col) => `(${col} AT TIME ZONE '${TZ}')`;
@@ -130,7 +129,7 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
              COUNT(*) FILTER (WHERE due_type = 'payable' AND status IN ('unpaid', 'partial')) AS open_payable_count,
              COALESCE(SUM(balance_due) FILTER (WHERE due_type = 'receivable' AND status IN ('unpaid', 'partial')), 0) AS open_receivable,
              COUNT(*) FILTER (WHERE due_type = 'receivable' AND status IN ('unpaid', 'partial')) AS open_receivable_count,
-             COUNT(*) FILTER (WHERE status IN ('unpaid', 'partial') AND due_date IS NOT NULL AND due_date < CURRENT_DATE) AS overdue_count
+             COUNT(*) FILTER (WHERE status IN ('unpaid', 'partial') AND due_date IS NOT NULL AND due_date < ${today()}) AS overdue_count
            FROM dues
            WHERE store_id = $1 AND status <> 'cancelled'`,
           [storeId]
@@ -528,6 +527,9 @@ router.get('/sales/list', requireAuth, requireManager, async (req, res) => {
     params.push(req.query.payment_method);
     filters.push(`s.payment_method = $${params.length}`);
   }
+  if (req.query.flagged === 'discount') {
+    filters.push('s.discount_over_limit');
+  }
   if (req.query.q) {
     params.push(`%${String(req.query.q).trim()}%`);
     filters.push(
@@ -540,6 +542,7 @@ router.get('/sales/list', requireAuth, requireManager, async (req, res) => {
     pool.query(
       `SELECT s.id, s.local_id, s.receipt_number, s.subtotal, s.discount, s.total, s.payment_method,
               s.amount_paid, s.status, s.created_at, s.synced_at, s.customer_name, s.customer_phone,
+              s.discount_over_limit,
               COALESCE(u.name, 'Unknown Seller') AS seller_name,
               (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) AS item_count
        FROM sales s LEFT JOIN users u ON u.id = s.seller_id

@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Search, X, ReceiptText, ChevronRight, Filter, ChevronLeft } from 'lucide-react';
+import { Search, X, ReceiptText, ChevronRight, Filter, ChevronLeft, AlertTriangle } from 'lucide-react';
 import { api } from '../../lib/api';
 import { formatMoney, formatDateTime, formatTime, formatDate, paymentLabel, localIsoDate, daysAgoLocalIso } from '../../lib/format';
 import { ReceiptModal } from '../../components/Receipt';
@@ -24,6 +24,8 @@ interface SaleRow {
   customer_name?: string | null;
   customer_phone?: string | null;
   item_count: string;
+  /** Discount above the seller's limit, recorded as given and flagged for review. */
+  discount_over_limit?: boolean;
 }
 
 interface SaleDetail extends SaleRow {
@@ -37,6 +39,9 @@ interface Staff {
 }
 
 const PAGE_SIZE = 25;
+const PAYMENT_METHODS = ['cash', 'momo', 'om', 'card', 'credit', 'other'] as const;
+/** Typing pauses this long before the list is searched again. */
+const SEARCH_DELAY_MS = 300;
 
 function todayISO() {
   return localIsoDate();
@@ -63,14 +68,25 @@ export default function SalesHistory() {
 
   const [sellerId, setSellerId] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<string>('');
+  const [flaggedOnly, setFlaggedOnly] = useState(false);
   const [query, setQuery] = useState('');
+  // The list follows the search after typing pauses, not on every keystroke.
+  const [searchTerm, setSearchTerm] = useState('');
   const [staff, setStaff] = useState<Staff[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<SaleDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
+  const requestSeq = useRef(0);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setSearchTerm(query.trim()), SEARCH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [query]);
+
   const load = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     setError(null);
     try {
@@ -82,20 +98,26 @@ export default function SalesHistory() {
       }
       if (sellerId) search.set('seller_id', sellerId);
       if (paymentMethod) search.set('payment_method', paymentMethod);
-      if (query.trim()) search.set('q', query.trim());
+      if (searchTerm) search.set('q', searchTerm);
+      if (flaggedOnly) search.set('flagged', 'discount');
 
       const res = await api.get<{ sales: SaleRow[]; total: number; revenue: number }>(
         `/reports/sales/list?${search}`
       );
+      // A slower, older search must not replace the results of a newer one.
+      if (seq !== requestSeq.current) return;
       setSales(Array.isArray(res?.sales) ? res.sales : []);
-      setTotal(res?.total || 0);
-      setRevenue(res?.revenue || 0);
+      setTotal(Number(res?.total) || 0);
+      setRevenue(Number(res?.revenue) || 0);
     } catch (err: any) {
-      setError(err.message || 'Could not load sales');
+      if (seq !== requestSeq.current) return;
+      setError(err?.message || t('sales.loadFailed'));
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
-  }, [range, offset, sellerId, paymentMethod, query]);
+    // `ranges` is rebuilt every render; `range` is the value that matters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [range, offset, sellerId, paymentMethod, searchTerm, flaggedOnly, t]);
 
   useEffect(() => {
     load();
@@ -114,32 +136,38 @@ export default function SalesHistory() {
       try {
         setDetail(await api.get<SaleDetail>(`/reports/sales/${id}`));
       } catch (err: any) {
-        setError(err.message || 'Could not open that sale');
+        setError(err?.message || t('sales.openFailed'));
       } finally {
         setLoadingDetail(false);
       }
     },
-    []
+    [t]
   );
 
   useEffect(() => {
     const openId = params.get('open');
     if (openId) {
-      openSale(Number(openId));
+      // Only sales that reached the store computer have a numeric id to open.
+      if (/^\d+$/.test(openId)) openSale(Number(openId));
       params.delete('open');
       setParams(params, { replace: true });
     }
+    // Runs once: the link is consumed and removed from the address.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function resetFilters() {
     setRange('7d');
     setSellerId('');
     setPaymentMethod('');
+    setFlaggedOnly(false);
     setQuery('');
+    setSearchTerm('');
     setOffset(0);
   }
 
-  const filtersActive = range !== '7d' || sellerId !== '' || paymentMethod !== '' || query.trim() !== '';
+  const filtersActive =
+    range !== '7d' || sellerId !== '' || paymentMethod !== '' || flaggedOnly || query.trim() !== '';
   const page = Math.floor(offset / PAGE_SIZE) + 1;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
@@ -162,14 +190,19 @@ export default function SalesHistory() {
               setQuery(e.target.value);
               setOffset(0);
             }}
-            placeholder="Search receipt, customer name or phone…"
+            placeholder={t('sales.searchPlaceholder')}
+            aria-label={t('sales.searchPlaceholder')}
             className="input pl-9 pr-9"
+            type="search"
           />
           {query && (
             <button
-              onClick={() => setQuery('')}
+              onClick={() => {
+                setQuery('');
+                setOffset(0);
+              }}
               className="absolute right-1 top-1/2 -translate-y-1/2 p-2.5 text-ink/40"
-              aria-label="Clear search"
+              aria-label={t('common.clearSearch')}
             >
               <X size={16} />
             </button>
@@ -189,19 +222,31 @@ export default function SalesHistory() {
               {r.label}
             </button>
           ))}
+          <span className="w-px bg-black/10 shrink-0 my-1.5" aria-hidden="true" />
+          <button
+            onClick={() => {
+              setFlaggedOnly((v) => !v);
+              setOffset(0);
+            }}
+            aria-pressed={flaggedOnly}
+            className={flaggedOnly ? 'chip-on' : 'chip-off'}
+          >
+            <AlertTriangle size={13} aria-hidden="true" /> {t('sales.discountOverLimit')}
+          </button>
         </div>
 
         <div className="grid grid-cols-2 gap-2">
           {staff.length > 0 && (
             <select
               className="input !py-2 text-sm"
+              aria-label={t('sales.seller')}
               value={sellerId}
               onChange={(e) => {
                 setSellerId(e.target.value);
                 setOffset(0);
               }}
             >
-              <option value="">All sellers</option>
+              <option value="">{t('sales.allSellers')}</option>
               {(staff || []).map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -211,19 +256,19 @@ export default function SalesHistory() {
           )}
           <select
             className="input !py-2 text-sm"
+            aria-label={t('sales.payment')}
             value={paymentMethod}
             onChange={(e) => {
               setPaymentMethod(e.target.value);
               setOffset(0);
             }}
           >
-            <option value="">All payments</option>
-            <option value="cash">Cash</option>
-            <option value="momo">MTN MoMo</option>
-            <option value="om">Orange Money</option>
-            <option value="card">Card</option>
-            <option value="credit">Credit</option>
-            <option value="other">Other</option>
+            <option value="">{t('sales.allPayments')}</option>
+            {PAYMENT_METHODS.map((method) => (
+              <option key={method} value={method}>
+                {paymentLabel(method, t)}
+              </option>
+            ))}
           </select>
         </div>
       </div>
@@ -231,23 +276,23 @@ export default function SalesHistory() {
       {loading ? (
         <SkeletonList rows={8} />
       ) : error ? (
-        <div className="card p-8 text-center">
-          <div className="font-semibold mb-1">Could not load sales</div>
+        <div className="card p-8 text-center" role="alert">
+          <div className="font-semibold mb-1">{t('sales.loadFailed')}</div>
           <p className="text-sm text-ink/50 mb-4">{error}</p>
           <button onClick={load} className="btn-primary mx-auto">
-            Retry
+            {t('common.retry')}
           </button>
         </div>
       ) : (sales || []).length === 0 ? (
         <div className="card p-10 text-center flex flex-col items-center gap-2">
           <ReceiptText size={28} className="text-ink/20" />
-          <div className="font-semibold text-sm">No sales found</div>
-          <p className="text-sm text-ink/40 max-w-xs">
-            {filtersActive ? 'Try a wider date range or clear the filters.' : 'Sales appear here as sellers complete them.'}
+          <div className="font-semibold text-sm">{t('sales.emptyTitle')}</div>
+          <p className="text-sm text-ink/50 max-w-xs">
+            {filtersActive ? t('sales.emptyFiltered') : t('sales.emptyBody')}
           </p>
           {filtersActive && (
             <button onClick={resetFilters} className="btn-ghost mt-2">
-              <Filter size={14} /> Clear filters
+              <Filter size={14} /> {t('common.clearFilters')}
             </button>
           )}
         </div>
@@ -261,14 +306,21 @@ export default function SalesHistory() {
                 className="w-full flex items-center gap-3 px-3.5 py-3 text-left active:bg-black/[0.02]"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="font-semibold text-sm truncate">{s.receipt_number || `Sale #${s.id}`}</div>
-                  <div className="text-xs text-ink/40 truncate">
+                  <div className="font-semibold text-sm truncate">{s.receipt_number || t('dash.saleNumber', { id: s.id })}</div>
+                  <div className="text-xs text-ink/50 truncate">
                     {formatDateTime(s.created_at)} · {s.seller_name}
                   </div>
-                  <div className="text-xs text-ink/40 truncate">
-                    {s.item_count} item{Number(s.item_count) !== 1 ? 's' : ''} · {paymentLabel(s.payment_method, t)}
+                  <div className="text-xs text-ink/50 truncate">
+                    {t(Number(s.item_count) === 1 ? 'pos.item' : 'pos.items', { count: s.item_count })} ·{' '}
+                    {paymentLabel(s.payment_method, t)}
                     {Number(s.discount) > 0 && ` · −${formatMoney(s.discount)}`}
                   </div>
+                  {s.discount_over_limit && (
+                    <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                      <AlertTriangle size={11} aria-hidden="true" />
+                      {t('sales.discountOverLimit')}
+                    </div>
+                  )}
                 </div>
                 <div className="font-bold text-sm tabular-nums shrink-0">{formatMoney(s.total)}</div>
                 <ChevronRight size={16} className="text-ink/20 shrink-0" />
@@ -283,17 +335,15 @@ export default function SalesHistory() {
                 disabled={offset === 0}
                 className="btn-ghost !py-2 !px-3 text-xs"
               >
-                <ChevronLeft size={14} /> Previous
+                <ChevronLeft size={14} /> {t('common.previous')}
               </button>
-              <span className="text-xs text-ink/40 tabular-nums">
-                Page {page} of {pageCount}
-              </span>
+              <span className="text-xs text-ink/50 tabular-nums">{t('sales.pageOf', { page, count: pageCount })}</span>
               <button
                 onClick={() => setOffset(offset + PAGE_SIZE)}
                 disabled={offset + PAGE_SIZE >= total}
                 className="btn-ghost !py-2 !px-3 text-xs"
               >
-                Next <ChevronRight size={14} />
+                {t('common.next')} <ChevronRight size={14} />
               </button>
             </div>
           )}
@@ -310,6 +360,7 @@ export default function SalesHistory() {
 /* -------------------------------------------------------------------------- */
 
 function SaleDetailModal({ sale, onClose }: { sale: SaleDetail; onClose: () => void }) {
+  const t = useT();
   const [showReceipt, setShowReceipt] = useState(false);
 
   const receipt: ReceiptData = {
@@ -334,42 +385,49 @@ function SaleDetailModal({ sale, onClose }: { sale: SaleDetail; onClose: () => v
   };
 
   if (showReceipt) {
-    return <ReceiptModal receipt={receipt} onClose={onClose} closeLabel="Close" />;
+    return <ReceiptModal receipt={receipt} onClose={onClose} closeLabel={t('common.close')} />;
   }
 
   return (
-    <div className="sheet-backdrop">
-      <div className="sheet">
+    <div
+      className="sheet-backdrop"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="sheet" role="dialog" aria-modal="true" aria-labelledby="sale-detail-title">
         <div className="sticky top-0 bg-white flex items-center justify-between px-5 py-4 border-b border-black/5 z-10">
           <div className="min-w-0">
-            <h2 className="font-display font-bold text-lg truncate">{sale.receipt_number || `Sale #${sale.id}`}</h2>
-            <p className="text-xs text-ink/40">
-              {formatDate(sale.created_at)} at {formatTime(sale.created_at)}
+            <h2 id="sale-detail-title" className="font-display font-bold text-lg truncate">
+              {sale.receipt_number || t('dash.saleNumber', { id: sale.id })}
+            </h2>
+            <p className="text-xs text-ink/50">
+              {t('sales.dateAt', { date: formatDate(sale.created_at), time: formatTime(sale.created_at) })}
             </p>
           </div>
-          <button onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40 shrink-0" aria-label="Close">
+          <button onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40 shrink-0" aria-label={t('common.close')}>
             <X size={20} />
           </button>
         </div>
 
         <div className="p-5 space-y-4">
           <div className="grid grid-cols-2 gap-3 text-sm">
-            <Detail label="Seller" value={sale.seller_name} />
-            <Detail label="Payment" value={paymentLabel(sale.payment_method)} />
-            <Detail label="Transaction ID" value={`#${sale.id}`} />
-            <Detail label="Status" value={sale.status === 'completed' ? 'Completed' : sale.status} />
-            {sale.customer_name && <Detail label="Customer" value={sale.customer_name} />}
-            {sale.customer_phone && <Detail label="Phone" value={sale.customer_phone} />}
+            <Detail label={t('sales.seller')} value={sale.seller_name} />
+            <Detail label={t('sales.payment')} value={paymentLabel(sale.payment_method, t)} />
+            <Detail label={t('sales.transactionId')} value={`#${sale.id}`} />
+            <Detail label={t('sales.status')} value={sale.status === 'completed' ? t('sales.completed') : sale.status} />
+            {sale.customer_name && <Detail label={t('sales.customer')} value={sale.customer_name} />}
+            {sale.customer_phone && <Detail label={t('customers.phone')} value={sale.customer_phone} />}
           </div>
 
           <div>
-            <div className="label">Items</div>
+            <div className="label">{t('sales.items')}</div>
             <div className="divide-y divide-black/5 border-y border-black/5">
               {(sale?.items || []).map((item, i) => (
                 <div key={i} className="flex justify-between gap-3 py-2.5 text-sm">
                   <div className="min-w-0">
                     <div className="truncate">{item.product_name}</div>
-                    <div className="text-xs text-ink/40">
+                    <div className="text-xs text-ink/50">
                       {Number(item.quantity)} × {formatMoney(item.unit_price)}
                     </div>
                   </div>
@@ -382,12 +440,18 @@ function SaleDetailModal({ sale, onClose }: { sale: SaleDetail; onClose: () => v
           <div className="space-y-1 text-sm">
             {Number(sale.discount) > 0 && (
               <>
-                <SummaryRow label="Subtotal" value={formatMoney(sale.subtotal)} />
-                <SummaryRow label="Discount" value={`− ${formatMoney(sale.discount)}`} />
+                <SummaryRow label={t('pos.subtotal')} value={formatMoney(sale.subtotal)} />
+                <SummaryRow label={t('pos.discount')} value={`− ${formatMoney(sale.discount)}`} />
+                {sale.discount_over_limit && (
+                  <p className="flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+                    <AlertTriangle size={12} aria-hidden="true" />
+                    {t('sales.discountOverLimitDetail')}
+                  </p>
+                )}
               </>
             )}
             <div className="flex justify-between font-display font-extrabold text-lg pt-1">
-              <span>Total</span>
+              <span>{t('pos.total')}</span>
               <span className="tabular-nums">{formatMoney(sale.total)}</span>
             </div>
           </div>
@@ -395,7 +459,7 @@ function SaleDetailModal({ sale, onClose }: { sale: SaleDetail; onClose: () => v
 
         <div className="sticky bottom-0 bg-white border-t border-black/5 p-4 pb-safe">
           <button onClick={() => setShowReceipt(true)} className="btn-primary w-full !py-3.5">
-            <ReceiptText size={16} /> View receipt
+            <ReceiptText size={16} /> {t('sales.viewReceipt')}
           </button>
         </div>
       </div>
@@ -406,7 +470,7 @@ function SaleDetailModal({ sale, onClose }: { sale: SaleDetail; onClose: () => v
 function Detail({ label, value }: { label: string; value: string }) {
   return (
     <div>
-      <div className="text-xs text-ink/40">{label}</div>
+      <div className="text-xs text-ink/50">{label}</div>
       <div className="font-semibold">{value}</div>
     </div>
   );

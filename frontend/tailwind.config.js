@@ -76,6 +76,7 @@ export default {
       },
       boxShadow: {
         // Multi-layered ambient diffused shadows
+        xs: '0 1px 2px rgba(23, 22, 20, 0.05)',
         'card-soft': '0 1px 3px rgba(23, 22, 20, 0.02), 0 8px 24px -4px rgba(23, 22, 20, 0.04)',
         'card-hover': '0 4px 6px -1px rgba(23, 22, 20, 0.03), 0 16px 32px -4px rgba(23, 22, 20, 0.06)',
         'float-pill': '0 12px 36px -6px rgba(23, 22, 20, 0.12), 0 2px 8px rgba(23, 22, 20, 0.04)',

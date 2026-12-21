@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Boxes, AlertTriangle, PackageX, History, Plus, Minus, X, Loader2, Search, ArrowDownUp, ScanEye,
+  Wallet, Tag, TrendingUp,
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../../lib/api';
 import { getOfflineProducts, adjustOfflineStock } from '../../lib/offlineData';
@@ -9,7 +10,7 @@ import { formatMoney, formatNumber, formatDateTime } from '../../lib/format';
 import { useToast } from '../../components/ui/Toast';
 import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
 import type { ProductRow } from './Products';
-import { useT } from '../../lib/i18n';
+import { useT, type TranslationKey } from '../../lib/i18n';
 
 interface Movement {
   id: number;
@@ -34,15 +35,21 @@ interface Summary {
   out_of_stock: { id: number; name: string; unit: string; supplier: string | null }[];
 }
 
-const MOVEMENT_META: Record<string, { label: string; tone: string }> = {
-  initial: { label: 'Opening stock', tone: 'bg-ink/[0.06] text-ink/60' },
-  restock: { label: 'Restock', tone: 'bg-royal-100 text-royal-600' },
-  sale: { label: 'Sale', tone: 'bg-royal-100 text-royal-600' },
-  damage: { label: 'Damaged', tone: 'bg-danger/10 text-danger' },
-  loss: { label: 'Lost', tone: 'bg-danger/10 text-danger' },
-  adjustment: { label: 'Adjustment', tone: 'bg-amber-400/15 text-amber-600' },
-  return: { label: 'Return', tone: 'bg-amber-400/15 text-amber-600' },
+const MOVEMENT_META: Record<string, { label: TranslationKey; badge: string }> = {
+  initial: { label: 'inv.type.initial', badge: 'badge badge-neutral' },
+  restock: { label: 'inv.type.restock', badge: 'badge badge-success' },
+  sale: { label: 'inv.type.sale', badge: 'badge badge-info' },
+  damage: { label: 'inv.type.damage', badge: 'badge badge-danger' },
+  loss: { label: 'inv.type.loss', badge: 'badge badge-danger' },
+  adjustment: { label: 'inv.type.adjustment', badge: 'badge badge-warning' },
+  return: { label: 'inv.type.return', badge: 'badge badge-warning' },
 };
+
+/** Alert level of a product; 0 is a real setting (never alert), not "unset". */
+function alertLevel(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && value !== null && value !== '' ? n : 5;
+}
 
 export default function Inventory() {
   const toast = useToast();
@@ -61,6 +68,8 @@ export default function Inventory() {
   const [loading, setLoading] = useState(true);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
   const [adjusting, setAdjusting] = useState<ProductRow | null>(null);
   const [picking, setPicking] = useState(false);
 
@@ -74,8 +83,13 @@ export default function Inventory() {
       ]);
       setSummary(s);
       setProducts(Array.isArray(p) ? p : []);
-    } catch {
-      // Fallback to offline products
+      setOffline(false);
+    } catch (apiErr) {
+      // This device's copy stands in only when the store computer is out of reach.
+      if (!shouldFallBackOffline(apiErr)) {
+        setError((apiErr as any)?.message || t('inv.loadFailed'));
+        return;
+      }
       try {
         const localP = await getOfflineProducts();
         let totalUnits = 0;
@@ -90,14 +104,15 @@ export default function Inventory() {
           costValue += qty * (Number(prod.cost) || 0);
           retailValue += qty * (Number(prod.price) || 0);
 
+          const threshold = alertLevel(prod.low_stock_threshold);
           if (qty <= 0) {
             outOfStock.push({ id: prod.id, name: prod.name, unit: prod.unit, supplier: prod.supplier });
-          } else if (qty <= (prod.low_stock_threshold || 5)) {
+          } else if (qty <= threshold) {
             lowStock.push({
               id: prod.id,
               name: prod.name,
               stock_quantity: String(qty),
-              low_stock_threshold: String(prod.low_stock_threshold || 5),
+              low_stock_threshold: String(threshold),
               unit: prod.unit,
               supplier: prod.supplier,
             });
@@ -114,25 +129,29 @@ export default function Inventory() {
           out_of_stock: outOfStock,
         });
         setProducts(localP as any);
+        setOffline(true);
       } catch (err: any) {
-        setError(err.message || 'Could not load inventory');
+        setError(err?.message || t('inv.loadFailed'));
       }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   const loadHistory = useCallback(async () => {
     setLoadingHistory(true);
+    setHistoryError(null);
     try {
-      const query = typeFilter === 'all' ? '' : `?type=${typeFilter}`;
-      setMovements(await api.get<Movement[]>(`/inventory/movements${query}`));
+      const query = typeFilter === 'all' ? '' : `?type=${encodeURIComponent(typeFilter)}`;
+      const rows = await api.get<Movement[]>(`/inventory/movements${query}`);
+      setMovements(Array.isArray(rows) ? rows : []);
     } catch (err: any) {
-      setError(err.message || 'Could not load stock history');
+      // Shown in the history tab: an empty list would claim nothing ever moved.
+      setHistoryError(err?.message || t('inv.historyFailed'));
     } finally {
       setLoadingHistory(false);
     }
-  }, [typeFilter]);
+  }, [typeFilter, t]);
 
   useEffect(() => {
     load();
@@ -154,8 +173,8 @@ export default function Inventory() {
 
   if (error && !summary) {
     return (
-      <div className="card p-8 text-center max-w-md mx-auto mt-6">
-        <div className="font-semibold mb-1">{t('common.retry')}</div>
+      <div className="card p-8 text-center max-w-md mx-auto mt-6" role="alert">
+        <div className="font-semibold mb-1">{t('inv.loadFailed')}</div>
         <p className="text-sm text-ink/50 mb-4">{error}</p>
         <button onClick={load} className="btn-primary mx-auto">
           {t('common.retry')}
@@ -175,7 +194,12 @@ export default function Inventory() {
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <Link to="/admin/vision" className="btn-secondary !px-3" title={t('nav.visualCounter')}>
+          <Link
+            to="/admin/vision"
+            className="btn-secondary !px-3"
+            title={t('nav.visualCounter')}
+            aria-label={t('nav.visualCounter')}
+          >
             <ScanEye size={15} />
             <span className="hidden sm:inline">{t('nav.visualCounter')}</span>
           </Link>
@@ -185,27 +209,40 @@ export default function Inventory() {
         </div>
       </div>
 
-      {/* Valuation */}
+      {offline && (
+        <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
+          <AlertTriangle size={14} className="shrink-0 text-amber-600" />
+          <span className="flex-1">{t('inv.offlineNotice')}</span>
+          <button onClick={load} className="shrink-0 font-bold underline">
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
+
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
-        <ValueCard label={t('inv.stockAtCost')} value={formatMoney(summary.cost_value)} icon={Boxes} />
-        <ValueCard label={t('inv.stockAtRetail')} value={formatMoney(summary.retail_value)} icon={Boxes} />
-        <ValueCard label={t('inv.potentialMargin')} value={formatMoney(summary.potential_margin)} icon={Boxes} />
+        <ValueCard label={t('inv.stockAtCost')} value={formatMoney(summary.cost_value)} icon={Wallet} />
+        <ValueCard label={t('inv.stockAtRetail')} value={formatMoney(summary.retail_value)} icon={Tag} />
+        <ValueCard label={t('inv.potentialMargin')} value={formatMoney(summary.potential_margin)} icon={TrendingUp} />
         <ValueCard
-          label="Needs attention"
+          label={t('inv.needsAttention')}
           value={String(summary.low_stock.length + summary.out_of_stock.length)}
           icon={AlertTriangle}
           tone="danger"
         />
       </div>
 
-      {/* Tabs */}
-      <div className="flex gap-1 border-b border-black/5 -mx-3 px-3 sm:mx-0 sm:px-0 overflow-x-auto scrollbar-none">
+      <div
+        className="flex gap-1 border-b border-black/5 -mx-3 px-3 sm:mx-0 sm:px-0 overflow-x-auto scrollbar-none"
+        role="tablist"
+      >
         {tabs.map((item) => (
           <button
             key={item.key}
+            role="tab"
+            aria-selected={tab === item.key}
             onClick={() => setTab(item.key)}
             className={`px-3.5 py-2.5 text-sm font-semibold border-b-2 whitespace-nowrap transition ${
-              tab === item.key ? 'border-royal-600 text-royal-600' : 'border-transparent text-ink/50'
+              tab === item.key ? 'border-ink-900 text-ink-900' : 'border-transparent text-ink/50 hover:text-ink/80'
             }`}
           >
             {item.label}
@@ -216,17 +253,17 @@ export default function Inventory() {
       {tab === 'attention' ? (
         <div className="space-y-4">
           <Section
-            title="Out of stock"
+            title={t('inv.outOfStock')}
             icon={<PackageX size={16} className="text-danger" />}
             count={summary.out_of_stock.length}
-            empty="Nothing is out of stock."
+            empty={t('inv.nothingOut')}
           >
             {summary.out_of_stock.map((p) => (
               <AttentionRow
                 key={p.id}
                 name={p.name}
-                detail={p.supplier ? `Supplier: ${p.supplier}` : 'No supplier recorded'}
-                status={<span className="text-danger font-bold text-sm">Out</span>}
+                detail={p.supplier ? t('inv.supplierLabel', { name: p.supplier }) : t('inv.noSupplier')}
+                status={<span className="text-danger font-bold text-sm">{t('products.outShort')}</span>}
                 onAdjust={() => {
                   const full = products.find((x) => x.id === p.id);
                   if (full) setAdjusting(full);
@@ -236,16 +273,16 @@ export default function Inventory() {
           </Section>
 
           <Section
-            title="Running low"
+            title={t('inv.runningLow')}
             icon={<AlertTriangle size={16} className="text-amber-600" />}
             count={summary.low_stock.length}
-            empty="Nothing is running low."
+            empty={t('inv.nothingLow')}
           >
             {summary.low_stock.map((p) => (
               <AttentionRow
                 key={p.id}
                 name={p.name}
-                detail={`Reorder at ${formatNumber(p.low_stock_threshold)} ${p.unit}${
+                detail={`${t('inv.reorderAt', { count: formatNumber(p.low_stock_threshold), unit: p.unit })}${
                   p.supplier ? ` · ${p.supplier}` : ''
                 }`}
                 status={
@@ -265,42 +302,46 @@ export default function Inventory() {
         <div className="space-y-3">
           <div className="flex gap-1.5 overflow-x-auto scrollbar-none -mx-1 px-1 pb-0.5">
             <button onClick={() => setTypeFilter('all')} className={typeFilter === 'all' ? 'chip-on' : 'chip-off'}>
-              All
+              {t('inv.allMovements')}
             </button>
             {Object.entries(MOVEMENT_META).map(([key, meta]) => (
               <button key={key} onClick={() => setTypeFilter(key)} className={typeFilter === key ? 'chip-on' : 'chip-off'}>
-                {meta.label}
+                {t(meta.label)}
               </button>
             ))}
           </div>
 
           {loadingHistory ? (
-            <div className="flex justify-center py-12 text-ink/40">
+            <div className="flex justify-center py-12 text-ink/40" role="status" aria-label={t('common.loading')}>
               <Loader2 size={20} className="animate-spin" />
+            </div>
+          ) : historyError ? (
+            <div className="card p-8 text-center" role="alert">
+              <div className="font-semibold text-sm mb-1">{t('inv.historyFailed')}</div>
+              <p className="text-sm text-ink/50 mb-4">{historyError}</p>
+              <button onClick={loadHistory} className="btn-primary mx-auto">
+                {t('common.retry')}
+              </button>
             </div>
           ) : movements.length === 0 ? (
             <div className="card p-10 text-center flex flex-col items-center gap-2">
               <History size={28} className="text-ink/20" />
-              <div className="font-semibold text-sm">No stock movements yet</div>
-              <p className="text-sm text-ink/40 max-w-xs">
-                Deliveries, sales and corrections all appear here so you can trace how stock changed.
-              </p>
+              <div className="font-semibold text-sm">{t('inv.noMovements')}</div>
+              <p className="text-sm text-ink/50 max-w-xs">{t('inv.noMovementsBody')}</p>
             </div>
           ) : (
             <div className="card divide-y divide-black/5">
               {movements.map((m) => {
-                const meta = MOVEMENT_META[m.type] ?? { label: m.type, tone: 'bg-ink/[0.06] text-ink/60' };
+                const meta = MOVEMENT_META[m.type];
                 const qty = Number(m.quantity);
                 return (
                   <div key={m.id} className="px-3.5 py-3 flex items-start gap-3">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-semibold text-sm truncate">{m.product_name}</span>
-                        <span className={`text-[10px] font-bold uppercase rounded-full px-2 py-0.5 ${meta.tone}`}>
-                          {meta.label}
-                        </span>
+                        <span className={meta ? meta.badge : 'badge badge-neutral'}>{meta ? t(meta.label) : m.type}</span>
                       </div>
-                      <div className="text-xs text-ink/40 mt-0.5">
+                      <div className="text-xs text-ink/50 mt-0.5">
                         {formatDateTime(m.created_at)}
                         {m.created_by_name && ` · ${m.created_by_name}`}
                       </div>
@@ -308,13 +349,13 @@ export default function Inventory() {
                     </div>
                     <div className="text-right shrink-0">
                       <div
-                        className={`font-bold text-sm tabular-nums ${qty >= 0 ? 'text-royal-600' : 'text-danger'}`}
+                        className={`font-bold text-sm tabular-nums ${qty >= 0 ? 'text-success' : 'text-danger'}`}
                       >
                         {qty >= 0 ? '+' : ''}
                         {formatNumber(qty)} {m.unit}
                       </div>
                       {m.balance_after != null && (
-                        <div className="text-[11px] text-ink/40 tabular-nums">
+                        <div className="text-[11px] text-ink/50 tabular-nums">
                           → {formatNumber(m.balance_after)} {m.unit}
                         </div>
                       )}
@@ -343,7 +384,7 @@ export default function Inventory() {
           product={adjusting}
           onClose={() => setAdjusting(null)}
           onDone={(label) => {
-            toast.success(`${label} recorded for ${adjusting.name}`);
+            toast.success(t('inv.adjustmentRecorded', { type: label, name: adjusting.name }));
             setAdjusting(null);
             load();
             if (tab === 'history') loadHistory();
@@ -371,7 +412,7 @@ function ValueCard({
     <div className="card p-3.5 sm:p-4">
       <div
         className={`w-8 h-8 rounded-lg flex items-center justify-center mb-2 ${
-          tone === 'danger' ? 'bg-danger/10 text-danger' : 'bg-royal-100 text-royal-600'
+          tone === 'danger' ? 'bg-danger/10 text-danger' : 'bg-stone-100 text-stone-700'
         }`}
       >
         <Icon size={16} />
@@ -400,10 +441,10 @@ function Section({
       <div className="flex items-center gap-2 px-4 py-3 border-b border-black/5">
         {icon}
         <h2 className="font-display font-bold text-sm">{title}</h2>
-        {count > 0 && <span className="text-xs text-ink/40 tabular-nums">({count})</span>}
+        {count > 0 && <span className="text-xs text-ink/50 tabular-nums">({count})</span>}
       </div>
       {count === 0 ? (
-        <p className="text-sm text-ink/40 px-4 py-8 text-center">{empty}</p>
+        <p className="text-sm text-ink/50 px-4 py-8 text-center">{empty}</p>
       ) : (
         <div className="divide-y divide-black/5">{children}</div>
       )}
@@ -422,14 +463,15 @@ function AttentionRow({
   status: React.ReactNode;
   onAdjust: () => void;
 }) {
+  const t = useT();
   return (
     <div className="flex items-center gap-3 px-3.5 py-3">
       <div className="min-w-0 flex-1">
         <div className="font-semibold text-sm truncate">{name}</div>
-        <div className="text-xs text-ink/40 truncate">{detail}</div>
+        <div className="text-xs text-ink/50 truncate">{detail}</div>
       </div>
       <div className="shrink-0">{status}</div>
-      <button onClick={onAdjust} className="btn-icon shrink-0" aria-label={`Adjust stock for ${name}`}>
+      <button onClick={onAdjust} className="btn-icon shrink-0" aria-label={t('inv.adjustNamed', { name })}>
         <Plus size={16} />
       </button>
     </div>
@@ -445,6 +487,7 @@ function ProductPicker({
   onClose: () => void;
   onPick: (p: ProductRow) => void;
 }) {
+  const t = useT();
   const [query, setQuery] = useState('');
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -460,12 +503,17 @@ function ProductPicker({
   }, [products, query]);
 
   return (
-    <div className="sheet-backdrop">
-      <div className="sheet flex flex-col">
+    <div
+      className="sheet-backdrop"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="sheet flex flex-col" role="dialog" aria-modal="true" aria-labelledby="pick-product-title">
         <div className="sticky top-0 bg-white px-5 pt-4 pb-3 border-b border-black/5 z-10">
           <div className="flex items-center justify-between mb-3">
-            <h2 className="font-display font-bold text-lg">Choose a product</h2>
-            <button onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label="Close">
+            <h2 id="pick-product-title" className="font-display font-bold text-lg">{t('inv.chooseProduct')}</h2>
+            <button onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label={t('common.close')}>
               <X size={20} />
             </button>
           </div>
@@ -474,7 +522,9 @@ function ProductPicker({
             <input
               autoFocus
               className="input pl-9"
-              placeholder="Search products…"
+              type="search"
+              placeholder={t('inv.searchProducts')}
+              aria-label={t('inv.searchProducts')}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -483,7 +533,7 @@ function ProductPicker({
 
         <div className="divide-y divide-black/5">
           {filtered.length === 0 ? (
-            <p className="text-sm text-ink/40 px-5 py-10 text-center">No products match that search.</p>
+            <p className="text-sm text-ink/50 px-5 py-10 text-center">{t('inv.noProductMatch')}</p>
           ) : (
             filtered.map((p) => (
               <button
@@ -493,7 +543,7 @@ function ProductPicker({
               >
                 <div className="min-w-0">
                   <div className="font-semibold text-sm truncate">{p.name}</div>
-                  <div className="text-xs text-ink/40">{p.sku || p.barcode || p.category_name || '—'}</div>
+                  <div className="text-xs text-ink/50">{p.sku || p.barcode || p.category_name || '—'}</div>
                 </div>
                 <div className="text-xs text-ink/50 shrink-0 tabular-nums">
                   {formatNumber(p.stock_quantity)} {p.unit}
@@ -507,12 +557,12 @@ function ProductPicker({
   );
 }
 
-const ADJUST_OPTIONS = [
-  { type: 'restock', label: 'Delivery received', direction: 'in' as const },
-  { type: 'damage', label: 'Damaged', direction: 'out' as const },
-  { type: 'loss', label: 'Lost or stolen', direction: 'out' as const },
-  { type: 'return', label: 'Customer return', direction: 'in' as const },
-  { type: 'adjustment', label: 'Recount correction', direction: 'either' as const },
+const ADJUST_OPTIONS: { type: string; label: TranslationKey; direction: 'in' | 'out' | 'either' }[] = [
+  { type: 'restock', label: 'inv.reason.restock', direction: 'in' },
+  { type: 'damage', label: 'inv.reason.damage', direction: 'out' },
+  { type: 'loss', label: 'inv.reason.loss', direction: 'out' },
+  { type: 'return', label: 'inv.reason.return', direction: 'in' },
+  { type: 'adjustment', label: 'inv.reason.adjustment', direction: 'either' },
 ];
 
 function AdjustModal({
@@ -524,6 +574,7 @@ function AdjustModal({
   onClose: () => void;
   onDone: (label: string) => void;
 }) {
+  const t = useT();
   const [type, setType] = useState('restock');
   const [qty, setQty] = useState('');
   const [note, setNote] = useState('');
@@ -533,11 +584,14 @@ function AdjustModal({
   const option = ADJUST_OPTIONS.find((o) => o.type === type)!;
   const magnitude = Math.abs(Number(qty) || 0);
   const delta = option.direction === 'in' ? magnitude : option.direction === 'out' ? -magnitude : Number(qty) || 0;
-  const resulting = Math.max(0, Number(product.stock_quantity) + delta);
+  const current = Number(product.stock_quantity) || 0;
+  const resulting = Math.max(0, current + delta);
+  // Stock never goes below zero: removing more than is on hand empties it.
+  const removesTooMuch = delta < 0 && current + delta < 0;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!Number(qty)) return;
+    if (saving || !Number(qty)) return;
     setSaving(true);
     setError(null);
     try {
@@ -554,11 +608,11 @@ function AdjustModal({
         );
       } catch (err) {
         if (!shouldFallBackOffline(err)) throw err;
-        await adjustOfflineStock(product.id, delta, `${option.label}: ${note.trim() || 'Manual adjustment'}`);
+        await adjustOfflineStock(product.id, delta, note.trim() ? `${t(option.label)}: ${note.trim()}` : t(option.label));
       }
-      onDone(option.label);
+      onDone(t(option.label));
     } catch (err: any) {
-      setError(err.message || 'Could not record the adjustment');
+      setError(err?.message || t('inv.adjustFailed'));
     } finally {
       setSaving(false);
     }
@@ -566,47 +620,56 @@ function AdjustModal({
 
   return (
     <div className="sheet-backdrop">
-      <form onSubmit={handleSubmit} className="sheet sm:!max-w-sm">
+      <form
+        onSubmit={handleSubmit}
+        className="sheet sm:!max-w-sm"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="adjust-title"
+      >
         <div className="flex items-center justify-between px-5 py-4 border-b border-black/5">
-          <h2 className="font-display font-bold text-lg">Adjust stock</h2>
-          <button type="button" onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label="Close">
+          <h2 id="adjust-title" className="font-display font-bold text-lg">{t('inv.adjustStock')}</h2>
+          <button type="button" onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label={t('common.close')}>
             <X size={20} />
           </button>
         </div>
 
         <div className="p-5 space-y-3.5">
-          {error && <div className="text-sm text-danger bg-danger/10 rounded-xl px-3 py-2.5">{error}</div>}
+          {error && <div role="alert" className="text-sm text-danger bg-danger/10 rounded-xl px-3 py-2.5">{error}</div>}
 
           <div>
             <div className="font-semibold text-sm">{product.name}</div>
             <p className="text-sm text-ink/50">
-              Currently {formatNumber(product.stock_quantity)} {product.unit}.
+              {t('products.currentlyInStock', { count: formatNumber(product.stock_quantity), unit: product.unit })}
             </p>
           </div>
 
-          <div>
-            <label className="label">Reason</label>
-            <div className="grid grid-cols-2 gap-1.5">
+          <fieldset>
+            <legend className="label">{t('inv.reason')}</legend>
+            <div className="grid grid-cols-2 gap-1.5" role="radiogroup">
               {ADJUST_OPTIONS.map((o) => (
                 <button
                   key={o.type}
                   type="button"
+                  role="radio"
+                  aria-checked={type === o.type}
                   onClick={() => setType(o.type)}
-                  className={`rounded-xl py-2.5 px-2 text-xs font-semibold transition active:scale-95 ${
-                    type === o.type ? 'bg-royal-600 text-white' : 'bg-black/5 text-ink/60'
+                  className={`rounded-xl py-2.5 px-2 text-xs font-semibold transition active:scale-95 border ${
+                    type === o.type ? 'bg-stone-900 border-stone-900 text-white' : 'bg-white border-stone-200 text-ink/70'
                   }`}
                 >
-                  {o.label}
+                  {t(o.label)}
                 </button>
               ))}
             </div>
-          </div>
+          </fieldset>
 
           <div>
-            <label className="label">
-              {option.direction === 'either' ? 'Difference (use − to reduce)' : 'Quantity'}
+            <label className="label" htmlFor="adjust-qty">
+              {option.direction === 'either' ? t('inv.difference') : t('inv.quantity')}
             </label>
             <input
+              id="adjust-qty"
               type="number"
               inputMode="decimal"
               autoFocus
@@ -615,20 +678,24 @@ function AdjustModal({
               onChange={(e) => setQty(e.target.value)}
             />
             {Number(qty) !== 0 && qty !== '' && (
-              <p className="text-xs mt-1.5 font-semibold flex items-center gap-1 text-ink/60">
+              <p className={`text-xs mt-1.5 font-semibold flex items-center gap-1 ${removesTooMuch ? 'text-amber-700' : 'text-ink/60'}`}>
                 {delta >= 0 ? <Plus size={12} /> : <Minus size={12} />}
-                New stock: {formatNumber(resulting)} {product.unit}
+                {removesTooMuch
+                  ? t('inv.emptiesStock', { count: formatNumber(current), unit: product.unit })
+                  : t('products.newStock', { count: formatNumber(resulting), unit: product.unit })}
               </p>
             )}
           </div>
 
           <div>
-            <label className="label">Note</label>
+            <label className="label" htmlFor="adjust-note">{t('products.note')}</label>
             <input
+              id="adjust-note"
               className="input"
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="Why is this changing?"
+              placeholder={t('inv.whyChanging')}
+              maxLength={200}
             />
           </div>
         </div>
@@ -636,7 +703,7 @@ function AdjustModal({
         <div className="border-t border-black/5 p-4 pb-safe">
           <button type="submit" disabled={saving || !Number(qty)} className="btn-primary w-full !py-3.5">
             {saving && <Loader2 size={16} className="animate-spin" />}
-            {saving ? 'Saving…' : 'Record adjustment'}
+            {saving ? t('common.saving') : t('inv.recordAdjustment')}
           </button>
         </div>
       </form>

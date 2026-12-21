@@ -87,6 +87,22 @@ export function validatePin(pin: string): { ok: true } | { ok: false; reason: Pi
   return { ok: true };
 }
 
+/** The message key that explains a rejected PIN, in the same words everywhere. */
+export function pinRejectionKey(
+  reason: PinRejection
+): 'adminPin.tooShort' | 'adminPin.tooLong' | 'adminPin.notNumeric' | 'adminPin.tooSimple' {
+  switch (reason) {
+    case 'too-short':
+      return 'adminPin.tooShort';
+    case 'too-long':
+      return 'adminPin.tooLong';
+    case 'not-numeric':
+      return 'adminPin.notNumeric';
+    default:
+      return 'adminPin.tooSimple';
+  }
+}
+
 /** Seconds to wait after `failures` consecutive wrong PINs. 0 = not locked. */
 export function lockoutSecondsFor(failures: number): number {
   if (failures <= FREE_ATTEMPTS) return 0;

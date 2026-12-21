@@ -186,7 +186,7 @@ export default function Copilot() {
       </form>
 
       {error && (
-        <div className="card p-4 text-xs font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 animate-shake">
+        <div className="card p-4 text-xs font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800">
           {error}
         </div>
       )}
@@ -199,7 +199,7 @@ export default function Copilot() {
       )}
 
       {answer && (
-        <div className="card p-5 sm:p-7 space-y-6 animate-scale-in">
+        <div className="card p-5 sm:p-7 space-y-6 animate-pop-in">
           {/* Headline Answer Block */}
           <div className="flex items-start justify-between gap-3.5 pb-4 border-b border-stone-200/60 dark:border-stone-800">
             <div className="flex items-start gap-3.5 min-w-0">

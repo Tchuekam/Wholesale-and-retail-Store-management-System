@@ -608,7 +608,7 @@ export function ReceiptScanner({ embedded = false, onClose, onCommitted }: Recei
                 )}
 
                 {scanning && (
-                  <div className="absolute inset-0 bg-black/70 backdrop-blur-xs flex flex-col items-center justify-center gap-2.5 text-white z-10 p-6 text-center">
+                  <div className="absolute inset-0 bg-black/70 flex flex-col items-center justify-center gap-2.5 text-white z-10 p-6 text-center">
                     <Loader2 size={34} className="animate-spin text-emerald-400" />
                     <div className="text-sm font-bold">{t('receiptScan.analyzing')}</div>
                     <div className="text-xs text-stone-300 max-w-xs">{t('receiptScan.analyzingHint')}</div>

@@ -18,6 +18,7 @@ const crypto = require('crypto');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
 const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
+const { sqlStoreToday } = require('../lib/storeTime');
 
 const router = express.Router();
 
@@ -56,7 +57,7 @@ router.get('/', requireAuth, requireManager, async (req, res) => {
   } else if (status === 'paid') {
     filters.push(`d.status = 'paid'`);
   } else if (status === 'overdue') {
-    filters.push(`d.status IN ('unpaid', 'partial') AND d.due_date IS NOT NULL AND d.due_date < CURRENT_DATE`);
+    filters.push(`d.status IN ('unpaid', 'partial') AND d.due_date IS NOT NULL AND d.due_date < ${sqlStoreToday()}`);
   }
 
   if (q) {
@@ -84,7 +85,7 @@ router.get('/', requireAuth, requireManager, async (req, res) => {
          WHERE ${filters.join(' AND ')}
          ORDER BY
            CASE WHEN d.status IN ('unpaid', 'partial') THEN 0 ELSE 1 END ASC,
-           CASE WHEN d.due_date IS NOT NULL AND d.due_date < CURRENT_DATE AND d.status IN ('unpaid', 'partial') THEN 0 ELSE 1 END ASC,
+           CASE WHEN d.due_date IS NOT NULL AND d.due_date < ${sqlStoreToday()} AND d.status IN ('unpaid', 'partial') THEN 0 ELSE 1 END ASC,
            d.due_date ASC NULLS LAST,
            d.created_at DESC
          LIMIT $${listParams.length}`,
@@ -96,8 +97,8 @@ router.get('/', requireAuth, requireManager, async (req, res) => {
            COUNT(*) FILTER (WHERE due_type = 'payable' AND status IN ('unpaid', 'partial')) AS payable_open_count,
            COALESCE(SUM(balance_due) FILTER (WHERE due_type = 'receivable' AND status IN ('unpaid', 'partial')), 0) AS total_receivable_open,
            COUNT(*) FILTER (WHERE due_type = 'receivable' AND status IN ('unpaid', 'partial')) AS receivable_open_count,
-           COALESCE(SUM(balance_due) FILTER (WHERE status IN ('unpaid', 'partial') AND due_date IS NOT NULL AND due_date < CURRENT_DATE), 0) AS overdue_amount,
-           COUNT(*) FILTER (WHERE status IN ('unpaid', 'partial') AND due_date IS NOT NULL AND due_date < CURRENT_DATE) AS overdue_count
+           COALESCE(SUM(balance_due) FILTER (WHERE status IN ('unpaid', 'partial') AND due_date IS NOT NULL AND due_date < ${sqlStoreToday()}), 0) AS overdue_amount,
+           COUNT(*) FILTER (WHERE status IN ('unpaid', 'partial') AND due_date IS NOT NULL AND due_date < ${sqlStoreToday()}) AS overdue_count
          FROM dues
          WHERE store_id = $1 AND status <> 'cancelled'`,
         [storeId]

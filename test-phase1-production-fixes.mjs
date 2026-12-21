@@ -158,9 +158,12 @@ await test('A11: Offline-mutation pages gate Dexie outbox fallbacks on shouldFal
     const src = readRel(file);
     assert.match(src, /shouldFallBackOffline/, `${file} must gate offline fallback on shouldFallBackOffline`);
   }
+  // When the store computer cannot be reached the screen says so, in the
+  // till's language, with a way to try again; it never shows zero counts.
   const br = readRel('frontend/src/pages/admin/BackupRestore.tsx');
   assert.match(br, /statusError/);
-  assert.match(br, /Hub Unreachable/);
+  assert.match(br, /t\('backup\.statusFailed'\)/);
+  assert.match(br, /role="alert"[\s\S]{0,400}onClick=\{fetchStatus\}/);
   const cc = readRel('frontend/src/pages/admin/ConnectionCenter.tsx');
   assert.match(cc, /subscribeSyncStatus/);
   assert.match(cc, /retryFailedSyncItems/);

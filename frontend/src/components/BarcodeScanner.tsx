@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { X, Camera, CameraOff, Check, Loader2, ScanLine, Zap, ZapOff } from 'lucide-react';
 import { Card, EmptyState } from './ui/Surface';
+import { useT, type TranslationKey } from '../lib/i18n';
 
 /**
  * Camera barcode scanning via the platform's own BarcodeDetector.
@@ -35,7 +36,8 @@ export function BarcodeScanner({
   const lastHit = useRef<{ code: string; at: number }>({ code: '', at: 0 });
 
   const [phase, setPhase] = useState<Phase>('starting');
-  const [message, setMessage] = useState<string | null>(null);
+  const t = useT();
+  const [problem, setProblem] = useState<TranslationKey>('scan.startFailed');
   const [torchOn, setTorchOn] = useState(false);
   const [torchAvailable, setTorchAvailable] = useState(false);
   const [lastCode, setLastCode] = useState<string | null>(null);
@@ -133,8 +135,17 @@ export function BarcodeScanner({
         if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
           setPhase('denied');
         } else {
+          // The browser's own message is English and technical; say what the
+          // cashier can do about it instead.
+          console.warn('Camera start failed', err);
           setPhase('error');
-          setMessage(err?.message || 'Could not start the camera');
+          setProblem(
+            err?.name === 'NotFoundError' || err?.name === 'OverconstrainedError'
+              ? 'scan.noCamera'
+              : err?.name === 'NotReadableError'
+                ? 'scan.cameraBusy'
+                : 'scan.startFailed'
+          );
         }
       }
     }
@@ -217,7 +228,7 @@ export function BarcodeScanner({
 
           <div className="absolute inset-x-0 bottom-0 z-20 pb-safe">
             <div className="px-6 pb-5 flex flex-col items-center gap-3">
-              <p className="text-white/75 text-sm font-medium text-center">Point the camera at the barcode</p>
+              <p className="text-white/75 text-sm font-medium text-center">{t('scan.aim')}</p>
               {lastCode && (
                 <div
                   key={lastCode}
@@ -228,7 +239,7 @@ export function BarcodeScanner({
                   </span>
                   <span className="min-w-0 text-left">
                     <span className="block text-[10px] font-bold uppercase tracking-wide text-ink-500 leading-none">
-                      Last read
+                      {t('scan.lastReadLabel')}
                     </span>
                     <span className="block font-mono text-sm font-semibold text-ink-900 tabular truncate mt-1">
                       {lastCode}
@@ -245,7 +256,7 @@ export function BarcodeScanner({
         <div className="absolute inset-0 z-10 flex items-center justify-center px-8">
           <Card className="px-5 py-4 flex items-center gap-3 animate-pop-in">
             <Loader2 size={20} className="animate-spin text-royal-600 shrink-0" />
-            <span className="text-sm font-semibold text-ink-900">Starting the camera…</span>
+            <span className="text-sm font-semibold text-ink-900">{t('scan.starting')}</span>
           </Card>
         </div>
       )}
@@ -258,23 +269,11 @@ export function BarcodeScanner({
             <Card className="w-full max-w-sm animate-pop-in">
               <EmptyState
                 icon={phase === 'denied' ? CameraOff : Camera}
-                title={
-                  phase === 'denied'
-                    ? 'Camera access blocked'
-                    : phase === 'unavailable'
-                      ? 'Camera scanning not supported'
-                      : 'Camera problem'
-                }
-                body={
-                  phase === 'denied'
-                    ? 'Allow camera access for this site in your browser settings, then try again.'
-                    : phase === 'unavailable'
-                      ? 'This browser cannot scan with the camera. Chrome on Android can. A USB or Bluetooth scanner works here, and you can always search or type the barcode.'
-                      : message || undefined
-                }
+                title={t(phase === 'denied' ? 'scan.deniedTitle' : phase === 'unavailable' ? 'scan.unavailableTitle' : 'scan.errorTitle')}
+                body={t(phase === 'denied' ? 'scan.deniedBody' : phase === 'unavailable' ? 'scan.unavailableBody' : problem)}
                 action={
-                  <button onClick={handleClose} className="btn-primary px-8">
-                    Close
+                  <button type="button" onClick={handleClose} className="btn-primary px-8">
+                    {t('common.close')}
                   </button>
                 }
               />
@@ -287,9 +286,9 @@ export function BarcodeScanner({
         <div className="glass rounded-2xl mt-3 flex items-center gap-3 pl-4 pr-2 py-2">
           <ScanLine
             size={20}
-            className={phase === 'scanning' ? 'text-royal-600 animate-pulse shrink-0' : 'text-ink-300 shrink-0'}
+            className={phase === 'scanning' ? 'text-royal-600 shrink-0' : 'text-ink-300 shrink-0'}
           />
-          <span className="font-display font-bold text-sm text-ink-900 truncate">Scan a barcode</span>
+          <span className="font-display font-bold text-sm text-ink-900 truncate">{t('scan.title')}</span>
           <div className="ml-auto flex items-center gap-1.5 shrink-0">
             {torchAvailable && (
               <button
@@ -300,12 +299,12 @@ export function BarcodeScanner({
                     : 'btn-icon'
                 }
                 aria-pressed={torchOn}
-                aria-label={torchOn ? 'Turn off light' : 'Turn on light'}
+                aria-label={t(torchOn ? 'scan.torchOff' : 'scan.torchOn')}
               >
                 {torchOn ? <Zap size={20} /> : <ZapOff size={20} />}
               </button>
             )}
-            <button onClick={handleClose} className="btn-icon" aria-label="Close scanner">
+            <button type="button" onClick={handleClose} className="btn-icon" aria-label={t('scan.close')}>
               <X size={20} />
             </button>
           </div>

@@ -93,9 +93,11 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 const STORE_KEY = 'auth_store';
 
+// Used until the real store profile is known. The empty name lets every screen
+// fall back to its own wording instead of showing a made-up shop name.
 const DEFAULT_STORE: StoreProfile = {
   id: 1,
-  name: 'Supermarket',
+  name: '',
   address: null,
   phone: null,
   email: null,
@@ -170,10 +172,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const persistStore = useCallback((nextStore: StoreProfile | null) => {
     if (!nextStore) return;
-    localStorage.setItem(STORE_KEY, JSON.stringify(nextStore));
-    setStore(nextStore);
+    const serialized = JSON.stringify(nextStore);
+    localStorage.setItem(STORE_KEY, serialized);
+    // `/auth/me` returns an equal profile almost every time. Keeping the same
+    // object stops every screen and effect that depends on it from re-running.
+    setStore((prev) => (prev && JSON.stringify(prev) === serialized ? prev : nextStore));
     setPairedStore(nextStore);
     setJsonMeta(META.storeProfile, nextStore);
+  }, []);
+
+  /** Same idea for the user: a refreshed but unchanged profile keeps its identity. */
+  const updateUser = useCallback((nextUser: AuthUser) => {
+    const serialized = JSON.stringify(nextUser);
+    setUser((prev) => (prev && JSON.stringify(prev) === serialized ? prev : nextUser));
   }, []);
 
   const persist = useCallback(
@@ -186,11 +197,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       };
       writeSession(session);
       markOnboarded();
-      setUser(nextUser);
+      updateUser(nextUser);
       setEntryScreen('/login');
       persistStore(nextStore);
     },
-    [persistStore]
+    [persistStore, updateUser]
   );
 
   /**
@@ -536,18 +547,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (res.user) {
         const current = readSession();
         if (current) writeSession({ ...current, user: res.user });
-        setUser(res.user);
+        updateUser(res.user);
       }
     } catch {
       // Offline or transient — the cached profile stays valid.
     }
-  }, [persistStore]);
+  }, [persistStore, updateUser]);
+
+  // The session checks below run from listeners registered once. They reach the
+  // current callbacks through this ref: when the effect depended on them, each
+  // check stored a fresh profile, which re-created the callbacks, which re-ran
+  // the effect and started the next check — thousands of /auth/me requests a
+  // minute, each one also restarting sync and the heartbeat.
+  const sessionChecks = useRef({ refreshStore, refreshAccountToken, upgradeOfflineSellerSession });
+  useEffect(() => {
+    sessionChecks.current = { refreshStore, refreshAccountToken, upgradeOfflineSellerSession };
+  }, [refreshStore, refreshAccountToken, upgradeOfflineSellerSession]);
 
   // Verify restored online account sessions against the hub so server-side
   // revocations, deactivations, or role changes take effect immediately, and
   // proactively rotate valid JWTs before they expire mid-shift.
   useEffect(() => {
     const checkActiveSession = () => {
+      const { refreshStore, refreshAccountToken, upgradeOfflineSellerSession } = sessionChecks.current;
       const active = readSession();
       if (!active || active.kind !== 'account') return;
       if (active.offline) {
@@ -567,6 +589,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     };
     const intervalId = setInterval(() => {
+      const { refreshAccountToken, upgradeOfflineSellerSession } = sessionChecks.current;
       const active = readSession();
       if (active?.kind === 'account') {
         if (active.offline && active.user.role === 'seller') {
@@ -584,7 +607,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('online', checkActiveSession);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [refreshStore, refreshAccountToken, upgradeOfflineSellerSession]);
+  }, []);
 
   // Synchronize sign-out and account switching across browser tabs.
   useEffect(() => {

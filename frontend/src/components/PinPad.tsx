@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Delete, ArrowRight, Loader2, Lock } from 'lucide-react';
+import { useT } from '../lib/i18n';
 
 interface PinPadProps {
   onComplete: (pin: string) => void | Promise<void>;
@@ -14,12 +15,13 @@ interface PinPadProps {
 export function PinPad({
   onComplete,
   onCancel,
-  title = 'Enter PIN',
+  title,
   subtitle,
   maxLength = 6,
   loading = false,
   error = null,
 }: PinPadProps) {
+  const t = useT();
   const [pin, setPin] = useState('');
 
   /**
@@ -80,12 +82,12 @@ export function PinPad({
   }, [pin, loading]);
 
   return (
-    <div className="w-full max-w-xs mx-auto flex flex-col items-center select-none animate-scale-in">
+    <div className="w-full max-w-xs mx-auto flex flex-col items-center select-none animate-pop-in">
       <div className="w-12 h-12 rounded-2xl bg-stone-100 dark:bg-stone-800 text-stone-800 dark:text-stone-200 flex items-center justify-center mb-3 shadow-xs">
         <Lock size={20} strokeWidth={2.2} />
       </div>
 
-      <h2 className="section-title text-lg text-center">{title}</h2>
+      <h2 className="section-title text-lg text-center">{title ?? t('pinPad.title')}</h2>
       {subtitle && <p className="meta-label text-center mt-0.5 mb-3">{subtitle}</p>}
 
       {/* PIN Dots display — one per allowed digit, so the pad shows how long a
@@ -107,7 +109,7 @@ export function PinPad({
       </div>
 
       {error && (
-        <p className="text-xs text-center font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/50 border border-rose-200/60 dark:border-rose-800 px-3 py-1.5 rounded-full mb-3 animate-shake">
+        <p className="text-xs text-center font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/50 border border-rose-200/60 dark:border-rose-800 px-3 py-1.5 rounded-full mb-3">
           {error}
         </p>
       )}
@@ -120,7 +122,7 @@ export function PinPad({
             type="button"
             disabled={loading}
             onClick={() => handleDigit(d)}
-            className="h-13 rounded-2xl inset-well !p-0
+            className="h-14 rounded-2xl inset-well !p-0
                        font-display font-bold text-xl text-ink-900 dark:text-ink-50 shadow-xs
                        active:scale-95 active:bg-stone-200 dark:active:bg-stone-800 hover:border-stone-400 transition-all flex items-center justify-center"
           >
@@ -132,16 +134,16 @@ export function PinPad({
           type="button"
           disabled={loading || pin.length === 0}
           onClick={handleClear}
-          className="h-13 rounded-2xl text-[11px] font-bold text-stone-400 hover:text-stone-700 active:scale-95 transition-all flex items-center justify-center"
+          className="h-14 rounded-2xl text-xs font-semibold text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 active:scale-95 transition-all flex items-center justify-center"
         >
-          CLEAR
+          {t('pinPad.clear')}
         </button>
 
         <button
           type="button"
           disabled={loading}
           onClick={() => handleDigit('0')}
-          className="h-13 rounded-2xl inset-well !p-0
+          className="h-14 rounded-2xl inset-well !p-0
                      font-display font-bold text-xl text-ink-900 dark:text-ink-50 shadow-xs
                      active:scale-95 active:bg-stone-200 dark:active:bg-stone-800 hover:border-stone-400 transition-all flex items-center justify-center"
         >
@@ -152,7 +154,8 @@ export function PinPad({
           type="button"
           disabled={loading}
           onClick={handleDelete}
-          className="h-13 rounded-2xl inset-well !p-0
+          aria-label={t('pinPad.deleteDigit')}
+          className="h-14 rounded-2xl inset-well !p-0
                      text-stone-600 dark:text-stone-400 shadow-xs active:scale-95 hover:border-stone-400 transition-all flex items-center justify-center"
         >
           <Delete size={20} />
@@ -167,7 +170,7 @@ export function PinPad({
             disabled={loading}
             className="btn-secondary flex-1"
           >
-            Back
+            {t('common.back')}
           </button>
         )}
         {pin.length >= 4 && (
@@ -178,7 +181,7 @@ export function PinPad({
             className="pill-action flex-1"
           >
             {loading ? <Loader2 size={15} className="animate-spin" /> : <ArrowRight size={15} />}
-            <span>Enter</span>
+            <span>{t('pinPad.submit')}</span>
           </button>
         )}
       </div>

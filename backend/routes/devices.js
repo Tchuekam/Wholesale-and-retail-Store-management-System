@@ -9,7 +9,7 @@ const {
   hashToken,
   timingSafeHexEquals,
 } = require('../middleware/auth');
-const { pairingRateLimiter, pairingStartRateLimiter } = require('../middleware/rateLimit');
+const { pairingRateLimiter, pairingStartRateLimiter, clientIp } = require('../middleware/rateLimit');
 const { getLocalIPv4Addresses } = require('../lib/discovery');
 const { wrapRouter, parsePositiveInt } = require('../middleware/asyncHandler');
 
@@ -394,11 +394,7 @@ router.post('/pairing/complete', pairingRateLimiter, async (req, res) => {
     const deviceToken = jwt.sign(deviceTokenPayload, JWT_SECRET, { algorithm: 'HS256', expiresIn: '365d' });
     const deviceTokenHash = hashToken(deviceToken);
 
-    const forwardedIp = req.headers['x-forwarded-for'];
-    const clientIp =
-      (typeof forwardedIp === 'string' ? forwardedIp.split(',')[0].trim() : null) ||
-      req.socket?.remoteAddress ||
-      null;
+    const pairedFromIp = clientIp(req);
     const finalDeviceName = device_name
       ? String(device_name).trim().slice(0, 80)
       : `Till ${cleanDeviceId.slice(-4)}`;
@@ -415,7 +411,7 @@ router.post('/pairing/complete', pairingRateLimiter, async (req, res) => {
          status = 'active',
          ip_address = EXCLUDED.ip_address,
          last_seen_at = now()`,
-      [cleanDeviceId, candidateSession.store_id, finalDeviceName, finalDeviceType, deviceTokenHash, clientIp]
+      [cleanDeviceId, candidateSession.store_id, finalDeviceName, finalDeviceType, deviceTokenHash, pairedFromIp]
     );
 
     await client.query(
@@ -424,7 +420,7 @@ router.post('/pairing/complete', pairingRateLimiter, async (req, res) => {
       [
         candidateSession.store_id,
         cleanDeviceId,
-        JSON.stringify({ session_id: candidateSession.session_id, device_name: finalDeviceName, ip: clientIp }),
+        JSON.stringify({ session_id: candidateSession.session_id, device_name: finalDeviceName, ip: pairedFromIp }),
       ]
     );
 
@@ -489,7 +485,8 @@ router.get('/staff-list', async (req, res) => {
 
   if (!storeId) return res.json({ staff: [] });
 
-  // The eight preset emergency accounts are deliberately not staff.
+  // Built-in accounts from older releases are not staff, and are retired once
+  // the store has a real owner (lib/presetAccounts.js).
   const { rows } = await pool.query(
     `SELECT id, name, email, role, avatar_url, max_discount_percent,
             (pin_hash IS NOT NULL) AS has_pin,

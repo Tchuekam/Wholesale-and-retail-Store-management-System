@@ -175,6 +175,15 @@
            disabled:bg-stone-100 disabled:text-stone-400;
   }
 
+  /* One chevron on every platform, and long option text ends in an ellipsis
+     instead of running under the arrow. */
+  select.input {
+    @apply appearance-none pr-9 truncate bg-no-repeat;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2378716c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-position: right 0.75rem center;
+    background-size: 1rem 1rem;
+  }
+
   .pill-search {
     @apply w-full rounded-full border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-stone-900 pl-10 pr-4 py-2.5 min-h-[42px]
            text-xs text-ink-900 dark:text-ink-50 placeholder:text-stone-400
@@ -278,6 +287,15 @@
     @apply font-display font-bold text-base sm:text-lg tracking-tight text-ink-900 dark:text-ink-50;
   }
 
+  .page-subtitle {
+    @apply mt-1 text-sm text-stone-500 dark:text-stone-400;
+  }
+
+  /** Loading placeholder shaped like the content it stands in for (ui/Skeleton.tsx). */
+  .skeleton {
+    @apply bg-stone-200/80 dark:bg-stone-800/80 motion-safe:animate-pulse;
+  }
+
   .meta-label {
     @apply text-xs font-medium text-stone-400 dark:text-stone-500 tracking-tight;
   }
@@ -300,4 +318,29 @@
   .scrollbar-none::-webkit-scrollbar {
     display: none;
   }
+}
+
+/*
+ * Printing. lib/print.ts copies one part of the screen (a receipt, the Z report)
+ * into .print-holder outside #root and marks <html> with .print-isolated; only
+ * that copy reaches the paper.
+ */
+.print-holder {
+  display: none;
+}
+
+@media print {
+  html.print-isolated #root {
+    display: none !important;
+  }
+  html.print-isolated .print-holder {
+    display: block;
+  }
+  .print-hide {
+    display: none !important;
+  }
+}
+
+@page {
+  margin: 5mm;
 }

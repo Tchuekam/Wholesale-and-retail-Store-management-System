@@ -23,7 +23,12 @@ The interface runs in English, French, Cameroonian Pidgin, Fe'efe'e and Fulfulde
 device. Cash, MTN Mobile Money, Orange Money, card and "other" are distinct payment methods at the
 till and stay distinct all the way through to the reports.
 
-Default admin after loading the schema: **admin@store.com / admin123** — change it immediately.
+There is no default login. On first launch the hub opens the setup wizard (`/setup`), where the
+owner names the shop and sets their own PIN or password. Databases from earlier releases may still
+hold the built-in demo accounts (`admin@store.com` and the others whose passwords were published);
+the hub disables them at boot as soon as the store has an administrator with a PIN or password, and
+records each one in the audit log. If nobody can sign in, see
+[Recovering admin access](#recovering-admin-access).
 
 ---
 
@@ -58,6 +63,9 @@ Edit `.env`:
 | `JWT_SECRET`   | Generate with `openssl rand -hex 32`. Required.                      |
 | `PORT`         | Defaults to 4000                                                     |
 | `REPORT_TZ`    | The store's IANA timezone, e.g. `Africa/Douala`. Decides what "today" means. |
+| `TRUST_PROXY`  | Which proxy may report client addresses for the rate limits. `loopback` (the production default) when phones reach the hub directly or nginx runs on the same machine; `1` for one proxy on another host (the `Dockerfile` sets this for Railway). |
+| `SUPER_ADMIN_PASSWORD` / `SUPER_ADMIN_KEY` | Enable the platform Command Center (`/command-center`). With neither set it is disabled. |
+| `BACKUP_IMPORT_LIMIT` | Largest backup file a restore accepts. Defaults to `100mb`. |
 
 `REPORT_TZ` matters: without it a shop in Douala sees its trading day roll over at 01:00 local time.
 
@@ -68,6 +76,23 @@ pm2 save
 ```
 
 Check it's up: `curl http://localhost:4000/api/health` → `{"ok":true,...}`
+
+### Recovering admin access
+
+If no administrator can sign in (a forgotten PIN, an owner who left), reset one from the machine
+that runs the hub, or with `railway run` on a cloud deployment. The script uses the same
+`DATABASE_URL` as the server.
+
+```bash
+cd backend
+node scripts/reset-admin-access.js --list
+node scripts/reset-admin-access.js --pin 4821 --email owner@shop.cm
+```
+
+`--password <text>` sets a password instead of a PIN. Without `--email` it resets the store's oldest
+active administrator, and it refuses to guess when the database holds several stores (pass
+`--store <id>`). The account is re-activated, its existing sessions are signed out, and the reset is
+written to the audit log.
 
 ## 3. Frontend (React/Vite)
 
@@ -172,6 +197,10 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        # Append the real client address. Without this nginx forwards whatever
+        # X-Forwarded-For the client sent, and the rate limits key on that.
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
 ```
@@ -358,7 +387,10 @@ disabled account is rejected on its very next sync.
    the same transaction — the shelf count and the screen never disagree.
 3. The in-progress cart is persisted too, so a crash or a backgrounded tab mid-basket loses nothing.
 4. A background loop pushes pending sales every 30s, on reconnect, and whenever the app returns
-   to the foreground. Then it re-pulls the catalog.
+   to the foreground. Then it re-pulls the catalog. The device sends the version of the catalog
+   it holds (`since_version`); when nothing has changed the hub answers `{ unchanged: true }` and
+   the local copy is left alone, so a quiet till costs a few hundred bytes per cycle instead of
+   downloading and rewriting every product. API responses are compressed (gzip/brotli).
 
 ### Why sales are never lost or duplicated
 
@@ -627,16 +659,34 @@ migrated shop opens these screens with its real history already in them. The old
 ### Tests
 
 ```bash
-node backend/test-intelligence.mjs        # 62 checks: forecast, segmentation,
+node backend/test-intelligence.mjs        # 34 checks: forecast, segmentation,
                                           # copilot parsing, procurement lifecycle,
                                           # loyalty guards, cross-store isolation
-node test-auth-onboarding-regression.mjs  # 85 checks: session lifecycle, sign-out,
+node test-auth-onboarding-regression.mjs  # 95 checks: session lifecycle, sign-out,
                                           # guest mode, first launch, seller entry,
                                           # Admin PIN hashing & lockout, protected
                                           # routes, refresh/back, data preservation,
                                           # POS scroll layout at three breakpoints
 node test-null-collection-regression.mjs  # non-JSON API responses never crash a view
+node test-performance-regressions.mjs     # cached number/date formatters (same output),
+                                          # paged POS grid and product lists, no request
+                                          # loop after sign-in
+node test-i18n-regressions.mjs            # shared receipts in the till's language; no
+                                          # hard-coded text on translated screens; Pidgin
+                                          # falls back to English, never French
+node test-ui-integrity.mjs                # every Tailwind class in the UI exists; no emoji
 node test-offline-architecture.mjs        # offline queueing & sync lifecycle
+```
+
+The PostgreSQL suites need `DATABASE_URL` (and run in CI against a Postgres 16 service):
+
+```bash
+cd backend
+node test-security-regressions.mjs   # creates and drops its own database: built-in account
+                                     # retirement, store isolation in setup and guest mode,
+                                     # sync integrity, backups, rate limits, catalog versions
+node test-auth-qr-production-audit.mjs
+node test-v160-live-e2e.mjs
 ```
 
 The auth suite transpiles and executes the real `lib/session.ts`, `lib/adminPin.ts`,
@@ -690,6 +740,8 @@ MAGIDA ships with a multi-stage `Dockerfile` and `railway.json` at the repositor
   - `JWT_SECRET` — strong random 32+ character signing secret
   - `NODE_ENV=production`
   - `REPORT_TZ=Africa/Douala` (optional; defaults to `Africa/Douala`)
+  - `SUPER_ADMIN_PASSWORD` or `SUPER_ADMIN_KEY` (optional; the Command Center stays disabled without one)
+  - `TRUST_PROXY=1` is already set by the `Dockerfile`
 
 #### Deploy via Railway CLI
 ```bash

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  Plus, Pencil, PackagePlus, Search, X, Trash2, Loader2, PackageX, Filter, RotateCcw, FileSpreadsheet, ScanEye, Sparkles,
+  Plus, Pencil, PackagePlus, Search, X, Trash2, Loader2, PackageX, Filter, RotateCcw, FileSpreadsheet, ScanEye, ScanLine, WifiOff,
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../../lib/api';
 import {
@@ -16,10 +16,11 @@ import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { useToast } from '../../components/ui/Toast';
 import { SkeletonCards } from '../../components/ui/Skeleton';
 import { ProductImage } from '../../components/ui/ProductImage';
+import { ShowMoreFooter, useIncrementalList } from '../../components/ui/IncrementalList';
 import { ImageUploader } from '../../components/ImageUploader';
 import { ProductCsvModal } from '../../components/ProductCsvModal';
 import { ProductDigitalizer } from '../../components/ProductDigitalizer';
-import { useT } from '../../lib/i18n';
+import { useT, type Translate } from '../../lib/i18n';
 
 export interface ProductRow {
   id: number;
@@ -54,6 +55,7 @@ export default function Products() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<number | 'all'>('all');
   const [stockFilter, setStockFilter] = useState<StockFilter>('all');
@@ -73,8 +75,14 @@ export default function Products() {
       ]);
       setProducts(Array.isArray(p) ? p : []);
       setCategories(Array.isArray(c) ? c : []);
-    } catch {
-      // Fallback to local Dexie data
+      setOffline(false);
+    } catch (apiErr) {
+      // The device's own copy stands in only when the store computer is out of
+      // reach; a refused or failed request is shown as an error.
+      if (!shouldFallBackOffline(apiErr)) {
+        setError((apiErr as any)?.message || t('products.loadFailed'));
+        return;
+      }
       try {
         const [localP, localC] = await Promise.all([
           getOfflineProducts({ includeInactive: true }),
@@ -82,13 +90,14 @@ export default function Products() {
         ]);
         setProducts(localP as any);
         setCategories(localC);
+        setOffline(true);
       } catch (err: any) {
-        setError(err.message || 'Could not load products');
+        setError(err?.message || t('products.loadFailed'));
       }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     load();
@@ -113,6 +122,13 @@ export default function Products() {
 
   const filtersActive = categoryFilter !== 'all' || stockFilter !== 'all' || showInactive || search.trim() !== '';
 
+  // Both layouts below draw from the same page of rows.
+  const rows = useIncrementalList(
+    filtered,
+    100,
+    `${search.trim().toLowerCase()}|${categoryFilter}|${stockFilter}|${showInactive}`
+  );
+
   async function handleDelete(p: ProductRow) {
     const ok = await confirm({
       title: t('products.removeTitle', { name: p.name }),
@@ -131,7 +147,7 @@ export default function Products() {
       toast.success(t('products.removed', { name: p.name }));
       load();
     } catch (err: any) {
-      toast.error(err.message || 'Could not remove the product');
+      toast.error(err?.message || t('products.removeFailed'));
     }
   }
 
@@ -146,7 +162,7 @@ export default function Products() {
       toast.success(t('products.restored', { name: p.name }));
       load();
     } catch (err: any) {
-      toast.error(err.message || 'Could not restore the product');
+      toast.error(err?.message || t('products.restoreFailed'));
     }
   }
 
@@ -163,17 +179,29 @@ export default function Products() {
           <button
             type="button"
             onClick={() => setDigitizerOpen(true)}
-            className="btn-success !px-3"
+            className="btn-secondary !px-3"
             title={t('digitalizer.title')}
+            aria-label={t('digitalizer.title')}
           >
-            <Sparkles size={15} />
+            <ScanLine size={15} />
             <span className="hidden sm:inline">{t('vision.modeDigitize')}</span>
           </button>
-          <Link to="/admin/vision" className="btn-secondary !px-3" title={t('nav.visualCounter')}>
+          <Link
+            to="/admin/vision"
+            className="btn-secondary !px-3"
+            title={t('nav.visualCounter')}
+            aria-label={t('nav.visualCounter')}
+          >
             <ScanEye size={15} />
             <span className="hidden sm:inline">{t('nav.visualCounter')}</span>
           </Link>
-          <button type="button" onClick={() => setCsvOpen(true)} className="btn-secondary !px-3" title={t('csv.title')}>
+          <button
+            type="button"
+            onClick={() => setCsvOpen(true)}
+            className="btn-secondary !px-3"
+            title={t('csv.title')}
+            aria-label={t('csv.title')}
+          >
             <FileSpreadsheet size={15} />
             <span className="hidden sm:inline">CSV</span>
           </button>
@@ -183,7 +211,16 @@ export default function Products() {
         </div>
       </div>
 
-      {/* Search + filters */}
+      {offline && (
+        <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
+          <WifiOff size={14} className="shrink-0 text-amber-600" />
+          <span className="flex-1">{t('products.offlineNotice')}</span>
+          <button onClick={load} className="shrink-0 font-bold underline">
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
+
       <div className="space-y-2">
         <div className="relative">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-ink/30 pointer-events-none" size={16} />
@@ -197,7 +234,7 @@ export default function Products() {
             <button
               onClick={() => setSearch('')}
               className="absolute right-1 top-1/2 -translate-y-1/2 p-2.5 text-ink/40"
-              aria-label="Clear search"
+              aria-label={t('common.clearSearch')}
             >
               <X size={16} />
             </button>
@@ -245,8 +282,8 @@ export default function Products() {
       {loading ? (
         <SkeletonCards rows={6} />
       ) : error ? (
-        <div className="card p-8 text-center">
-          <div className="font-semibold mb-1">{t('common.retry')}</div>
+        <div className="card p-8 text-center" role="alert">
+          <div className="font-semibold mb-1">{t('products.loadFailed')}</div>
           <p className="text-sm text-ink/50 mb-4">{error}</p>
           <button onClick={load} className="btn-primary mx-auto">
             {t('common.retry')}
@@ -281,9 +318,9 @@ export default function Products() {
         </div>
       ) : (
         <>
-          {/* Phones: cards. A five-column table on a 375px screen is unusable. */}
+          {/* Phones and tablets: cards. A seven-column table does not fit. */}
           <div className="space-y-2 lg:hidden">
-            {filtered.map((p) => (
+            {rows.visible.map((p) => (
               <ProductCard
                 key={p.id}
                 product={p}
@@ -300,17 +337,19 @@ export default function Products() {
             <table className="w-full text-sm">
               <thead>
                 <tr className="text-left text-ink/40 text-xs border-b border-black/5">
-                  <th className="px-4 py-3 font-semibold">Product</th>
-                  <th className="px-4 py-3 font-semibold">Category</th>
-                  <th className="px-4 py-3 font-semibold">Supplier</th>
-                  <th className="px-4 py-3 font-semibold text-right">Cost</th>
-                  <th className="px-4 py-3 font-semibold text-right">Price</th>
-                  <th className="px-4 py-3 font-semibold text-right">Stock</th>
-                  <th className="px-4 py-3 font-semibold text-right">Actions</th>
+                  <th scope="col" className="px-4 py-3 font-semibold">{t('products.colProduct')}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold">{t('products.category')}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold">{t('products.supplier')}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold text-right">{t('products.colCost')}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold text-right">{t('products.colPrice')}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold text-right">{t('products.stock')}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold text-right">
+                    <span className="sr-only">{t('products.colActions')}</span>
+                  </th>
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((p) => (
+                {rows.visible.map((p) => (
                   <tr
                     key={p.id}
                     className={`border-b border-black/5 last:border-0 hover:bg-black/[0.015] ${
@@ -333,29 +372,40 @@ export default function Products() {
                     <td className="px-4 py-3 text-right text-ink/60 tabular-nums">{formatMoney(p.cost)}</td>
                     <td className="px-4 py-3 text-right font-semibold tabular-nums">{formatMoney(p.price)}</td>
                     <td className="px-4 py-3 text-right tabular-nums">
-                      <StockLabel product={p} />
+                      <StockLabel product={p} t={t} />
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center justify-end gap-1.5">
                         {p.active ? (
                           <>
-                            <button onClick={() => setRestocking(p)} className="btn-ghost !p-2 !min-h-0" title="Restock">
+                            <button
+                              onClick={() => setRestocking(p)}
+                              className="btn-ghost !p-2 !min-h-0"
+                              title={t('products.restock')}
+                              aria-label={t('products.restockNamed', { name: p.name })}
+                            >
                               <PackagePlus size={16} />
                             </button>
-                            <button onClick={() => setEditing(p)} className="btn-ghost !p-2 !min-h-0" title="Edit">
+                            <button
+                              onClick={() => setEditing(p)}
+                              className="btn-ghost !p-2 !min-h-0"
+                              title={t('common.edit')}
+                              aria-label={t('products.editNamed', { name: p.name })}
+                            >
                               <Pencil size={16} />
                             </button>
                             <button
                               onClick={() => handleDelete(p)}
                               className="btn-ghost !p-2 !min-h-0 hover:text-danger"
-                              title="Remove"
+                              title={t('common.remove')}
+                              aria-label={t('products.removeNamed', { name: p.name })}
                             >
                               <Trash2 size={16} />
                             </button>
                           </>
                         ) : (
                           <button onClick={() => handleReactivate(p)} className="btn-ghost !py-1.5 !px-2.5 !min-h-0 text-xs">
-                            <RotateCcw size={14} /> Restore
+                            <RotateCcw size={14} /> {t('common.restore')}
                           </button>
                         )}
                       </div>
@@ -365,6 +415,9 @@ export default function Products() {
               </tbody>
             </table>
           </div>
+          {rows.hasMore && (
+            <ShowMoreFooter shown={rows.visible.length} total={rows.total} onShowMore={rows.showMore} endRef={rows.endRef} />
+          )}
         </>
       )}
 
@@ -375,7 +428,7 @@ export default function Products() {
           onClose={() => setEditing(null)}
           onSaved={(name, wasNew) => {
             setEditing(null);
-            toast.success(wasNew ? `${name} added to the catalog` : `${name} updated`);
+            toast.success(wasNew ? t('products.added', { name }) : t('products.updated', { name }));
             load();
           }}
           onCategoryAdded={(c) => setCategories((prev) => (prev.some((x) => x.id === c.id) ? prev : [...prev, c]))}
@@ -387,7 +440,7 @@ export default function Products() {
           product={restocking}
           onClose={() => setRestocking(null)}
           onDone={(qty) => {
-            toast.success(`${formatNumber(qty)} ${restocking.unit} of ${restocking.name} added`);
+            toast.success(t('products.restocked', { count: formatNumber(qty), unit: restocking.unit, name: restocking.name }));
             setRestocking(null);
             load();
           }}
@@ -414,9 +467,9 @@ export default function Products() {
 
 /* -------------------------------------------------------------------------- */
 
-function StockLabel({ product }: { product: ProductRow }) {
+function StockLabel({ product, t }: { product: ProductRow; t: Translate }) {
   const qty = Number(product.stock_quantity);
-  if (qty <= 0) return <span className="text-danger font-bold">Out</span>;
+  if (qty <= 0) return <span className="text-danger font-bold">{t('products.outShort')}</span>;
   if (qty <= Number(product.low_stock_threshold)) {
     return (
       <span className="text-amber-600 font-semibold">
@@ -444,6 +497,7 @@ function ProductCard({
   onDelete: () => void;
   onReactivate: () => void;
 }) {
+  const t = useT();
   return (
     <div className={`card p-3.5 ${product.active ? '' : 'opacity-60'}`}>
       <div className="flex items-start gap-3">
@@ -451,40 +505,40 @@ function ProductCard({
         <div className="min-w-0 flex-1">
           <div className="font-semibold text-sm leading-snug">{product.name}</div>
           <div className="text-xs text-ink/40 mt-0.5 truncate">
-            {[product.category_name, product.sku, product.barcode].filter(Boolean).join(' · ') || 'No category'}
+            {[product.category_name, product.sku, product.barcode].filter(Boolean).join(' · ') || t('products.noCategory')}
           </div>
         </div>
         <div className="text-right shrink-0">
-          <div className="font-display font-bold text-royal-600 tabular-nums">{formatMoney(product.price)}</div>
-          <div className="text-[11px] text-ink/40 tabular-nums">cost {formatMoney(product.cost)}</div>
+          <div className="font-display font-bold text-ink-900 tabular-nums">{formatMoney(product.price)}</div>
+          <div className="text-[11px] text-ink/40 tabular-nums">{t('products.costShort', { amount: formatMoney(product.cost) })}</div>
         </div>
       </div>
 
       <div className="flex items-center justify-between gap-2 mt-3 pt-3 border-t border-black/5">
         <div className="text-sm">
-          <StockLabel product={product} />
-          {!product.active && <span className="ml-2 text-xs text-ink/40">· removed</span>}
+          <StockLabel product={product} t={t} />
+          {!product.active && <span className="ml-2 text-xs text-ink/40">· {t('products.removedTag')}</span>}
         </div>
         <div className="flex items-center gap-1.5">
           {product.active ? (
             <>
-              <button onClick={onRestock} className="btn-icon" aria-label={`Restock ${product.name}`}>
+              <button onClick={onRestock} className="btn-icon" aria-label={t('products.restockNamed', { name: product.name })}>
                 <PackagePlus size={16} />
               </button>
-              <button onClick={onEdit} className="btn-icon" aria-label={`Edit ${product.name}`}>
+              <button onClick={onEdit} className="btn-icon" aria-label={t('products.editNamed', { name: product.name })}>
                 <Pencil size={16} />
               </button>
               <button
                 onClick={onDelete}
                 className="btn-icon text-ink/50 hover:text-danger"
-                aria-label={`Remove ${product.name}`}
+                aria-label={t('products.removeNamed', { name: product.name })}
               >
                 <Trash2 size={16} />
               </button>
             </>
           ) : (
             <button onClick={onReactivate} className="btn-ghost !py-2 !px-3 text-xs">
-              <RotateCcw size={14} /> Restore
+              <RotateCcw size={14} /> {t('common.restore')}
             </button>
           )}
         </div>
@@ -508,6 +562,7 @@ function ProductModal({
   onSaved: (name: string, wasNew: boolean) => void;
   onCategoryAdded: (c: Category) => void;
 }) {
+  const t = useT();
   const [name, setName] = useState(product?.name ?? '');
   const [sku, setSku] = useState(product?.sku ?? '');
   const [barcode, setBarcode] = useState(product?.barcode ?? '');
@@ -537,7 +592,7 @@ function ProductModal({
       setCategoryId(String(c.id));
       setNewCategory('');
     } catch (err: any) {
-      setError(err.message || 'Could not add the category');
+      setError(err?.message || t('products.categoryAddFailed'));
     } finally {
       setAddingCategory(false);
     }
@@ -547,7 +602,12 @@ function ProductModal({
     e.preventDefault();
     setError(null);
     if (!name.trim() || price === '') {
-      setError('Name and selling price are required.');
+      setError(t('products.nameAndPriceRequired'));
+      return;
+    }
+    const numbers = [price, cost || '0', stock || '0', lowStock || '0'].map(Number);
+    if (numbers.some((n) => !Number.isFinite(n) || n < 0)) {
+      setError(t('products.invalidNumbers'));
       return;
     }
     setSaving(true);
@@ -580,7 +640,7 @@ function ProductModal({
 
       onSaved(payload.name, !product);
     } catch (err: any) {
-      setError(err.message || 'Could not save the product');
+      setError(err?.message || t('products.saveFailed'));
     } finally {
       setSaving(false);
     }
@@ -588,43 +648,52 @@ function ProductModal({
 
   return (
     <div className="sheet-backdrop">
-      <form onSubmit={handleSubmit} className="sheet">
+      <form onSubmit={handleSubmit} className="sheet" role="dialog" aria-modal="true" aria-labelledby="product-form-title" noValidate>
         <div className="sticky top-0 bg-white flex items-center justify-between px-5 py-4 border-b border-black/5 z-10">
-          <h2 className="font-display font-bold text-lg">{product ? 'Edit product' : 'Add product'}</h2>
-          <button type="button" onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label="Close">
+          <h2 id="product-form-title" className="font-display font-bold text-lg">
+            {product ? t('products.editProduct') : t('products.addProduct')}
+          </h2>
+          <button type="button" onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label={t('common.close')}>
             <X size={20} />
           </button>
         </div>
 
         <div className="p-5 space-y-3.5">
-          {error && <div className="text-sm text-danger bg-danger/10 rounded-xl px-3 py-2.5">{error}</div>}
+          {error && <div role="alert" className="text-sm text-danger bg-danger/10 rounded-xl px-3 py-2.5">{error}</div>}
 
           <div>
-            <label className="label">Product name</label>
-            <input className="input" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+            <label className="label" htmlFor="product-name">{t('products.name')}</label>
+            <input id="product-name" className="input" value={name} onChange={(e) => setName(e.target.value)} autoFocus maxLength={200} />
           </div>
 
           <div className="grid grid-cols-1 xs:grid-cols-2 gap-3">
             <div>
-              <label className="label">SKU</label>
-              <input className="input" value={sku} onChange={(e) => setSku(e.target.value)} placeholder="Optional" />
+              <label className="label" htmlFor="product-sku">{t('products.sku')}</label>
+              <input
+                id="product-sku"
+                className="input"
+                value={sku}
+                onChange={(e) => setSku(e.target.value)}
+                placeholder={t('common.optional')}
+              />
             </div>
             <div>
-              <label className="label">Barcode</label>
+              <label className="label" htmlFor="product-barcode">{t('products.barcode')}</label>
               <input
+                id="product-barcode"
                 className="input"
                 inputMode="numeric"
                 value={barcode}
                 onChange={(e) => setBarcode(e.target.value)}
-                placeholder="Optional"
+                placeholder={t('common.optional')}
               />
             </div>
           </div>
 
           <div>
-            <label className="label">Category</label>
-            <select className="input" value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
-              <option value="">No category</option>
+            <label className="label" htmlFor="product-category">{t('products.category')}</label>
+            <select id="product-category" className="input" value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
+              <option value="">{t('products.noCategory')}</option>
               {categories.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -634,7 +703,8 @@ function ProductModal({
             <div className="flex gap-2 mt-2">
               <input
                 className="input"
-                placeholder="Or type a new category"
+                placeholder={t('products.newCategory')}
+                aria-label={t('products.newCategory')}
                 value={newCategory}
                 onChange={(e) => setNewCategory(e.target.value)}
                 onKeyDown={(e) => {
@@ -650,27 +720,31 @@ function ProductModal({
                 disabled={!newCategory.trim() || addingCategory}
                 className="btn-ghost shrink-0"
               >
-                {addingCategory ? <Loader2 size={14} className="animate-spin" /> : 'Add'}
+                {addingCategory ? <Loader2 size={14} className="animate-spin" /> : t('common.add')}
               </button>
             </div>
           </div>
 
           <div className="grid grid-cols-1 xs:grid-cols-2 gap-3">
             <div>
-              <label className="label">Selling price</label>
+              <label className="label" htmlFor="product-price">{t('products.sellPrice')}</label>
               <input
+                id="product-price"
                 type="number"
                 inputMode="decimal"
+                min={0}
                 className="input"
                 value={price}
                 onChange={(e) => setPrice(e.target.value)}
               />
             </div>
             <div>
-              <label className="label">Cost price</label>
+              <label className="label" htmlFor="product-cost">{t('products.costPrice')}</label>
               <input
+                id="product-cost"
                 type="number"
                 inputMode="decimal"
+                min={0}
                 className="input"
                 value={cost}
                 onChange={(e) => setCost(e.target.value)}
@@ -678,32 +752,39 @@ function ProductModal({
             </div>
           </div>
           {margin !== null && (
-            <p className="text-xs -mt-1.5 text-ink/50">
-              Margin: <span className={margin < 0 ? 'text-danger font-semibold' : 'font-semibold'}>{margin.toFixed(0)}%</span>{' '}
-              ({formatMoney(Number(price) - Number(cost))} per {unit || 'unit'})
+            <p className={`text-xs -mt-1.5 ${margin < 0 ? 'text-danger font-semibold' : 'text-ink/50'}`}>
+              {t('products.marginNote', {
+                percent: margin.toFixed(0),
+                amount: formatMoney(Number(price) - Number(cost)),
+                unit: unit.trim() || 'pcs',
+              })}
             </p>
           )}
 
           <div className="grid grid-cols-2 xs:grid-cols-3 gap-3">
             <div>
-              <label className="label">Stock</label>
+              <label className="label" htmlFor="product-stock">{t('products.stock')}</label>
               <input
+                id="product-stock"
                 type="number"
                 inputMode="decimal"
+                min={0}
                 className="input"
                 value={stock}
                 onChange={(e) => setStock(e.target.value)}
               />
             </div>
             <div>
-              <label className="label">Unit</label>
-              <input className="input" value={unit} onChange={(e) => setUnit(e.target.value)} placeholder="pcs" />
+              <label className="label" htmlFor="product-unit">{t('products.unit')}</label>
+              <input id="product-unit" className="input" value={unit} onChange={(e) => setUnit(e.target.value)} placeholder="pcs" maxLength={20} />
             </div>
             <div>
-              <label className="label">Low at</label>
+              <label className="label" htmlFor="product-low">{t('products.lowAt')}</label>
               <input
+                id="product-low"
                 type="number"
                 inputMode="decimal"
+                min={0}
                 className="input"
                 value={lowStock}
                 onChange={(e) => setLowStock(e.target.value)}
@@ -711,32 +792,30 @@ function ProductModal({
             </div>
           </div>
           {product && Number(stock) !== Number(product.stock_quantity) && (
-            <p className="text-xs -mt-1.5 text-amber-600">
-              Changing stock here is recorded as a manual adjustment in the inventory history.
-            </p>
+            <p className="text-xs -mt-1.5 text-amber-700">{t('products.stockEditNote')}</p>
           )}
 
           <div>
-            <label className="label">Supplier</label>
+            <label className="label" htmlFor="product-supplier">{t('products.supplier')}</label>
             <input
+              id="product-supplier"
               className="input"
               value={supplier}
               onChange={(e) => setSupplier(e.target.value)}
-              placeholder="Optional"
+              placeholder={t('common.optional')}
             />
           </div>
 
           <ImageUploader
             value={imageUrl}
             onChange={(url) => setImageUrl(url || '')}
-            label="Photo du produit (Fichier local)"
           />
         </div>
 
         <div className="sticky bottom-0 bg-white border-t border-black/5 p-4 pb-safe">
           <button type="submit" disabled={saving} className="btn-primary w-full !py-3.5">
             {saving && <Loader2 size={16} className="animate-spin" />}
-            {saving ? 'Saving…' : 'Save product'}
+            {saving ? t('common.saving') : t('products.saveProduct')}
           </button>
         </div>
       </form>
@@ -753,6 +832,7 @@ function RestockModal({
   onClose: () => void;
   onDone: (quantity: number) => void;
 }) {
+  const t = useT();
   const [qty, setQty] = useState('');
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
@@ -762,7 +842,7 @@ function RestockModal({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!Number(qty)) return;
+    if (!(Number(qty) > 0)) return;
     setSaving(true);
     setError(null);
     try {
@@ -770,11 +850,11 @@ function RestockModal({
         await api.post(`/products/${product.id}/restock`, { quantity: Number(qty), note: note.trim() || undefined });
       } catch (err) {
         if (!shouldFallBackOffline(err)) throw err;
-        await adjustOfflineStock(product.id, Number(qty), note.trim() || 'Restock delivery');
+        await adjustOfflineStock(product.id, Number(qty), note.trim() || t('products.restockDefaultNote'));
       }
       onDone(Number(qty));
     } catch (err: any) {
-      setError(err.message || 'Could not record the delivery');
+      setError(err?.message || t('products.restockFailed'));
     } finally {
       setSaving(false);
     }
@@ -782,53 +862,63 @@ function RestockModal({
 
   return (
     <div className="sheet-backdrop">
-      <form onSubmit={handleSubmit} className="sheet sm:!max-w-sm">
+      <form
+        onSubmit={handleSubmit}
+        className="sheet sm:!max-w-sm"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="restock-title"
+      >
         <div className="flex items-center justify-between px-5 py-4 border-b border-black/5">
-          <h2 className="font-display font-bold text-lg truncate pr-2">Restock</h2>
-          <button type="button" onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label="Close">
+          <h2 id="restock-title" className="font-display font-bold text-lg truncate pr-2">{t('products.restock')}</h2>
+          <button type="button" onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label={t('common.close')}>
             <X size={20} />
           </button>
         </div>
 
         <div className="p-5 space-y-3.5">
-          {error && <div className="text-sm text-danger bg-danger/10 rounded-xl px-3 py-2.5">{error}</div>}
+          {error && <div role="alert" className="text-sm text-danger bg-danger/10 rounded-xl px-3 py-2.5">{error}</div>}
           <div>
             <div className="font-semibold text-sm">{product.name}</div>
             <p className="text-sm text-ink/50">
-              Currently {formatNumber(product.stock_quantity)} {product.unit} in stock.
+              {t('products.currentlyInStock', { count: formatNumber(product.stock_quantity), unit: product.unit })}
             </p>
           </div>
           <div>
-            <label className="label">Quantity received</label>
+            <label className="label" htmlFor="restock-qty">{t('products.quantityReceived')}</label>
             <input
+              id="restock-qty"
               type="number"
               inputMode="decimal"
+              min={0}
               autoFocus
               className="input"
               value={qty}
               onChange={(e) => setQty(e.target.value)}
             />
             {Number(qty) > 0 && (
-              <p className="text-xs text-royal-600 mt-1.5 font-semibold">
-                New stock: {formatNumber(resulting)} {product.unit}
+              <p className="text-xs text-ink-900 mt-1.5 font-semibold">
+                {t('products.newStock', { count: formatNumber(resulting), unit: product.unit })}
               </p>
             )}
           </div>
           <div>
-            <label className="label">Note</label>
+            <label className="label" htmlFor="restock-note">{t('products.note')}</label>
             <input
+              id="restock-note"
               className="input"
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="e.g. supplier delivery"
+              placeholder={t('products.notePlaceholder')}
+              maxLength={200}
             />
           </div>
         </div>
 
         <div className="border-t border-black/5 p-4 pb-safe">
-          <button type="submit" disabled={saving || !Number(qty)} className="btn-primary w-full !py-3.5">
+          <button type="submit" disabled={saving || !(Number(qty) > 0)} className="btn-primary w-full !py-3.5">
             {saving && <Loader2 size={16} className="animate-spin" />}
-            {saving ? 'Saving…' : 'Add stock'}
+            {saving ? t('common.saving') : t('products.addStock')}
           </button>
         </div>
       </form>

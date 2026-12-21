@@ -1,6 +1,14 @@
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
-const { Pool } = require('pg');
+const { Pool, types } = require('pg');
+
+// A DATE column (a due date, a receipt date) is a calendar day with no time
+// zone. Left to the driver it becomes midnight in the server's zone, which
+// reaches the browser as the day before on a hub running on Cameroon time and
+// lands a day early when a backup is restored. Keep it as the YYYY-MM-DD the
+// database holds.
+const PG_DATE_OID = 1082;
+types.setTypeParser(PG_DATE_OID, (value) => value);
 
 const poolMax = Number(process.env.DB_POOL_MAX);
 const idleTimeout = Number(process.env.DB_IDLE_TIMEOUT_MS);

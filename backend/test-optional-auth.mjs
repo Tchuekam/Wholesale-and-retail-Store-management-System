@@ -75,8 +75,12 @@ async function runTests() {
     /test/i.test(process.env.DATABASE_URL || '');
   if (isTestDb) {
     await pool.query('UPDATE stores SET setup_completed = false WHERE id = 1');
+    // Deactivate rather than delete: earlier suites leave stock movements and
+    // sales that reference these admins, so a DELETE fails on the foreign key.
+    // An inactive admin does not count as a claimed owner, which is all this
+    // fixture needs.
     await pool.query(
-      `DELETE FROM users
+      `UPDATE users SET active = false
        WHERE store_id = 1 AND role = 'admin' AND NOT is_preset`
     );
   }
@@ -162,7 +166,7 @@ async function runTests() {
       name: 'Rostand Owner',
       email: `owner_${Date.now()}@boutique.com`,
       // Password left optional / blank
-      pin: '5678',
+      pin: '5826',
     },
     guestHeaders
   );

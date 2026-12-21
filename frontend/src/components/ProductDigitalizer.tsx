@@ -937,7 +937,7 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
 
                 {/* Analyzing overlay */}
                 {capturing && (
-                  <div className="absolute inset-0 bg-black/60 backdrop-blur-xs flex flex-col items-center justify-center gap-2.5 text-white z-10">
+                  <div className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center gap-2.5 text-white z-10">
                     <Loader2 size={32} className="animate-spin text-royal-400" />
                     <div className="text-sm font-semibold">{t('digitalizer.extracting')}</div>
                     <div className="text-[11px] text-stone-300">{t('digitalizer.extractingHint')}</div>

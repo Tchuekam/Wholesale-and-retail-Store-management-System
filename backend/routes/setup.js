@@ -3,7 +3,9 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const pool = require('../db');
 const { verifyAccessToken, signUserToken } = require('../middleware/auth');
-const { ensurePresetAccounts } = require('../lib/presetAccounts');
+const { retirePresetAccounts } = require('../lib/presetAccounts');
+const { isStoreClaimed, GUEST_ADMIN_SQL } = require('../lib/storeClaim');
+const { pinProblem } = require('../lib/pinPolicy');
 const { wrapRouter } = require('../middleware/asyncHandler');
 
 const router = express.Router();
@@ -46,22 +48,7 @@ router.get('/status', async (req, res) => {
       return res.json({ setup_required: false, setup_completed: false, guest_allowed: true, store: null });
     }
 
-    const claimedAdminRes = await pool.query(
-      `SELECT id FROM users
-       WHERE store_id = $1
-         AND role = 'admin'
-         AND active = true
-         AND NOT is_preset
-         AND (
-           lower(email) <> 'admin@store.local'
-           OR name <> 'Administrateur'
-           OR NOT is_passwordless
-           OR pin_hash IS NOT NULL
-         )
-       LIMIT 1`,
-      [store.id]
-    );
-    const isClaimed = Boolean(store.setup_completed === true || claimedAdminRes.rows[0]);
+    const isClaimed = await isStoreClaimed(pool, store);
 
     res.json({
       setup_required: false,
@@ -79,27 +66,65 @@ router.get('/status', async (req, res) => {
   }
 });
 
+function conflict(res, message) {
+  return res.status(409).json({ error: message });
+}
+
 // POST /api/setup/init
+//
+// Configures the Hub's store (the first store) and its owner, and optionally
+// creates staff. Until the store is claimed this is open, because it is how a
+// new shop gets its first administrator. Once it is claimed, only an
+// administrator of that same store may run it again.
+//
+// Every write is scoped to that store. Emails are unique across the whole
+// database, so an upsert keyed on email alone would let this route overwrite an
+// account that belongs to a different store; a conflicting email in another
+// store, or one held by an account this route must not repurpose, is a 409.
 router.post('/init', async (req, res) => {
-  const { store: storeData, owner: ownerData, staff } = req.body;
+  const { store: storeData, owner: ownerData, staff } = req.body || {};
 
   if (!storeData?.name || !String(storeData.name).trim() || !ownerData?.name || !String(ownerData.name).trim()) {
     return res.status(400).json({ error: 'Store name and owner name are required' });
   }
 
-  if (ownerData.pin && !/^\d{4,8}$/.test(String(ownerData.pin).trim())) {
-    return res.status(400).json({ error: 'Owner PIN must be 4 to 8 digits' });
+  if (ownerData.pin && pinProblem(ownerData.pin)) {
+    return res.status(400).json({ error: `Owner PIN: ${pinProblem(ownerData.pin)}` });
+  }
+  if (staff !== undefined && !Array.isArray(staff)) {
+    return res.status(400).json({ error: 'staff must be a list' });
+  }
+  if (Array.isArray(staff) && staff.length > 100) {
+    return res.status(400).json({ error: 'Too many staff members in one request' });
+  }
+
+  const hasPassword = Boolean(ownerData.password && String(ownerData.password).trim().length > 0);
+  if (hasPassword && String(ownerData.password).trim().length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  }
+  const ownerEmail = ownerData.email
+    ? String(ownerData.email).trim().toLowerCase()
+    : `admin@${String(storeData.name).toLowerCase().replace(/[^a-z0-9]/g, '') || 'store'}.local`;
+  // The wizard asks for an "email or username", and sign-in matches either
+  // against this column, so a plain username is accepted as typed.
+  if (ownerEmail.length < 2 || ownerEmail.length > 254 || /\s/.test(ownerEmail)) {
+    return res.status(400).json({ error: 'Please provide a valid owner email or username' });
   }
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    // Security check: If setup has already been completed, only a verified active admin may reconfigure
+    // Serialise concurrent setup runs: two first-run requests racing each other
+    // must not both see an unclaimed store.
+    const existingStore = await client.query(
+      'SELECT id, setup_completed FROM stores ORDER BY id ASC LIMIT 1 FOR UPDATE'
+    );
+    const targetStore = existingStore.rows[0] || null;
+    const wasClaimed = await isStoreClaimed(client, targetStore);
+
     let authenticatedAdmin = null;
-    const statusCheck = await client.query('SELECT setup_completed FROM stores WHERE setup_completed = true');
-    const adminCheck = await client.query("SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = true");
-    if (statusCheck.rows[0] && Number(adminCheck.rows[0].count) > 0) {
+    if (wasClaimed) {
       const authHeader = req.headers.authorization || '';
       const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
       if (!token) {
@@ -115,127 +140,93 @@ router.post('/init', async (req, res) => {
           error: verified.status === 401 ? 'Invalid or expired administrator token' : verified.error,
         });
       }
-      if (verified.user.role !== 'admin') {
+      // An administrator of some other store on a multi-store server is not an
+      // administrator of this one.
+      if (verified.user.role !== 'admin' || Number(verified.user.store_id) !== Number(targetStore.id)) {
         await client.query('ROLLBACK');
-        return res.status(403).json({ error: 'Only administrators can reconfigure store settings.' });
+        return res.status(403).json({ error: 'Only administrators of this store can reconfigure it.' });
       }
       authenticatedAdmin = verified.user;
     }
 
-    // 1. Create or update store
-    let storeId = 1;
-    const existingStore = await client.query('SELECT id FROM stores ORDER BY id ASC LIMIT 1');
-    if (existingStore.rows[0]) {
-      storeId = existingStore.rows[0].id;
+    const storeValues = [
+      String(storeData.name).trim().slice(0, 120),
+      storeData.phone ? String(storeData.phone).trim().slice(0, 40) : null,
+      storeData.address ? String(storeData.address).trim().slice(0, 240) : null,
+      storeData.currency ? String(storeData.currency).trim().slice(0, 10) : 'XAF',
+      storeData.receipt_footer ? String(storeData.receipt_footer).trim().slice(0, 300) : null,
+    ];
+
+    // 1. Create or update the store.
+    let storeId;
+    if (targetStore) {
+      storeId = targetStore.id;
       await client.query(
         `UPDATE stores SET
-           name = $1,
-           phone = $2,
-           address = $3,
-           currency = $4,
-           receipt_footer = $5,
+           name = $1, phone = $2, address = $3, currency = $4, receipt_footer = $5,
            setup_completed = true
          WHERE id = $6`,
-        [
-          String(storeData.name).trim().slice(0, 120),
-          storeData.phone ? String(storeData.phone).trim().slice(0, 40) : null,
-          storeData.address ? String(storeData.address).trim().slice(0, 240) : null,
-          storeData.currency ? String(storeData.currency).trim().slice(0, 10) : 'XAF',
-          storeData.receipt_footer ? String(storeData.receipt_footer).trim().slice(0, 300) : null,
-          storeId,
-        ]
+        [...storeValues, storeId]
       );
     } else {
       const insertedStore = await client.query(
         `INSERT INTO stores (name, phone, address, currency, receipt_footer, setup_completed)
          VALUES ($1, $2, $3, $4, $5, true)
          RETURNING id`,
-        [
-          String(storeData.name).trim().slice(0, 120),
-          storeData.phone ? String(storeData.phone).trim().slice(0, 40) : null,
-          storeData.address ? String(storeData.address).trim().slice(0, 240) : null,
-          storeData.currency ? String(storeData.currency).trim().slice(0, 10) : 'XAF',
-          storeData.receipt_footer ? String(storeData.receipt_footer).trim().slice(0, 300) : null,
-        ]
+        storeValues
       );
       storeId = insertedStore.rows[0].id;
     }
 
-    // 2. Hash owner credentials.
+    // 2. Owner credentials.
     //
-    // Onboarding no longer asks for a password — the Admin PIN replaces it. An
-    // owner who set none previously got a hash of the literal 'admin123', which
-    // meant every new store shipped with a working, guessable owner password
-    // that nobody was told about and nobody could see to change. A passwordless
-    // account now gets a hash of 32 random bytes instead: `password_hash` stays
-    // NOT NULL as the schema requires, and no string a person could type will
-    // ever compare equal to it. Such an owner signs in by PIN.
-    const hasPassword = Boolean(ownerData.password && String(ownerData.password).trim().length > 0);
-    if (hasPassword && String(ownerData.password).trim().length < 6) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'Password must be at least 6 characters' });
-    }
-    const ownerPasswordPlain = hasPassword
-      ? String(ownerData.password).trim()
-      : crypto.randomBytes(32).toString('hex');
+    // Onboarding asks for an Admin PIN, not a password. A passwordless owner gets
+    // a hash of 32 random bytes: `password_hash` stays NOT NULL as the schema
+    // requires, and no string a person could type will ever match it.
+    const ownerPasswordPlain = hasPassword ? String(ownerData.password).trim() : crypto.randomBytes(32).toString('hex');
     const ownerPasswordHash = await bcrypt.hash(ownerPasswordPlain, 10);
     const ownerPinHash = ownerData.pin ? await bcrypt.hash(String(ownerData.pin).trim(), 10) : null;
-    const ownerEmail = ownerData.email
-      ? String(ownerData.email).trim().toLowerCase()
-      : `admin@${storeData.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'store'}.local`;
     const isPasswordless = !hasPassword;
+    const ownerName = String(ownerData.name).trim().slice(0, 120);
 
-    // Restore the built-in emergency accounts.
-    await ensurePresetAccounts(client, storeId);
+    // The owner's email may only name the owner themselves or an admin row of
+    // this store (the guest placeholder, on a first claim).
+    const emailTaken = await client.query('SELECT id, store_id, role FROM users WHERE lower(email) = lower($1)', [
+      ownerEmail,
+    ]);
+    const holder = emailTaken.rows[0];
+    const isSelf = Boolean(holder && authenticatedAdmin && holder.id === authenticatedAdmin.id);
+    if (holder && !isSelf && (Number(holder.store_id) !== Number(storeId) || holder.role !== 'admin')) {
+      await client.query('ROLLBACK');
+      return conflict(res, 'This email is already in use by another account');
+    }
 
-    // Upsert owner user (explicitly setting is_preset = false so the owner is never overwritten on boot)
     let owner = null;
     if (authenticatedAdmin?.id) {
-      const existingAdminRes = await client.query('SELECT id, email, is_preset FROM users WHERE id = $1', [
-        authenticatedAdmin.id,
-      ]);
-      const existingAdmin = existingAdminRes.rows[0];
-      if (existingAdmin && !existingAdmin.is_preset) {
-        if (ownerEmail !== String(existingAdmin.email || '').toLowerCase()) {
-          const emailTaken = await client.query('SELECT id FROM users WHERE lower(email) = lower($1) AND id <> $2', [
-            ownerEmail,
-            existingAdmin.id,
-          ]);
-          if (emailTaken.rows[0]) {
-            await client.query('ROLLBACK');
-            return res.status(409).json({ error: 'This email is already in use by another account' });
-          }
-        }
-        const updatedOwnerRes = await client.query(
-          `UPDATE users SET
-             store_id = $2,
-             name = $3,
-             email = $4,
-             password_hash = CASE WHEN NOT $7::boolean THEN $5 ELSE users.password_hash END,
-             pin_hash = COALESCE($6, users.pin_hash),
-             pin_set_at = CASE WHEN $6::text IS NULL THEN users.pin_set_at ELSE now() END,
-             role = 'admin',
-             max_discount_percent = 100,
-             active = true,
-             is_preset = false,
-             is_passwordless = CASE WHEN NOT $7::boolean THEN false ELSE users.is_passwordless END
-           WHERE id = $1
-           RETURNING *`,
-          [
-            existingAdmin.id,
-            storeId,
-            String(ownerData.name).trim().slice(0, 120),
-            ownerEmail,
-            ownerPasswordHash,
-            ownerPinHash,
-            isPasswordless,
-          ]
-        );
-        owner = updatedOwnerRes.rows[0] || null;
-      }
+      const updatedOwnerRes = await client.query(
+        `UPDATE users SET
+           name = $3,
+           email = $4,
+           password_hash = CASE WHEN NOT $7::boolean THEN $5 ELSE users.password_hash END,
+           pin_hash = COALESCE($6, users.pin_hash),
+           pin_set_at = CASE WHEN $6::text IS NULL THEN users.pin_set_at ELSE now() END,
+           role = 'admin',
+           max_discount_percent = 100,
+           active = true,
+           is_preset = false,
+           is_passwordless = CASE WHEN NOT $7::boolean THEN false ELSE users.is_passwordless END
+         WHERE id = $1 AND store_id = $2
+         RETURNING *`,
+        [authenticatedAdmin.id, storeId, ownerName, ownerEmail, ownerPasswordHash, ownerPinHash, isPasswordless]
+      );
+      owner = updatedOwnerRes.rows[0] || null;
     }
 
     if (!owner) {
+      // First claim of an unclaimed store, or a re-run whose token belonged to a
+      // built-in account. The upsert only ever adopts an admin row of this same
+      // store (the guest placeholder, typically); the check above has already
+      // turned every other conflict into a 409.
       const ownerRes = await client.query(
         `INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, active, is_passwordless, is_preset, pin_set_at)
          VALUES ($1, $2, $3, $4, $5, 'admin', 100, true, $6, false, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END)
@@ -251,63 +242,112 @@ router.post('/init', async (req, res) => {
            active = true,
            is_preset = false,
            is_passwordless = CASE WHEN NOT EXCLUDED.is_passwordless THEN false ELSE users.is_passwordless END
+         WHERE users.store_id = EXCLUDED.store_id AND users.role = 'admin'
          RETURNING *`,
-        [storeId, String(ownerData.name).trim().slice(0, 120), ownerEmail, ownerPasswordHash, ownerPinHash, isPasswordless]
+        [storeId, ownerName, ownerEmail, ownerPasswordHash, ownerPinHash, isPasswordless]
       );
       owner = ownerRes.rows[0];
+      if (!owner) {
+        await client.query('ROLLBACK');
+        return conflict(res, 'This email is already in use by another account');
+      }
     }
 
-    // 3. Create staff members if provided or default presets
-    const defaultPresets = [
-      { name: 'Manager 1', email: 'manager1@store.com', role: 'manager', password: 'manager123', pin: '2221', max_discount_percent: 20 },
-      { name: 'Manager 2', email: 'manager2@store.com', role: 'manager', password: 'manager123', pin: '2222', max_discount_percent: 20 },
-      { name: 'Vendeur 1', email: 'vender1@store.com', role: 'seller', password: 'vender321', pin: '3211', max_discount_percent: 10 },
-      { name: 'Vendeur 2', email: 'vender2@store.com', role: 'seller', password: 'vender321', pin: '3212', max_discount_percent: 10 },
-      { name: 'Vendeur 3', email: 'vender3@store.com', role: 'seller', password: 'vender321', pin: '3213', max_discount_percent: 10 },
-      { name: 'Vendeur 4', email: 'vender4@store.com', role: 'seller', password: 'vender321', pin: '3214', max_discount_percent: 10 },
-      { name: 'Vendeur 5', email: 'vender5@store.com', role: 'seller', password: 'vender321', pin: '3215', max_discount_percent: 10 },
-    ];
+    if (!wasClaimed) {
+      // Claiming the store ends every session that was opened while it was
+      // unclaimed. Guest sessions are minted for anyone who asks, so a guest
+      // token from before setup must not survive as an administrator session
+      // afterwards: rotate the owner's token version (this response carries the
+      // owner a fresh token) and retire any placeholder guest admin left over.
+      const rotated = await client.query(
+        'UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = $1 RETURNING token_version',
+        [owner.id]
+      );
+      owner.token_version = rotated.rows[0].token_version;
+      await client.query(
+        `UPDATE users SET active = false, token_version = COALESCE(token_version, 1) + 1
+         WHERE store_id = $1 AND id <> $2 AND role = 'admin' AND ${GUEST_ADMIN_SQL}`,
+        [storeId, owner.id]
+      );
+    }
 
-    // An omitted `staff` key means "give me the usual accounts" — the historic
-    // behaviour, kept for older clients. An explicit array, empty included, is
-    // taken literally: the redesigned wizard creates the store on step 1 with no
-    // staff yet, and seeding seven preset accounts with shared passwords behind
-    // the owner's back is not what "continue" meant.
-    const staffToCreate = Array.isArray(staff) ? staff : defaultPresets;
-
+    // 3. Staff. Only what the request lists: setup no longer creates accounts the
+    //    owner did not ask for.
+    const staffToCreate = Array.isArray(staff) ? staff : [];
     for (let i = 0; i < staffToCreate.length; i++) {
       const member = staffToCreate[i];
       if (!member?.name || !String(member.name).trim()) continue;
 
       const staffRole = member.role === 'manager' ? 'manager' : 'seller';
-      const staffEmail = member.email
-        ? String(member.email).trim().toLowerCase()
-        : `staff${i + 1}_${Date.now()}_${i}@store.local`;
-
-      // Same reasoning as the owner: a staff member the setup screen never asked
-      // a password for does not get a shared, well-known one.
+      const staffName = String(member.name).trim().slice(0, 120);
       const hasStaffPassword = Boolean(member.password && String(member.password).trim().length > 0);
+      if (hasStaffPassword && String(member.password).trim().length < 6) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: `Password for ${staffName} must be at least 6 characters` });
+      }
       const staffPassword = hasStaffPassword ? String(member.password) : crypto.randomBytes(32).toString('hex');
       const staffPasswordHash = await bcrypt.hash(staffPassword, 10);
       const cleanPin = member.pin ? String(member.pin).trim() : '';
-      const staffPinHash = cleanPin && /^\d{4,8}$/.test(cleanPin) ? await bcrypt.hash(cleanPin, 10) : null;
-      const discount = Math.min(100, Math.max(0, Number(member.max_discount_percent) || (staffRole === 'manager' ? 20 : 10)));
+      if (cleanPin && pinProblem(cleanPin)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: `PIN for ${staffName}: ${pinProblem(cleanPin)}` });
+      }
+      const staffPinHash = cleanPin ? await bcrypt.hash(cleanPin, 10) : null;
+      const discount = Math.min(
+        100,
+        Math.max(0, Number(member.max_discount_percent) || (staffRole === 'manager' ? 20 : 10))
+      );
 
-      await client.query(
+      let staffEmail = member.email ? String(member.email).trim().toLowerCase() : null;
+      if (staffEmail && (staffEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(staffEmail))) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: `Email for ${staffName} is not valid` });
+      }
+      if (!staffEmail) {
+        // The wizard sends cashiers without an email. Running setup again (a
+        // retry after a timeout, or going back a step) must update the cashier
+        // it already created rather than add a second one with the same name.
+        const existing = await client.query(
+          `SELECT email FROM users
+           WHERE store_id = $1 AND role = $2 AND lower(name) = lower($3) AND email LIKE 'staff%@store.local'
+           ORDER BY id ASC LIMIT 1`,
+          [storeId, staffRole, staffName]
+        );
+        staffEmail = existing.rows[0]?.email || `staff_${storeId}_${crypto.randomBytes(6).toString('hex')}@store.local`;
+      }
+
+      const upserted = await client.query(
         `INSERT INTO users (store_id, name, email, password_hash, pin_hash, pin_set_at, role, max_discount_percent, active, is_passwordless, is_preset)
          VALUES ($1, $2, $3, $4, $5, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END, $6, $7, true, $8, false)
          ON CONFLICT (email) DO UPDATE SET
            name = EXCLUDED.name,
-           password_hash = EXCLUDED.password_hash,
+           password_hash = CASE WHEN NOT EXCLUDED.is_passwordless THEN EXCLUDED.password_hash ELSE users.password_hash END,
+           is_passwordless = CASE WHEN NOT EXCLUDED.is_passwordless THEN false ELSE users.is_passwordless END,
            pin_hash = COALESCE(EXCLUDED.pin_hash, users.pin_hash),
            pin_set_at = CASE WHEN EXCLUDED.pin_hash IS NULL THEN users.pin_set_at ELSE now() END,
            role = EXCLUDED.role,
            max_discount_percent = EXCLUDED.max_discount_percent,
            active = true,
-           is_passwordless = EXCLUDED.is_passwordless`,
-        [storeId, String(member.name).trim().slice(0, 120), staffEmail, staffPasswordHash, staffPinHash, staffRole, discount, !hasStaffPassword]
+           is_preset = false,
+           -- A changed credential ends the sessions opened with the old one.
+           token_version = CASE
+             WHEN EXCLUDED.pin_hash IS NOT NULL OR NOT EXCLUDED.is_passwordless
+               THEN COALESCE(users.token_version, 1) + 1
+             ELSE users.token_version
+           END
+         WHERE users.store_id = EXCLUDED.store_id AND users.role <> 'admin'
+         RETURNING id`,
+        [storeId, staffName, staffEmail, staffPasswordHash, staffPinHash, staffRole, discount, !hasStaffPassword]
       );
+      if (!upserted.rows[0]) {
+        await client.query('ROLLBACK');
+        return conflict(res, `The email ${staffEmail} is already in use by another account`);
+      }
     }
+
+    // A store with an owner who can sign in has no use for the built-in
+    // accounts earlier releases shipped with published credentials.
+    await retirePresetAccounts(client, storeId);
 
     await client.query('COMMIT');
 
@@ -327,6 +367,9 @@ router.post('/init', async (req, res) => {
     });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
+    if (err.code === '23505') {
+      return conflict(res, 'This email is already in use by another account');
+    }
     console.error('Setup initialization error:', err);
     res.status(500).json({ error: 'Store setup failed' });
   } finally {

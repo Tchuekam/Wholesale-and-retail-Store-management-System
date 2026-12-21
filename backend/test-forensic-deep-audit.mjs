@@ -23,6 +23,7 @@ dotenv.config({ path: path.resolve(__dirname, '.env') });
 
 const pool = (await import('./db.js')).default;
 const { JWT_SECRET } = await import('./middleware/auth.js');
+const { runMigrations } = await import('./lib/migrate.js');
 const { app } = await import('./server.js');
 
 const PORT = 4058;
@@ -30,7 +31,7 @@ const BASE_URL = `http://127.0.0.1:${PORT}/api`;
 
 function makeToken(user) {
   return jwt.sign(
-    { id: user.id, store_id: user.store_id || 1, role: user.role || 'admin', email: user.email },
+    { id: user.id, store_id: user.store_id, role: user.role || 'admin', email: user.email },
     JWT_SECRET,
     { expiresIn: '1h' }
   );
@@ -81,15 +82,28 @@ async function runTests() {
   console.log('🚀 MAGIDA DEEP FORENSIC HARDENING TEST SUITE');
   console.log('======================================================\n');
 
-  // Verify DB connection
+  // This suite owns its data: its own schema check, store and admin. Test 7
+  // restores a backup over the whole store, so it must never borrow a store
+  // that another suite (or a real shop) is using.
+  if (!(await runMigrations())) throw new Error('Could not prepare the database schema');
+
+  const suffix = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const client = await pool.connect();
   let adminUser;
   let storeId;
   try {
-    const uRes = await client.query("SELECT * FROM users WHERE role = 'admin' AND active = true ORDER BY id DESC LIMIT 1");
-    if (!uRes.rows[0]) throw new Error('No admin user found in DB');
+    const storeRes = await client.query(
+      "INSERT INTO stores (name, currency, setup_completed) VALUES ($1, 'XAF', true) RETURNING id",
+      [`Deep Audit Store ${suffix}`]
+    );
+    storeId = storeRes.rows[0].id;
+    const uRes = await client.query(
+      `INSERT INTO users (store_id, name, email, password_hash, role, max_discount_percent, is_passwordless)
+       VALUES ($1, 'Deep Audit Owner', $2, '!test-fixture', 'admin', 100, true)
+       RETURNING *`,
+      [storeId, `deep-audit-${suffix}@store.test`]
+    );
     adminUser = uRes.rows[0];
-    storeId = adminUser.store_id || 1;
   } finally {
     client.release();
   }
@@ -216,7 +230,7 @@ async function runTests() {
       name: `Temp Seller ${Date.now()}`,
       email: sellerEmail,
       password: 'sellerpassword123',
-      pin: '5555',
+      pin: '5829',
       role: 'seller',
     },
   });

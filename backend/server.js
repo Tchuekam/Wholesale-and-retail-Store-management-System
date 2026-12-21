@@ -3,10 +3,12 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 const fs = require('fs');
 const express = require('express');
 const cors = require('cors');
+const compression = require('compression');
 
 const { runMigrations } = require('./lib/migrate');
 const { startHubDiscovery, stopHubDiscovery, getHubInfo, getLocalIPv4Addresses } = require('./lib/discovery');
 const { assertProductionSecrets } = require('./middleware/auth');
+const { resolveTrustProxy } = require('./lib/trustProxy');
 
 const authRoutes = require('./routes/auth');
 const productRoutes = require('./routes/products');
@@ -32,16 +34,13 @@ const { getCommitSha, getAppVersion, getVersionCode, BUILD_TIME } = require('./l
 const app = express();
 app.disable('x-powered-by');
 
-// Respect reverse proxy headers (nginx / Cloudflare / Docker ingress) when configured
-const rawTrustProxy = process.env.TRUST_PROXY;
-if (rawTrustProxy !== undefined && rawTrustProxy !== '') {
-  if (rawTrustProxy === 'false' || rawTrustProxy === '0') app.set('trust proxy', false);
-  else if (rawTrustProxy === 'true') app.set('trust proxy', true);
-  else if (/^\d+$/.test(rawTrustProxy)) app.set('trust proxy', Number(rawTrustProxy));
-  else app.set('trust proxy', rawTrustProxy);
-} else if (process.env.NODE_ENV === 'production') {
-  app.set('trust proxy', 1);
-}
+// Which reverse proxy may report the client's address (see lib/trustProxy.js)
+app.set('trust proxy', resolveTrustProxy());
+
+// Compress text responses: the app bundle on a phone's first visit, and API
+// JSON such as the catalog sync, which grows with the product list. Nothing
+// here streams, and already-compressed downloads (APKs, images) are skipped.
+app.use(compression());
 
 // Standard HTTP security headers (compatible with LAN POS, PWA, and Capacitor WebViews)
 app.use((req, res, next) => {
@@ -105,6 +104,11 @@ app.use((req, res, next) => {
 });
 
 // A till that has been offline all day can push a large backlog in one go.
+// A full backup of a busy store is larger than any ordinary request, and a
+// restore that fails with 413 is a backup that cannot be used. Only the
+// admin-only restore endpoint gets the larger allowance; this parser runs first
+// and the general one below then skips the already-parsed body.
+app.use('/api/backup/import', express.json({ limit: process.env.BACKUP_IMPORT_LIMIT || '100mb' }));
 app.use(express.json({ limit: '20mb' }));
 
 app.get('/api/health', async (req, res) => {

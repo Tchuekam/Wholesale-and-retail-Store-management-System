@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   Search, Plus, Minus, Trash2, ShoppingCart, X, PackageX, ScanLine,
-  Percent, CircleAlert, Loader2, Camera, Pencil, ArrowUp, ArrowDown, ChevronRight, Check, FileText, QrCode, Sparkles,
+  Percent, CircleAlert, Loader2, Camera, Pencil, ArrowUp, ArrowDown, ChevronRight, Check, FileText, QrCode, PackagePlus,
 } from 'lucide-react';
 import {
   db, getJsonMeta, setJsonMeta, getDeviceId, nextReceiptNumber, nextProformaNumber, META,
@@ -15,7 +15,8 @@ import { runSync, refreshPendingCount } from '../../lib/sync';
 import { ReceiptModal } from '../../components/Receipt';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { SkeletonTiles } from '../../components/ui/Skeleton';
-import { ProductImage } from '../../components/ui/ProductImage';
+import { ProductTile } from './ProductTile';
+import { ShowMoreFooter, useIncrementalList } from '../../components/ui/IncrementalList';
 import { EmptyState } from '../../components/ui/Surface';
 import { BarcodeScanner, scannerSupported } from '../../components/BarcodeScanner';
 import { ProductDigitalizer } from '../../components/ProductDigitalizer';
@@ -60,6 +61,8 @@ const PAYMENT_ORDER: PaymentMethod[] = ['cash', 'momo', 'om', 'card', 'other'];
  * this keeps the queued sale, the printed receipt and the sync payload the same
  * size the database will store, so nothing is silently truncated after the fact.
  */
+/** Tiles drawn per page of the product grid; more are added as the seller scrolls. */
+const GRID_PAGE_SIZE = 60;
 const CUSTOMER_NAME_MAX = 60;
 const CUSTOMER_PHONE_MAX = 25;
 
@@ -237,19 +240,38 @@ export default function POS() {
     }
   }, [cartRestored, list, flash, t]);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return (list || []).filter((p) => {
-      if (!p || !p.active) return false;
-      if (activeCategory !== 'all' && p.category_id !== activeCategory) return false;
-      if (!q) return true;
-      return (
-        (p.name || '').toLowerCase().includes(q) ||
-        (p.sku ?? '').toLowerCase().includes(q) ||
-        (p.barcode ?? '').toLowerCase().includes(q)
-      );
-    });
-  }, [list, search, activeCategory]);
+  // Lower-cased once per catalog change rather than three times per product on
+  // every keystroke. Fields are joined with a newline, which a search box can
+  // never contain, so a query still has to fall inside a single field.
+  const searchable = useMemo(
+    () =>
+      (list || [])
+        .filter((p) => p && p.active)
+        .map((p) => ({ product: p, text: `${p.name || ''}\n${p.sku ?? ''}\n${p.barcode ?? ''}`.toLowerCase() })),
+    [list]
+  );
+
+  const matchingProducts = useCallback(
+    (query: string, limit = Infinity) => {
+      const q = query.trim().toLowerCase();
+      const out: Product[] = [];
+      for (const entry of searchable) {
+        if (activeCategory !== 'all' && entry.product.category_id !== activeCategory) continue;
+        if (q && !entry.text.includes(q)) continue;
+        out.push(entry.product);
+        if (out.length >= limit) break;
+      }
+      return out;
+    },
+    [searchable, activeCategory]
+  );
+
+  // Typing stays responsive on slow phones: the grid catches up with the query
+  // in the background instead of blocking each keystroke.
+  const deferredSearch = useDeferredValue(search);
+  const filtered = useMemo(() => matchingProducts(deferredSearch), [matchingProducts, deferredSearch]);
+
+  const grid = useIncrementalList(filtered, GRID_PAGE_SIZE, `${deferredSearch.trim().toLowerCase()}|${activeCategory}`);
 
   const subtotal = (cart || []).reduce((s, l) => s + (l ? l.unit_price * l.quantity : 0), 0);
   const itemCount = (cart || []).reduce((s, l) => s + (l ? l.quantity : 0), 0);
@@ -269,7 +291,7 @@ export default function POS() {
   const change = Math.max(0, paid - total);
   const shortPaid = payment === 'cash' && amountPaid !== '' && Number(amountPaid) < total;
 
-  function addToCart(p: Product) {
+  const addToCart = useCallback((p: Product) => {
     if (!p) return;
     if (p.stock_quantity <= 0) {
       flash(t('pos.outOfStockToast', { name: p.name }));
@@ -303,7 +325,14 @@ export default function POS() {
         },
       ];
     });
-  }
+  }, [flash, t]);
+
+  // Units per product in the cart, for the tile badges.
+  const cartQuantities = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const line of cart || []) if (line) map.set(line.product_id, line.quantity);
+    return map;
+  }, [cart]);
 
   function changeQty(productId: number, delta: number) {
     setCart((prev) =>
@@ -413,12 +442,16 @@ export default function POS() {
       setSearch('');
       return;
     }
-    if (filtered.length === 1) {
-      addToCart(filtered[0]);
+    // The grid can lag a keystroke behind a fast scanner, so match on the query
+    // exactly as typed.
+    const textMatches = matchingProducts(q, 2);
+    if (textMatches.length === 1) {
+      addToCart(textMatches[0]);
       setSearch('');
       return;
     }
-    flash(t('pos.noProductMatches', { query: search.trim() }));
+    // Several matches is not "no match": the grid is showing them.
+    flash(t(textMatches.length === 0 ? 'pos.noProductMatches' : 'pos.severalProductsMatch', { query: search.trim() }));
   }
 
   /**
@@ -439,9 +472,7 @@ export default function POS() {
       }
       return true; // keep the camera running for the next item
     },
-    // addToCart only reads state through the setState updater, so it is stable enough here.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [list, flash, t]
+    [list, flash, t, addToCart]
   );
 
   /**
@@ -629,7 +660,7 @@ export default function POS() {
           <button
             onClick={() => setCartOpen(false)}
             className="md:hidden w-11 h-11 -mr-2 rounded-xl flex items-center justify-center text-ink-400 active:scale-95"
-            aria-label="Close cart"
+            aria-label={t('pos.closeCart')}
           >
             <X size={20} />
           </button>
@@ -678,7 +709,7 @@ export default function POS() {
                         onClick={() => removeLine(l.product_id)}
                         className="shrink-0 w-11 h-11 -mr-2 -mt-1.5 rounded-xl flex items-center justify-center
                                    text-ink-300 transition active:scale-95 hover:text-danger hover:bg-danger-soft"
-                        aria-label={`Remove ${l.product_name}`}
+                        aria-label={t('pos.removeLine', { name: l.product_name })}
                       >
                         <Trash2 size={16} />
                       </button>
@@ -701,7 +732,7 @@ export default function POS() {
                               if (e.key === 'Escape') setPriceEdit(null);
                             }}
                             className="input flex-1 min-w-0 tabular-nums font-semibold"
-                            aria-label={`Unit price for ${l.product_name}`}
+                            aria-label={t('pos.unitPriceFor', { name: l.product_name })}
                           />
                           <button onClick={() => commitPrice(l)} className="btn-primary shrink-0">
                             <Check size={16} /> {t('common.done')}
@@ -709,11 +740,11 @@ export default function POS() {
                         </div>
                         <div className="mt-2 flex items-center justify-between gap-2">
                           <span className="text-[11px] font-medium text-ink-500 tabular-nums">
-                            Minimum {formatMoney(l.min_price)}
+                            {t('pos.minimumPrice', { price: formatMoney(l.min_price) })}
                           </span>
                           {overridden && (
                             <button onClick={() => resetPrice(l)} className="link-action tabular-nums">
-                              Reset {formatMoney(l.list_price)}
+                              {t('pos.resetPrice', { price: formatMoney(l.list_price) })}
                             </button>
                           )}
                         </div>
@@ -721,7 +752,7 @@ export default function POS() {
                           <div className="mt-1.5 flex items-start gap-1.5 text-[11px] font-semibold text-danger">
                             <CircleAlert size={14} className="shrink-0 mt-px" />
                             <span className="tabular-nums">
-                              Below the minimum — set to {formatMoney(l.min_price)}
+                              {t('pos.belowMinimum', { price: formatMoney(l.min_price) })}
                             </span>
                           </div>
                         )}
@@ -734,7 +765,7 @@ export default function POS() {
                           onClick={() => changeQty(l.product_id, -1)}
                           className="w-11 h-11 rounded-xl border border-royal-100 bg-white text-ink-700
                                      flex items-center justify-center transition active:scale-95 hover:border-royal-200"
-                          aria-label="Decrease quantity"
+                          aria-label={t('pos.decreaseQuantity', { name: l.product_name })}
                         >
                           <Minus size={16} />
                         </button>
@@ -745,7 +776,7 @@ export default function POS() {
                           onChange={(e) => setQty(l.product_id, e.target.value)}
                           className="w-14 h-11 text-center text-base sm:text-sm font-bold tabular-nums text-ink-900
                                      rounded-xl border border-royal-100 outline-none transition focus:border-royal-400"
-                          aria-label={`Quantity of ${l.product_name}`}
+                          aria-label={t('pos.quantityOf', { name: l.product_name })}
                         />
                         <button
                           onClick={() => changeQty(l.product_id, 1)}
@@ -753,7 +784,7 @@ export default function POS() {
                           className="w-11 h-11 rounded-xl border border-royal-100 bg-white text-ink-700
                                      flex items-center justify-center transition active:scale-95 hover:border-royal-200
                                      disabled:opacity-30 disabled:pointer-events-none"
-                          aria-label="Increase quantity"
+                          aria-label={t('pos.increaseQuantity', { name: l.product_name })}
                         >
                           <Plus size={16} />
                         </button>
@@ -893,8 +924,8 @@ export default function POS() {
               </div>
 
               {(payment === 'momo' || payment === 'om') && (
-                <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200 space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                <div className="inset-well !p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-medium text-stone-700 dark:text-stone-300">
                     <span>{payment === 'momo' ? 'MTN Mobile Money' : 'Orange Money'}</span>
                     <button
                       type="button"
@@ -903,7 +934,7 @@ export default function POS() {
                                  min-h-[44px] px-1 -my-1.5"
                     >
                       <QrCode size={14} className="shrink-0" />
-                      Scanner QR / USSD
+                      {t('pos.showPaymentQr')}
                     </button>
                   </div>
                 </div>
@@ -992,7 +1023,7 @@ export default function POS() {
                   }}
                   className="absolute right-0.5 top-1/2 -translate-y-1/2 w-11 h-11 rounded-xl
                              flex items-center justify-center text-ink-400 active:scale-95"
-                  aria-label="Clear search"
+                  aria-label={t('pos.clearSearch')}
                 >
                   <X size={16} />
                 </button>
@@ -1016,7 +1047,7 @@ export default function POS() {
               title={t('digitalizer.posQuickBtn')}
               aria-label={t('digitalizer.posQuickBtn')}
             >
-              <Sparkles size={19} />
+              <PackagePlus size={19} />
             </button>
           </div>
 
@@ -1068,61 +1099,16 @@ export default function POS() {
             /* The column count steps DOWN at md because that is where the cart
                docks and takes 380px out of the row. Counting viewport pixels
                instead gave a tablet 106px tiles while a phone got 170px. */
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2.5 sm:gap-3">
-              {(filtered || []).map((p) => {
-                const inCart = (cart || []).find((l) => l && l.product_id === p.id);
-                const outOfStock = p.stock_quantity <= 0;
-                const lowStock = !outOfStock && p.stock_quantity <= p.low_stock_threshold;
-                return (
-                  <button
-                    key={p.id}
-                    onClick={() => addToCart(p)}
-                    disabled={outOfStock}
-                    className={`card p-2 text-left flex flex-col transition disabled:pointer-events-none
-                      ${outOfStock ? 'opacity-55' : 'card-hover active:scale-[0.97]'}
-                      ${inCart ? 'ring-2 ring-royal-500 border-royal-300' : ''}`}
-                  >
-                    <div className="relative">
-                      <ProductImage
-                        name={p.name}
-                        src={p.image_url}
-                        rounded="rounded-xl"
-                        className={`w-full h-20 sm:h-24 text-lg ${outOfStock ? 'grayscale' : ''}`}
-                      />
-                      {lowStock && <span className="badge-warning absolute top-1.5 left-1.5">{t('pos.low')}</span>}
-                      {inCart && (
-                        <span
-                          className="absolute -bottom-1 -right-1 min-w-[24px] h-6 px-1.5 rounded-full
-                                     bg-royal-600 text-white text-xs font-bold tabular-nums
-                                     flex items-center justify-center shadow-royal-glow animate-pop-in"
-                        >
-                          {inCart.quantity}
-                        </span>
-                      )}
-                    </div>
-                    <div className="px-1 pt-2 flex flex-col flex-1">
-                      <div className="text-[13px] font-semibold leading-snug text-ink-900 line-clamp-2">{p.name}</div>
-                      <div className="mt-auto pt-1.5 font-display font-bold text-[15px] leading-tight tabular-nums text-ink-900">
-                        {formatMoney(p.price)}
-                      </div>
-                      <div className="mt-1">
-                        {outOfStock ? (
-                          <span className="badge-danger">{t('pos.outOfStock')}</span>
-                        ) : (
-                          <span
-                            className={`text-[11px] tabular-nums ${
-                              lowStock ? 'text-warning font-semibold' : 'text-ink-400'
-                            }`}
-                          >
-                            {t('pos.left', { count: p.stock_quantity, unit: p.unit })}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2.5 sm:gap-3">
+                {grid.visible.map((p) => (
+                  <ProductTile key={p.id} product={p} quantityInCart={cartQuantities.get(p.id) ?? 0} onAdd={addToCart} />
+                ))}
+              </div>
+              {grid.hasMore && (
+                <ShowMoreFooter shown={grid.visible.length} total={grid.total} onShowMore={grid.showMore} endRef={grid.endRef} />
+              )}
+            </>
           )}
         </div>
       </div>

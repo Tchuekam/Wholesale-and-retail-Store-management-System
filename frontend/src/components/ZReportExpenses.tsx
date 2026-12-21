@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Printer,
   Plus,
@@ -18,6 +18,7 @@ import { useAuth } from '../lib/auth';
 import { useToast } from './ui/Toast';
 import { useT } from '../lib/i18n';
 import { downloadCsv } from '../lib/offlinePredictions';
+import { printElement } from '../lib/print';
 
 interface ExpenseRow {
   id: number | string;
@@ -55,6 +56,7 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
   const t = useT();
   const toast = useToast();
   const { user, store } = useAuth();
+  const reportRef = useRef<HTMLDivElement>(null);
   const [todayData, setTodayData] = useState<DashboardZData | null>(null);
   const [expenses, setExpenses] = useState<ExpenseRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -179,7 +181,7 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
       await load();
       onExpensesChanged?.();
     } catch (err: any) {
-      toast.error(err?.message || 'Could not save expense');
+      toast.error(err?.message || t('zreport.saveFailed'));
     } finally {
       setSaving(false);
     }
@@ -196,7 +198,7 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
       await load();
       onExpensesChanged?.();
     } catch (err: any) {
-      toast.error(err?.message || 'Could not remove expense');
+      toast.error(err?.message || t('zreport.removeFailed'));
     }
   }
 
@@ -204,20 +206,21 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
     if (!todayData) return;
     downloadCsv(
       `magida-z-report-${todayIso}.csv`,
-      ['Metric', 'Value'],
+      // Export only (nothing reads this file back), so it follows the till's language.
+      [t('zreport.csvMetric'), t('zreport.csvValue')],
       [
-        ['Store', store?.name || 'MAGIDA'],
-        ['Date', todayIso],
-        ['Transactions', todayData.today_sales_count],
-        ['Units Sold', todayData.today_units_sold],
-        ['Gross Revenue', todayData.today_revenue],
-        ['Discounts', todayData.today_discount],
-        ['Cash Sales', cashSalesToday],
-        ['Opening Cash Float', Number(openingFloat) || 0],
-        ['Expenses Today', totalExpensesToday],
-        ['Expected Cash in Drawer', expectedCashInDrawer],
-        ['Counted Cash', hasCountedCash ? Number(countedCash) : ''],
-        ['Cash Variance', hasCountedCash ? cashVariance : ''],
+        [t('zreport.csvStore'), store?.name || 'MAGIDA'],
+        [t('receipt.date'), todayIso],
+        [t('mySales.transactions'), todayData.today_sales_count],
+        [t('zreport.csvUnitsSold'), todayData.today_units_sold],
+        [t('zreport.totalSales'), todayData.today_revenue],
+        [t('zreport.csvDiscounts'), todayData.today_discount],
+        [t('zreport.cashSales'), cashSalesToday],
+        [t('zreport.openingFloat'), Number(openingFloat) || 0],
+        [t('zreport.expensesToday'), totalExpensesToday],
+        [t('zreport.expectedDrawer'), expectedCashInDrawer],
+        [t('zreport.countedCash'), hasCountedCash ? Number(countedCash) : ''],
+        [t('zreport.variance'), hasCountedCash ? cashVariance : ''],
       ]
     );
   }
@@ -225,7 +228,7 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
   return (
     <div className="space-y-4 animate-fade-in">
       {/* Daily Z-Report & Cash Reconciliation */}
-      <div className="card p-4 sm:p-5 space-y-4">
+      <div ref={reportRef} className="card p-4 sm:p-5 space-y-4">
         <div className="flex items-start justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-2xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 flex items-center justify-center">
@@ -240,9 +243,9 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
           </div>
           <div className="flex items-center gap-2 print:hidden">
             <button onClick={handleExportZReport} className="btn-secondary !py-2 !min-h-[36px] !px-3 text-xs">
-              <Download size={14} /> CSV
+              <Download size={14} /> {t('zreport.exportCsv')}
             </button>
-            <button onClick={() => window.print()} className="btn-primary !py-2 !min-h-[36px] !px-3.5 text-xs">
+            <button onClick={() => printElement(reportRef.current)} className="btn-primary !py-2 !min-h-[36px] !px-3.5 text-xs">
               <Printer size={14} /> {t('zreport.print')}
             </button>
           </div>
@@ -260,7 +263,7 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
                 <div className="font-display font-bold text-base sm:text-lg tabular-nums mt-0.5">
                   {formatMoney(todayData?.today_revenue || 0)}
                 </div>
-                <div className="text-[10px] text-stone-400">{todayData?.today_sales_count || 0} tx</div>
+                <div className="text-[10px] text-stone-400">{t('zreport.salesCount', { count: todayData?.today_sales_count || 0 })}</div>
               </div>
               <div className="inset-well">
                 <div className="text-[11px] text-stone-400">{t('zreport.cashSales')}</div>

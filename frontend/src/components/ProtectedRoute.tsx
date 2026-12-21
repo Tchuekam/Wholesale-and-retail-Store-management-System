@@ -2,6 +2,7 @@ import React from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { useAuth, type Role } from '../lib/auth';
+import { useT } from '../lib/i18n';
 import { canAccess, homeForRole } from '../lib/session';
 
 /** Where each role lands when it has no business on the route it asked for. */
@@ -18,13 +19,14 @@ export function ProtectedRoute({
   roles?: Role[];
 }) {
   const { user, loading, entryScreen } = useAuth();
+  const t = useT();
   const location = useLocation();
 
   if (loading) {
     return (
       <div className="min-h-dvh flex flex-col items-center justify-center gap-3 bg-paper text-ink/40">
         <Loader2 size={20} className="animate-spin" />
-        <span className="text-sm">Loading…</span>
+        <span className="text-sm">{t('common.loading')}</span>
       </div>
     );
   }

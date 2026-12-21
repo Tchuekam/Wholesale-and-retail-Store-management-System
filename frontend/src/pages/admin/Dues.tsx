@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CreditCard,
   ReceiptText,
@@ -20,12 +20,12 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { api } from '../../lib/api';
-import { formatMoney, formatDate } from '../../lib/format';
+import { formatMoney, formatDate, localIsoDate, paymentLabel } from '../../lib/format';
 import { PageHeader, EmptyState } from '../../components/ui/Surface';
 import { SkeletonList } from '../../components/ui/Skeleton';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { useToast } from '../../components/ui/Toast';
-import { useT } from '../../lib/i18n';
+import { useT, type Translate, type TranslationKey } from '../../lib/i18n';
 import { ReceiptScanner } from '../../components/ReceiptScanner';
 
 interface DueRow {
@@ -81,155 +81,156 @@ interface ScannedReceiptRow {
   created_by_name: string | null;
 }
 
+type Tab = 'payable' | 'receivable' | 'receipts';
+type StatusFilter = 'open' | 'overdue' | 'paid' | 'all';
+type PaymentMethod = 'cash' | 'momo' | 'om' | 'card' | 'other';
+
+const PAYMENT_METHODS: PaymentMethod[] = ['cash', 'momo', 'om', 'card', 'other'];
+const STATUS_FILTERS: { value: StatusFilter; label: TranslationKey }[] = [
+  { value: 'open', label: 'dues.filter_open' },
+  { value: 'overdue', label: 'dues.filter_overdue' },
+  { value: 'paid', label: 'dues.filter_paid' },
+  { value: 'all', label: 'dues.filter_all' },
+];
+const SEARCH_DELAY_MS = 300;
+
+const EMPTY_SUMMARY: DuesSummary = {
+  total_payable_open: 0,
+  payable_open_count: 0,
+  total_receivable_open: 0,
+  receivable_open_count: 0,
+  overdue_amount: 0,
+  overdue_count: 0,
+  paid_this_month: 0,
+};
+
+/** Past its due date and not yet settled, judged by the calendar where the owner is. */
+function isOverdue(d: DueRow): boolean {
+  if (!d.due_date || d.status === 'paid' || d.status === 'cancelled') return false;
+  return d.due_date.slice(0, 10) < localIsoDate();
+}
+
+/**
+ * Notes the server writes itself are stored in English; show them in the
+ * owner's language. Anything a person typed is shown as typed.
+ */
+function noteText(note: string | null, t: Translate): string | null {
+  if (!note) return null;
+  if (note === 'Initial payment') return t('dues.initialPayment');
+  if (note.startsWith('Auto-logged from scanned ')) return t('dues.fromScannedReceipt');
+  return note;
+}
+
+function receiptStatusBadge(status: string, t: Translate) {
+  if (status === 'paid') return <span className="badge-success text-[10px]">{t('dues.statusPaid')}</span>;
+  if (status === 'partial') return <span className="badge-warning text-[10px]">{t('dues.statusPartial')}</span>;
+  return <span className="badge-danger text-[10px]">{t('dues.statusUnpaid')}</span>;
+}
+
 export default function Dues() {
   const t = useT();
   const toast = useToast();
   const confirm = useConfirm();
 
-  const [tab, setTab] = useState<'payable' | 'receivable' | 'receipts'>('payable');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'overdue' | 'paid'>('open');
-  const [search, setSearch] = useState('');
+  const [tab, setTab] = useState<Tab>('payable');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('open');
+  const [query, setQuery] = useState('');
+  const [searchTerm, setSearchTerm] = useState('');
 
   const [dues, setDues] = useState<DueRow[]>([]);
-  const [summary, setSummary] = useState<DuesSummary>({
-    total_payable_open: 0,
-    payable_open_count: 0,
-    total_receivable_open: 0,
-    receivable_open_count: 0,
-    overdue_amount: 0,
-    overdue_count: 0,
-    paid_this_month: 0,
-  });
-  const [receipts, setReceipts] = useState<ScannedReceiptRow[]>([]);
+  const [summary, setSummary] = useState<DuesSummary>(EMPTY_SUMMARY);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [receipts, setReceipts] = useState<ScannedReceiptRow[]>([]);
+  const [receiptsLoading, setReceiptsLoading] = useState(true);
+  const [receiptsError, setReceiptsError] = useState<string | null>(null);
 
   const [scannerOpen, setScannerOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [payingDue, setPayingDue] = useState<DueRow | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [paymentsByDue, setPaymentsByDue] = useState<Record<number, DuePayment[]>>({});
+  const [historyState, setHistoryState] = useState<Record<number, 'loading' | 'failed'>>({});
 
-  // Manual Add Due form state
-  const [newType, setNewType] = useState<'payable' | 'receivable'>('payable');
-  const [newParty, setNewParty] = useState('');
-  const [newPhone, setNewPhone] = useState('');
-  const [newRef, setNewRef] = useState('');
-  const [newTotal, setNewTotal] = useState('');
-  const [newPaid, setNewPaid] = useState('');
-  const [newDueDate, setNewDueDate] = useState('');
-  const [newNote, setNewNote] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+  const requestSeq = useRef(0);
 
-  // Payment modal state
-  const [payAmount, setPayAmount] = useState('');
-  const [payMethod, setPayMethod] = useState<'cash' | 'momo' | 'om' | 'card' | 'other'>('cash');
-  const [payRef, setPayRef] = useState('');
-  const [payNote, setPayNote] = useState('');
+  // Wait for the owner to stop typing before asking the server.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearchTerm(query.trim()), SEARCH_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
-  const loadData = useCallback(async () => {
+  const loadDues = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
+    setLoadError(null);
     try {
       const qs = new URLSearchParams();
       if (tab === 'payable' || tab === 'receivable') qs.set('type', tab);
       qs.set('status', statusFilter);
-      if (search.trim()) qs.set('q', search.trim());
-
-      const [duesRes, rcptsRes] = await Promise.all([
-        api.get<{ dues: DueRow[]; summary: DuesSummary }>(`/dues?${qs.toString()}`, { timeout: 8000 }),
-        api.get<{ receipts: ScannedReceiptRow[] }>('/vision/receipts?limit=50', { timeout: 8000 }).catch(() => ({ receipts: [] })),
-      ]);
-
-      setDues(Array.isArray(duesRes?.dues) ? duesRes.dues : []);
-      if (duesRes?.summary) setSummary(duesRes.summary);
-      setReceipts(Array.isArray(rcptsRes?.receipts) ? rcptsRes.receipts : []);
+      if (searchTerm) qs.set('q', searchTerm);
+      const res = await api.get<{ dues: DueRow[]; summary: DuesSummary }>(`/dues?${qs.toString()}`, { timeout: 8000 });
+      if (seq !== requestSeq.current) return; // a newer search has been sent since
+      setDues(Array.isArray(res?.dues) ? res.dues : []);
+      setSummary(res?.summary ?? EMPTY_SUMMARY);
     } catch (err: any) {
-      toast.error(err?.message || 'Could not load dues');
+      if (seq !== requestSeq.current) return;
+      setLoadError(err?.message || t('dues.loadFailed'));
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
-  }, [tab, statusFilter, search, toast]);
+  }, [tab, statusFilter, searchTerm, t]);
+
+  const loadReceipts = useCallback(async () => {
+    setReceiptsLoading(true);
+    setReceiptsError(null);
+    try {
+      const res = await api.get<{ receipts: ScannedReceiptRow[] }>('/vision/receipts?limit=50', { timeout: 8000 });
+      setReceipts(Array.isArray(res?.receipts) ? res.receipts : []);
+    } catch (err: any) {
+      setReceiptsError(err?.message || t('dues.receiptsLoadFailed'));
+    } finally {
+      setReceiptsLoading(false);
+    }
+  }, [t]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    loadDues();
+  }, [loadDues]);
 
-  async function toggleHistory(dueId: number) {
+  useEffect(() => {
+    loadReceipts();
+  }, [loadReceipts]);
+
+  const refreshAll = () => {
+    loadDues();
+    loadReceipts();
+  };
+
+  /** Payments of a due are fetched when first opened, and again after a new one. */
+  async function loadHistory(dueId: number) {
+    setHistoryState((prev) => ({ ...prev, [dueId]: 'loading' }));
+    try {
+      const detail = await api.get<{ payments: DuePayment[] }>(`/dues/${dueId}`, { timeout: 6000 });
+      setPaymentsByDue((prev) => ({ ...prev, [dueId]: detail.payments || [] }));
+      setHistoryState((prev) => {
+        const next = { ...prev };
+        delete next[dueId];
+        return next;
+      });
+    } catch {
+      setHistoryState((prev) => ({ ...prev, [dueId]: 'failed' }));
+    }
+  }
+
+  function toggleHistory(dueId: number) {
     if (expandedId === dueId) {
       setExpandedId(null);
       return;
     }
     setExpandedId(dueId);
-    if (!paymentsByDue[dueId]) {
-      try {
-        const detail = await api.get<{ payments: DuePayment[] }>(`/dues/${dueId}`, { timeout: 6000 });
-        setPaymentsByDue((prev) => ({ ...prev, [dueId]: detail.payments || [] }));
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  async function handleCreateDue(e: React.FormEvent) {
-    e.preventDefault();
-    if (!newParty.trim() || !(Number(newTotal) > 0)) return;
-    setSubmitting(true);
-    try {
-      await api.post('/dues', {
-        due_type: newType,
-        party_name: newParty.trim(),
-        party_phone: newPhone.trim() || null,
-        reference: newRef.trim() || null,
-        total_amount: Number(newTotal),
-        amount_paid: Number(newPaid) || 0,
-        due_date: newDueDate || null,
-        note: newNote.trim() || null,
-      });
-      toast.success(t('dues.createdSuccess'));
-      setAddOpen(false);
-      setNewParty('');
-      setNewPhone('');
-      setNewRef('');
-      setNewTotal('');
-      setNewPaid('');
-      setNewDueDate('');
-      setNewNote('');
-      loadData();
-    } catch (err: any) {
-      toast.error(err?.message || 'Could not create due');
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleRecordPayment(e: React.FormEvent) {
-    e.preventDefault();
-    if (!payingDue || !(Number(payAmount) > 0)) return;
-    setSubmitting(true);
-    try {
-      await api.post(`/dues/${payingDue.id}/payments`, {
-        amount: Number(payAmount),
-        payment_method: payMethod,
-        reference: payRef.trim() || null,
-        note: payNote.trim() || null,
-      });
-      toast.success(t('dues.paymentRecorded'));
-      const paidId = payingDue.id;
-      setPayingDue(null);
-      setPayAmount('');
-      setPayRef('');
-      setPayNote('');
-      // Clear cached history so next expand reloads fresh payments
-      setPaymentsByDue((prev) => {
-        const next = { ...prev };
-        delete next[paidId];
-        return next;
-      });
-      loadData();
-    } catch (err: any) {
-      toast.error(err?.message || 'Failed to record payment');
-    } finally {
-      setSubmitting(false);
-    }
+    if (!paymentsByDue[dueId]) loadHistory(dueId);
   }
 
   async function handleDeleteDue(due: DueRow) {
@@ -243,142 +244,105 @@ export default function Dues() {
     try {
       await api.del(`/dues/${due.id}`);
       toast.success(t('dues.deletedSuccess'));
-      loadData();
+      loadDues();
     } catch (err: any) {
-      toast.error(err?.message || 'Failed to delete due');
+      toast.error(err?.message || t('dues.deleteFailed'));
     }
   }
 
-  function isOverdue(d: DueRow): boolean {
-    if (!d.due_date || d.status === 'paid' || d.status === 'cancelled') return false;
-    return d.due_date.slice(0, 10) < new Date().toISOString().slice(0, 10);
-  }
+  const listTab = tab !== 'receipts';
 
   return (
-    <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-5 pb-24 md:pb-10">
+    <div className="space-y-5 max-w-6xl">
       <PageHeader
         title={t('dues.title')}
         subtitle={t('dues.subtitle')}
         actions={
           <>
-            <button onClick={() => setScannerOpen(true)} className="btn-success">
-              <Camera size={15} /> {t('dues.snapReceipt')}
+            <button onClick={() => setScannerOpen(true)} className="btn-secondary">
+              <Camera size={15} aria-hidden="true" /> {t('dues.snapReceipt')}
             </button>
-            <button
-              onClick={() => {
-                setNewType(tab === 'receivable' ? 'receivable' : 'payable');
-                setAddOpen(true);
-              }}
-              className="btn-primary"
-            >
-              <Plus size={15} /> {t('dues.addManual')}
+            <button onClick={() => setAddOpen(true)} className="btn-primary">
+              <Plus size={15} aria-hidden="true" /> {t('dues.addManual')}
             </button>
-            <button onClick={loadData} className="btn-icon" aria-label="Refresh">
-              <RefreshCw size={15} />
+            <button onClick={refreshAll} className="btn-icon" aria-label={t('common.refresh')}>
+              <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
             </button>
           </>
         }
       />
 
-      {/* KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="card p-4 space-y-1">
-          <div className="meta-label flex items-center gap-1.5">
-            <Building2 size={13} className="text-amber-600" /> {t('dues.kpiSupplierPayable')}
-          </div>
-          <div className="stat-value !text-amber-700 dark:!text-amber-400">
-            {formatMoney(summary.total_payable_open)}
-          </div>
-          <div className="text-[11px] text-stone-400 tabular-nums">
-            {summary.payable_open_count} {t('dues.openAccounts')}
-          </div>
-        </div>
-
-        <div className="card p-4 space-y-1">
-          <div className="meta-label flex items-center gap-1.5">
-            <User size={13} className="text-royal-600" /> {t('dues.kpiCustomerReceivable')}
-          </div>
-          <div className="stat-value !text-royal-700 dark:!text-royal-400">
-            {formatMoney(summary.total_receivable_open)}
-          </div>
-          <div className="text-[11px] text-stone-400 tabular-nums">
-            {summary.receivable_open_count} {t('dues.openAccounts')}
-          </div>
-        </div>
-
-        <div className="card p-4 space-y-1">
-          <div className="meta-label flex items-center gap-1.5">
-            <AlertTriangle size={13} className={summary.overdue_count > 0 ? 'text-rose-600' : 'text-stone-400'} />
-            {t('dues.kpiOverdue')}
-          </div>
-          <div className={`stat-value ${summary.overdue_count > 0 ? '!text-rose-600' : ''}`}>
-            {formatMoney(summary.overdue_amount)}
-          </div>
-          <div className="text-[11px] text-stone-400 tabular-nums">
-            {summary.overdue_count} {t('dues.overdueItems')}
-          </div>
-        </div>
-
-        <div className="card p-4 space-y-1">
-          <div className="meta-label flex items-center gap-1.5">
-            <CheckCircle2 size={13} className="text-emerald-600" /> {t('dues.kpiSettledMonth')}
-          </div>
-          <div className="stat-value !text-emerald-700 dark:!text-emerald-400">
-            {formatMoney(summary.paid_this_month)}
-          </div>
-          <div className="text-[11px] text-stone-400 tabular-nums">
-            {receipts.length} {t('dues.receiptsArchived')}
-          </div>
-        </div>
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+        <KpiCard
+          icon={<Building2 size={13} aria-hidden="true" />}
+          label={t('dues.kpiSupplierPayable')}
+          value={formatMoney(summary.total_payable_open)}
+          detail={`${summary.payable_open_count} ${t('dues.openAccounts')}`}
+        />
+        <KpiCard
+          icon={<User size={13} aria-hidden="true" />}
+          label={t('dues.kpiCustomerReceivable')}
+          value={formatMoney(summary.total_receivable_open)}
+          detail={`${summary.receivable_open_count} ${t('dues.openAccounts')}`}
+        />
+        <KpiCard
+          icon={<AlertTriangle size={13} aria-hidden="true" />}
+          label={t('dues.kpiOverdue')}
+          value={formatMoney(summary.overdue_amount)}
+          detail={`${summary.overdue_count} ${t('dues.overdueItems')}`}
+          tone={summary.overdue_count > 0 ? 'danger' : undefined}
+        />
+        <KpiCard
+          icon={<CheckCircle2 size={13} aria-hidden="true" />}
+          label={t('dues.kpiSettledMonth')}
+          value={formatMoney(summary.paid_this_month)}
+          detail={`${receipts.length} ${t('dues.receiptsArchived')}`}
+        />
       </div>
 
-      {/* Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex gap-1.5 overflow-x-auto scrollbar-none">
-          <button
-            onClick={() => setTab('payable')}
-            className={tab === 'payable' ? 'chip-on' : 'chip-off'}
-          >
-            <Building2 size={14} /> {t('dues.payables')} ({summary.payable_open_count})
-          </button>
-          <button
-            onClick={() => setTab('receivable')}
-            className={tab === 'receivable' ? 'chip-on' : 'chip-off'}
-          >
-            <User size={14} /> {t('dues.receivables')} ({summary.receivable_open_count})
-          </button>
-          <button
-            onClick={() => setTab('receipts')}
-            className={tab === 'receipts' ? 'chip-on' : 'chip-off'}
-          >
-            <ReceiptText size={14} /> {t('dues.scannedReceipts')} ({receipts.length})
-          </button>
+      <div className="space-y-3">
+        <div className="flex gap-1.5 overflow-x-auto scrollbar-none -mx-4 px-4 sm:mx-0 sm:px-0" role="tablist">
+          <TabChip active={tab === 'payable'} onClick={() => setTab('payable')}>
+            <Building2 size={14} aria-hidden="true" /> {t('dues.payables')}
+            <span className="tabular-nums opacity-60">{summary.payable_open_count}</span>
+          </TabChip>
+          <TabChip active={tab === 'receivable'} onClick={() => setTab('receivable')}>
+            <User size={14} aria-hidden="true" /> {t('dues.receivables')}
+            <span className="tabular-nums opacity-60">{summary.receivable_open_count}</span>
+          </TabChip>
+          <TabChip active={tab === 'receipts'} onClick={() => setTab('receipts')}>
+            <ReceiptText size={14} aria-hidden="true" /> {t('dues.scannedReceipts')}
+            <span className="tabular-nums opacity-60">{receipts.length}</span>
+          </TabChip>
         </div>
 
-        {tab !== 'receipts' && (
-          <div className="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial justify-end">
-            <div className="relative flex-1 sm:w-56">
-              <Search size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400" />
+        {listTab && (
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <div className="relative flex-1 sm:max-w-xs">
+              <Search
+                size={14}
+                className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 pointer-events-none"
+                aria-hidden="true"
+              />
               <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
                 placeholder={t('dues.searchPlaceholder')}
+                aria-label={t('dues.searchPlaceholder')}
                 className="pill-search"
               />
             </div>
-            <div className="flex gap-1">
-              {(['open', 'overdue', 'paid', 'all'] as const).map((st) => (
+            <div className="flex gap-1.5 overflow-x-auto scrollbar-none" role="group" aria-label={t('dues.showFilter')}>
+              {STATUS_FILTERS.map((filter) => (
                 <button
-                  key={st}
-                  onClick={() => setStatusFilter(st)}
-                  className={`px-2.5 py-1.5 rounded-full text-[11px] font-semibold transition ${
-                    statusFilter === st
-                      ? 'bg-stone-900 text-white'
-                      : 'bg-white dark:bg-stone-900 text-stone-500 border border-stone-200/80'
-                  }`}
+                  key={filter.value}
+                  type="button"
+                  onClick={() => setStatusFilter(filter.value)}
+                  aria-pressed={statusFilter === filter.value}
+                  className={statusFilter === filter.value ? 'chip-on' : 'chip-off'}
                 >
-                  {t(`dues.filter_${st}` as any)}
+                  {t(filter.label)}
                 </button>
               ))}
             </div>
@@ -386,402 +350,760 @@ export default function Dues() {
         )}
       </div>
 
-      {/* Main Content */}
-      {loading ? (
-        <SkeletonList rows={5} />
-      ) : tab === 'receipts' ? (
-        receipts.length === 0 ? (
+      {tab === 'receipts' ? (
+        receiptsLoading ? (
+          <SkeletonList rows={4} />
+        ) : receiptsError ? (
+          <LoadError message={receiptsError} onRetry={loadReceipts} t={t} />
+        ) : receipts.length === 0 ? (
           <EmptyState
             icon={ReceiptText}
             title={t('dues.noReceiptsTitle')}
             body={t('dues.noReceiptsBody')}
             action={
-              <button onClick={() => setScannerOpen(true)} className="btn-success">
-                <Camera size={15} /> {t('dues.snapReceipt')}
+              <button onClick={() => setScannerOpen(true)} className="btn-primary">
+                <Camera size={15} aria-hidden="true" /> {t('dues.snapReceipt')}
               </button>
             }
           />
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {receipts.map((r) => {
-              const s = r.applied_summary || {};
-              return (
-                <div key={r.id} className="card p-4 flex gap-3.5 items-start">
-                  {r.image_thumbnail ? (
-                    <img
-                      src={r.image_thumbnail}
-                      alt={r.vendor_name || 'Receipt'}
-                      className="w-16 h-20 rounded-xl object-cover border border-stone-200 shrink-0"
-                    />
-                  ) : (
-                    <div className="w-16 h-20 rounded-xl bg-stone-100 flex items-center justify-center text-stone-400 shrink-0">
-                      <ReceiptText size={22} />
-                    </div>
-                  )}
-                  <div className="flex-1 min-w-0 space-y-1.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="font-bold text-sm text-ink-900 dark:text-ink-50 truncate">
-                          {r.vendor_name || 'Vendor'}
-                        </div>
-                        <div className="text-[11px] text-stone-400 tabular-nums">
-                          {r.receipt_number ? `#${r.receipt_number} · ` : ''}
-                          {r.receipt_date ? formatDate(r.receipt_date) : formatDate(r.created_at)}
-                        </div>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <div className="font-display font-bold text-sm tabular-nums text-ink-900 dark:text-ink-50">
-                          {formatMoney(Number(r.total_amount) || 0)}
-                        </div>
-                        <span
-                          className={
-                            r.payment_status === 'paid'
-                              ? 'badge-success text-[10px]'
-                              : r.payment_status === 'partial'
-                              ? 'badge-warning text-[10px]'
-                              : 'badge-danger text-[10px]'
-                          }
-                        >
-                          {r.payment_status}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap gap-1.5 pt-0.5">
-                      {Number(s.total_units_added) > 0 && (
-                        <span className="badge-success text-[10px] tabular-nums">
-                          <Boxes size={10} /> +{s.total_units_added} stock
-                        </span>
-                      )}
-                      {Number(s.expenses_total) > 0 && (
-                        <span className="badge-info text-[10px] tabular-nums">
-                          <Wallet size={10} /> {formatMoney(Number(s.expenses_total))} exp.
-                        </span>
-                      )}
-                      {Number(r.balance_due) > 0 && (
-                        <span className="badge-warning text-[10px] tabular-nums">
-                          <CreditCard size={10} /> Due: {formatMoney(Number(r.balance_due))}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
+            {receipts.map((r) => (
+              <ReceiptCard key={r.id} receipt={r} t={t} />
+            ))}
           </div>
         )
+      ) : loading && dues.length === 0 ? (
+        <SkeletonList rows={5} />
+      ) : loadError ? (
+        <LoadError message={loadError} onRetry={loadDues} t={t} />
       ) : dues.length === 0 ? (
         <EmptyState
           icon={CreditCard}
           title={t('dues.emptyTitle')}
           body={t('dues.emptyBody')}
           action={
-            <button onClick={() => setScannerOpen(true)} className="btn-success">
-              <Camera size={15} /> {t('dues.snapReceipt')}
+            <button onClick={() => setScannerOpen(true)} className="btn-primary">
+              <Camera size={15} aria-hidden="true" /> {t('dues.snapReceipt')}
             </button>
           }
         />
       ) : (
         <div className="space-y-2.5">
-          {dues.map((d) => {
-            const total = Number(d.total_amount) || 0;
-            const paid = Number(d.amount_paid) || 0;
-            const balance = Number(d.balance_due) || 0;
-            const pct = total > 0 ? Math.min(100, Math.round((paid / total) * 100)) : 0;
-            const overdue = isOverdue(d);
-            const expanded = expandedId === d.id;
-
-            return (
-              <div key={d.id} className="card p-4 space-y-3">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-display font-bold text-sm sm:text-base text-ink-900 dark:text-ink-50">
-                        {d.party_name}
-                      </span>
-                      {d.status === 'paid' ? (
-                        <span className="badge-success">{t('dues.statusPaid')}</span>
-                      ) : overdue ? (
-                        <span className="badge-danger">
-                          <AlertTriangle size={10} /> {t('dues.statusOverdue')}
-                        </span>
-                      ) : d.status === 'partial' ? (
-                        <span className="badge-warning">{t('dues.statusPartial')}</span>
-                      ) : (
-                        <span className="badge-neutral">{t('dues.statusUnpaid')}</span>
-                      )}
-                      {d.reference && <span className="text-[11px] font-mono text-stone-400">#{d.reference}</span>}
-                    </div>
-                    <div className="text-xs text-stone-500 flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                      {d.party_phone && <span>{d.party_phone}</span>}
-                      {d.due_date && (
-                        <span className={`inline-flex items-center gap-1 ${overdue ? 'text-rose-600 font-semibold' : ''}`}>
-                          <Clock size={11} /> {t('dues.dueOn', { date: formatDate(d.due_date) })}
-                        </span>
-                      )}
-                      {d.note && <span className="truncate max-w-xs text-stone-400">{d.note}</span>}
-                    </div>
-                  </div>
-
-                  <div className="text-right shrink-0">
-                    <div className="text-[11px] text-stone-400">{t('dues.balanceRemaining')}</div>
-                    <div
-                      className={`font-display font-extrabold text-lg tabular-nums ${
-                        balance > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-600'
-                      }`}
-                    >
-                      {formatMoney(balance)}
-                    </div>
-                    <div className="text-[11px] text-stone-400 tabular-nums">
-                      {formatMoney(paid)} / {formatMoney(total)}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Progress Bar */}
-                <div className="h-1.5 rounded-full bg-stone-100 dark:bg-stone-800 overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all ${
-                      d.status === 'paid' ? 'bg-emerald-500' : 'bg-amber-500'
-                    }`}
-                    style={{ width: `${pct}%` }}
-                  />
-                </div>
-
-                {/* Actions */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => toggleHistory(d.id)}
-                    className="text-xs font-semibold text-stone-500 hover:text-ink-900 inline-flex items-center gap-1"
-                  >
-                    {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                    {t('dues.paymentHistory', { count: Number(d.payment_count) || 0 })}
-                  </button>
-
-                  <div className="flex items-center gap-2">
-                    {balance > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPayingDue(d);
-                          setPayAmount(String(balance));
-                          setPayMethod('cash');
-                        }}
-                        className="btn-primary !min-h-[36px] !px-3.5"
-                      >
-                        <Wallet size={13} /> {t('dues.recordPayment')}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteDue(d)}
-                      className="w-9 h-9 rounded-xl text-stone-400 hover:text-danger hover:bg-danger-soft flex items-center justify-center"
-                      aria-label="Delete due"
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                </div>
-
-                {expanded && (
-                  <div className="inset-well space-y-2 animate-fade-in">
-                    {(paymentsByDue[d.id] || []).length === 0 ? (
-                      <div className="text-xs text-stone-400 text-center py-2">{t('dues.noPaymentsYet')}</div>
-                    ) : (
-                      <ul className="divide-y divide-stone-200/60 dark:divide-stone-800 text-xs">
-                        {(paymentsByDue[d.id] || []).map((pm) => (
-                          <li key={pm.id} className="py-2 flex items-center justify-between gap-2">
-                            <div>
-                              <span className="font-bold tabular-nums text-emerald-700">
-                                +{formatMoney(Number(pm.amount))}
-                              </span>
-                              <span className="text-stone-400 ml-2 uppercase text-[10px] font-semibold">
-                                {pm.payment_method}
-                              </span>
-                              {pm.note && <span className="text-stone-500 ml-2">{pm.note}</span>}
-                            </div>
-                            <span className="text-[11px] text-stone-400 tabular-nums">{formatDate(pm.paid_at)}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
+          {dues.map((d) => (
+            <DueCard
+              key={d.id}
+              due={d}
+              t={t}
+              expanded={expandedId === d.id}
+              payments={paymentsByDue[d.id]}
+              historyState={historyState[d.id]}
+              onToggleHistory={() => toggleHistory(d.id)}
+              onRetryHistory={() => loadHistory(d.id)}
+              onPay={() => setPayingDue(d)}
+              onDelete={() => handleDeleteDue(d)}
+            />
+          ))}
         </div>
       )}
 
-      {/* ---- RECORD PAYMENT MODAL ---- */}
       {payingDue && (
-        <div className="sheet-backdrop" onClick={() => setPayingDue(null)}>
-          <form onSubmit={handleRecordPayment} className="sheet p-5 space-y-4" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="section-title">{t('dues.recordPayment')}</h3>
-                <p className="text-xs text-stone-400">
-                  {payingDue.party_name} · {t('dues.balanceRemaining')}: {formatMoney(Number(payingDue.balance_due))}
-                </p>
-              </div>
-              <button type="button" onClick={() => setPayingDue(null)} className="btn-icon">
-                <X size={16} />
-              </button>
-            </div>
-
-            <div>
-              <label className="label">{t('dues.paymentAmount')}</label>
-              <input
-                type="number"
-                inputMode="decimal"
-                required
-                min="1"
-                max={Number(payingDue.balance_due)}
-                value={payAmount}
-                onChange={(e) => setPayAmount(e.target.value)}
-                className="input font-display font-bold text-lg tabular-nums"
-                autoFocus
-              />
-              <div className="flex gap-1.5 mt-2">
-                {[0.25, 0.5, 1].map((frac) => {
-                  const val = Math.round(Number(payingDue.balance_due) * frac);
-                  return (
-                    <button
-                      key={frac}
-                      type="button"
-                      onClick={() => setPayAmount(String(val))}
-                      className="chip-off !min-h-[30px] !px-2.5 !text-[11px]"
-                    >
-                      {frac === 1 ? 'Full' : `${frac * 100}%`} ({formatMoney(val)})
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="label">{t('pos.paymentMethod')}</label>
-                <select
-                  value={payMethod}
-                  onChange={(e) => setPayMethod(e.target.value as any)}
-                  className="input text-xs"
-                >
-                  <option value="cash">Cash</option>
-                  <option value="momo">MTN MoMo</option>
-                  <option value="om">Orange Money</option>
-                  <option value="card">Card / Bank</option>
-                  <option value="other">Other</option>
-                </select>
-              </div>
-              <div>
-                <label className="label">Reference</label>
-                <input
-                  type="text"
-                  value={payRef}
-                  onChange={(e) => setPayRef(e.target.value)}
-                  placeholder="Optional"
-                  className="input text-xs"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="label">Note</label>
-              <input
-                type="text"
-                value={payNote}
-                onChange={(e) => setPayNote(e.target.value)}
-                placeholder="Optional settlement note"
-                className="input text-xs"
-              />
-            </div>
-
-            <button type="submit" disabled={submitting} className="btn-success w-full !min-h-[48px]">
-              {submitting ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
-              {t('dues.confirmPayment')}
-            </button>
-          </form>
-        </div>
+        <PaymentDialog
+          due={payingDue}
+          t={t}
+          onClose={() => setPayingDue(null)}
+          onRecorded={(dueId) => {
+            setPayingDue(null);
+            toast.success(t('dues.paymentRecorded'));
+            // The open history is refetched so the new payment shows at once.
+            setPaymentsByDue((prev) => {
+              const next = { ...prev };
+              delete next[dueId];
+              return next;
+            });
+            if (expandedId === dueId) loadHistory(dueId);
+            loadDues();
+          }}
+        />
       )}
 
-      {/* ---- MANUAL ADD DUE MODAL ---- */}
       {addOpen && (
-        <div className="sheet-backdrop" onClick={() => setAddOpen(false)}>
-          <form onSubmit={handleCreateDue} className="sheet p-5 space-y-3.5" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between">
-              <h3 className="section-title">{t('dues.addManual')}</h3>
-              <button type="button" onClick={() => setAddOpen(false)} className="btn-icon">
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={() => setNewType('payable')}
-                className={`py-2 rounded-xl text-xs font-semibold border ${
-                  newType === 'payable' ? 'bg-amber-600 text-white border-amber-600' : 'bg-white text-stone-600 border-stone-200'
-                }`}
-              >
-                {t('dues.payables')}
-              </button>
-              <button
-                type="button"
-                onClick={() => setNewType('receivable')}
-                className={`py-2 rounded-xl text-xs font-semibold border ${
-                  newType === 'receivable' ? 'bg-royal-600 text-white border-royal-600' : 'bg-white text-stone-600 border-stone-200'
-                }`}
-              >
-                {t('dues.receivables')}
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="col-span-2">
-                <label className="label">{newType === 'payable' ? t('receiptScan.vendorName') : t('receiptScan.customerName')}</label>
-                <input type="text" required value={newParty} onChange={(e) => setNewParty(e.target.value)} className="input" />
-              </div>
-              <div>
-                <label className="label">{t('receiptScan.totalBilled')}</label>
-                <input type="number" required min="1" value={newTotal} onChange={(e) => setNewTotal(e.target.value)} className="input tabular-nums font-bold" />
-              </div>
-              <div>
-                <label className="label">{t('receiptScan.amountPaidNow')}</label>
-                <input type="number" min="0" value={newPaid} onChange={(e) => setNewPaid(e.target.value)} placeholder="0" className="input tabular-nums" />
-              </div>
-              <div>
-                <label className="label">Phone</label>
-                <input type="tel" value={newPhone} onChange={(e) => setNewPhone(e.target.value)} className="input text-xs" />
-              </div>
-              <div>
-                <label className="label">{t('receiptScan.dueDateOptional')}</label>
-                <input type="date" value={newDueDate} onChange={(e) => setNewDueDate(e.target.value)} className="input text-xs" />
-              </div>
-              <div className="col-span-2">
-                <label className="label">Reference / Note</label>
-                <input type="text" value={newNote} onChange={(e) => setNewNote(e.target.value)} placeholder="Invoice # or note" className="input text-xs" />
-              </div>
-            </div>
-
-            <button type="submit" disabled={submitting} className="btn-primary w-full !min-h-[46px]">
-              {submitting ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />}
-              {t('common.save')}
-            </button>
-          </form>
-        </div>
+        <AddDueDialog
+          t={t}
+          initialType={tab === 'receivable' ? 'receivable' : 'payable'}
+          onClose={() => setAddOpen(false)}
+          onCreated={() => {
+            setAddOpen(false);
+            toast.success(t('dues.createdSuccess'));
+            loadDues();
+          }}
+        />
       )}
 
-      {/* ---- SMART RECEIPT SCANNER MODAL ---- */}
       {scannerOpen && (
         <ReceiptScanner
           onClose={() => setScannerOpen(false)}
           onCommitted={() => {
-            loadData();
+            loadDues();
+            loadReceipts();
           }}
         />
       )}
+    </div>
+  );
+}
+
+function KpiCard({
+  icon,
+  label,
+  value,
+  detail,
+  tone,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  detail: string;
+  tone?: 'danger';
+}) {
+  return (
+    <div className="card p-4 space-y-1 min-w-0">
+      <div className={`meta-label flex items-center gap-1.5 ${tone === 'danger' ? 'text-danger' : ''}`}>
+        {icon}
+        <span className="truncate">{label}</span>
+      </div>
+      <div className={`stat-value truncate ${tone === 'danger' ? '!text-danger' : ''}`}>{value}</div>
+      <div className="text-[11px] text-stone-400 tabular-nums truncate">{detail}</div>
+    </div>
+  );
+}
+
+function TabChip({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button type="button" role="tab" aria-selected={active} onClick={onClick} className={`${active ? 'chip-on' : 'chip-off'} shrink-0`}>
+      {children}
+    </button>
+  );
+}
+
+function LoadError({ message, onRetry, t }: { message: string; onRetry: () => void; t: Translate }) {
+  return (
+    <div className="card p-8 text-center" role="alert">
+      <AlertTriangle size={22} className="mx-auto text-danger mb-2" aria-hidden="true" />
+      <p className="text-sm font-semibold text-ink-900 mb-3">{message}</p>
+      <button type="button" onClick={onRetry} className="btn-secondary">
+        <RefreshCw size={14} aria-hidden="true" /> {t('common.retry')}
+      </button>
+    </div>
+  );
+}
+
+function ReceiptCard({ receipt: r, t }: { receipt: ScannedReceiptRow; t: Translate }) {
+  const applied = r.applied_summary || {};
+  const vendor = r.vendor_name || t('dues.unknownSupplier');
+  return (
+    <div className="card p-4 flex gap-3.5 items-start">
+      {r.image_thumbnail ? (
+        <img
+          src={r.image_thumbnail}
+          alt=""
+          className="w-16 h-20 rounded-xl object-cover border border-stone-200 shrink-0"
+        />
+      ) : (
+        <div className="w-16 h-20 rounded-xl bg-stone-100 flex items-center justify-center text-stone-400 shrink-0">
+          <ReceiptText size={22} aria-hidden="true" />
+        </div>
+      )}
+      <div className="flex-1 min-w-0 space-y-1.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="font-bold text-sm text-ink-900 truncate">{vendor}</div>
+            <div className="text-[11px] text-stone-400 tabular-nums">
+              {r.receipt_number ? `#${r.receipt_number} · ` : ''}
+              {formatDate(r.receipt_date || r.created_at)}
+            </div>
+          </div>
+          <div className="text-right shrink-0 space-y-1">
+            <div className="font-display font-bold text-sm tabular-nums text-ink-900">
+              {formatMoney(Number(r.total_amount) || 0)}
+            </div>
+            {receiptStatusBadge(r.payment_status, t)}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5 pt-0.5">
+          {Number(applied.total_units_added) > 0 && (
+            <span className="badge-neutral text-[10px] tabular-nums">
+              <Boxes size={10} aria-hidden="true" /> {t('dues.unitsAdded', { count: Number(applied.total_units_added) })}
+            </span>
+          )}
+          {Number(applied.expenses_total) > 0 && (
+            <span className="badge-neutral text-[10px] tabular-nums">
+              <Wallet size={10} aria-hidden="true" /> {t('dues.expensesTag', { amount: formatMoney(Number(applied.expenses_total)) })}
+            </span>
+          )}
+          {Number(r.balance_due) > 0 && (
+            <span className="badge-warning text-[10px] tabular-nums">
+              <CreditCard size={10} aria-hidden="true" /> {t('dues.remainingTag', { amount: formatMoney(Number(r.balance_due)) })}
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DueCard({
+  due: d,
+  t,
+  expanded,
+  payments,
+  historyState,
+  onToggleHistory,
+  onRetryHistory,
+  onPay,
+  onDelete,
+}: {
+  due: DueRow;
+  t: Translate;
+  expanded: boolean;
+  payments: DuePayment[] | undefined;
+  historyState: 'loading' | 'failed' | undefined;
+  onToggleHistory: () => void;
+  onRetryHistory: () => void;
+  onPay: () => void;
+  onDelete: () => void;
+}) {
+  const total = Number(d.total_amount) || 0;
+  const paid = Number(d.amount_paid) || 0;
+  const balance = Number(d.balance_due) || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((paid / total) * 100)) : 0;
+  const overdue = isOverdue(d);
+  const note = noteText(d.note, t);
+  const historyId = `due-history-${d.id}`;
+
+  return (
+    <div className="card p-4 space-y-3">
+      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 sm:gap-3">
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="font-display font-bold text-sm sm:text-base text-ink-900 break-words">{d.party_name}</span>
+            {d.status === 'paid' ? (
+              <span className="badge-success">{t('dues.statusPaid')}</span>
+            ) : overdue ? (
+              <span className="badge-danger">
+                <AlertTriangle size={10} aria-hidden="true" /> {t('dues.statusOverdue')}
+              </span>
+            ) : d.status === 'partial' ? (
+              <span className="badge-warning">{t('dues.statusPartial')}</span>
+            ) : (
+              <span className="badge-neutral">{t('dues.statusUnpaid')}</span>
+            )}
+            {d.reference && <span className="text-[11px] font-mono text-stone-400">#{d.reference}</span>}
+          </div>
+          <div className="text-xs text-stone-500 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+            {d.party_phone && <span className="tabular-nums">{d.party_phone}</span>}
+            {d.due_date && (
+              <span className={`inline-flex items-center gap-1 ${overdue ? 'text-danger font-semibold' : ''}`}>
+                <Clock size={11} aria-hidden="true" /> {t('dues.dueOn', { date: formatDate(d.due_date) })}
+              </span>
+            )}
+            {note && <span className="truncate max-w-xs text-stone-400">{note}</span>}
+          </div>
+        </div>
+
+        {/* On a phone the amounts take their own line instead of squeezing the name. */}
+        <div className="shrink-0 flex items-end justify-between gap-3 sm:block sm:text-right">
+          <div>
+            <div className="text-[11px] text-stone-400">{t('dues.balanceRemaining')}</div>
+            <div className={`font-display font-extrabold text-lg tabular-nums ${balance > 0 ? 'text-ink-900' : 'text-success'}`}>
+              {formatMoney(balance)}
+            </div>
+          </div>
+          <div className="text-[11px] text-stone-400 tabular-nums text-right pb-1 sm:pb-0">
+            {t('dues.paidOfTotal', { paid: formatMoney(paid), total: formatMoney(total) })}
+          </div>
+        </div>
+      </div>
+
+      <div
+        className="h-1.5 rounded-full bg-stone-100 overflow-hidden"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct}
+        aria-label={t('dues.paidOfTotal', { paid: formatMoney(paid), total: formatMoney(total) })}
+      >
+        <div
+          className={`h-full rounded-full transition-all ${d.status === 'paid' ? 'bg-success' : overdue ? 'bg-danger' : 'bg-ink-900'}`}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+        <button
+          type="button"
+          onClick={onToggleHistory}
+          aria-expanded={expanded}
+          aria-controls={historyId}
+          className="text-xs font-semibold text-stone-500 hover:text-ink-900 inline-flex items-center gap-1 min-h-[36px]"
+        >
+          {expanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+          {t('dues.paymentHistory', { count: Number(d.payment_count) || 0 })}
+        </button>
+
+        <div className="flex items-center gap-2">
+          {balance > 0 && (
+            <button type="button" onClick={onPay} className="btn-primary !min-h-[36px] !px-3.5">
+              <Wallet size={13} aria-hidden="true" /> {t('dues.recordPayment')}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onDelete}
+            className="w-9 h-9 rounded-xl text-stone-400 hover:text-danger hover:bg-danger-soft flex items-center justify-center"
+            aria-label={t('dues.removeNamed', { party: d.party_name })}
+          >
+            <Trash2 size={14} />
+          </button>
+        </div>
+      </div>
+
+      {expanded && (
+        <div id={historyId} className="inset-well space-y-2 animate-fade-in">
+          {historyState === 'loading' && !payments ? (
+            <div className="flex justify-center py-2 text-stone-400">
+              <Loader2 size={16} className="animate-spin" aria-hidden="true" />
+            </div>
+          ) : historyState === 'failed' ? (
+            <div className="flex items-center justify-between gap-2 text-xs text-danger" role="alert">
+              <span>{t('dues.historyFailed')}</span>
+              <button type="button" onClick={onRetryHistory} className="font-bold underline">
+                {t('common.retry')}
+              </button>
+            </div>
+          ) : !payments || payments.length === 0 ? (
+            <div className="text-xs text-stone-400 text-center py-2">{t('dues.noPaymentsYet')}</div>
+          ) : (
+            <ul className="divide-y divide-stone-200/60 text-xs">
+              {payments.map((pm) => {
+                const paymentNote = noteText(pm.note, t);
+                return (
+                  <li key={pm.id} className="py-2 flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-bold tabular-nums text-ink-900">+{formatMoney(Number(pm.amount))}</span>
+                      <span className="text-stone-500 ml-2">{paymentLabel(pm.payment_method, t)}</span>
+                      {pm.reference && <span className="text-stone-400 ml-2 font-mono">#{pm.reference}</span>}
+                      {paymentNote && <div className="text-stone-500 mt-0.5 break-words">{paymentNote}</div>}
+                    </div>
+                    <div className="text-right shrink-0 text-[11px] text-stone-400">
+                      <div className="tabular-nums">{formatDate(pm.paid_at)}</div>
+                      {pm.recorded_by_name && <div>{t('dues.recordedBy', { name: pm.recorded_by_name })}</div>}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Closes on Escape, like every dialog in the app. */
+function useEscape(onClose: () => void, enabled = true) {
+  useEffect(() => {
+    if (!enabled) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, enabled]);
+}
+
+function parseAmount(value: string): number {
+  const n = Number(value.replace(',', '.'));
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function PaymentDialog({
+  due,
+  t,
+  onClose,
+  onRecorded,
+}: {
+  due: DueRow;
+  t: Translate;
+  onClose: () => void;
+  onRecorded: (dueId: number) => void;
+}) {
+  const balance = Number(due.balance_due) || 0;
+  const [amount, setAmount] = useState(String(balance));
+  const [method, setMethod] = useState<PaymentMethod>('cash');
+  const [reference, setReference] = useState('');
+  const [note, setNote] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  useEscape(onClose, !submitting);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (submitting) return;
+    const value = parseAmount(amount);
+    if (!(value > 0)) {
+      setError(t('dues.paymentInvalid'));
+      return;
+    }
+    if (value > balance + 0.005) {
+      setError(t('dues.paymentOverBalance', { amount: formatMoney(balance) }));
+      return;
+    }
+    setError(null);
+    setSubmitting(true);
+    try {
+      await api.post(`/dues/${due.id}/payments`, {
+        amount: value,
+        payment_method: method,
+        reference: reference.trim() || null,
+        note: note.trim() || null,
+      });
+      onRecorded(due.id);
+    } catch (err: any) {
+      setError(err?.message || t('dues.paymentFailed'));
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="sheet-backdrop" onClick={() => !submitting && onClose()}>
+      <form
+        onSubmit={submit}
+        className="sheet p-5 space-y-4"
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="due-payment-title"
+        noValidate
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2 id="due-payment-title" className="section-title">
+              {t('dues.recordPayment')}
+            </h2>
+            <p className="text-xs text-stone-400 truncate">
+              {due.party_name} · {t('dues.balanceRemaining')}: {formatMoney(balance)}
+            </p>
+          </div>
+          <button type="button" onClick={onClose} className="btn-icon" aria-label={t('common.close')}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div>
+          <label className="label" htmlFor="due-payment-amount">
+            {t('dues.paymentAmount')}
+          </label>
+          <input
+            id="due-payment-amount"
+            type="number"
+            inputMode="decimal"
+            min="0"
+            step="any"
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            className="input font-display font-bold text-lg tabular-nums"
+            autoFocus
+          />
+          <div className="flex flex-wrap gap-1.5 mt-2">
+            {[0.25, 0.5, 1].map((fraction) => {
+              const value = fraction === 1 ? balance : Math.round(balance * fraction);
+              return (
+                <button
+                  key={fraction}
+                  type="button"
+                  onClick={() => setAmount(String(value))}
+                  className="chip-off !min-h-[30px] !px-2.5 !text-[11px]"
+                >
+                  {fraction === 1 ? t('dues.full') : `${fraction * 100}%`} · {formatMoney(value)}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <div>
+            <label className="label" htmlFor="due-payment-method">
+              {t('pos.paymentMethod')}
+            </label>
+            <select
+              id="due-payment-method"
+              value={method}
+              onChange={(e) => setMethod(e.target.value as PaymentMethod)}
+              className="input"
+            >
+              {PAYMENT_METHODS.map((m) => (
+                <option key={m} value={m}>
+                  {paymentLabel(m, t)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="label" htmlFor="due-payment-reference">
+              {t('dues.reference')}
+            </label>
+            <input
+              id="due-payment-reference"
+              type="text"
+              value={reference}
+              maxLength={80}
+              onChange={(e) => setReference(e.target.value)}
+              placeholder={t('common.optional')}
+              className="input"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className="label" htmlFor="due-payment-note">
+            {t('dues.note')}
+          </label>
+          <input
+            id="due-payment-note"
+            type="text"
+            value={note}
+            maxLength={240}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder={t('common.optional')}
+            className="input"
+          />
+        </div>
+
+        {error && (
+          <p className="text-sm text-danger" role="alert">
+            {error}
+          </p>
+        )}
+
+        <button type="submit" disabled={submitting} className="btn-primary w-full !min-h-[48px]">
+          {submitting ? <Loader2 size={16} className="animate-spin" aria-hidden="true" /> : <CheckCircle2 size={16} aria-hidden="true" />}
+          {t('dues.confirmPayment')}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function AddDueDialog({
+  t,
+  initialType,
+  onClose,
+  onCreated,
+}: {
+  t: Translate;
+  initialType: 'payable' | 'receivable';
+  onClose: () => void;
+  onCreated: () => void;
+}) {
+  const [type, setType] = useState<'payable' | 'receivable'>(initialType);
+  const [party, setParty] = useState('');
+  const [phone, setPhone] = useState('');
+  const [reference, setReference] = useState('');
+  const [total, setTotal] = useState('');
+  const [paid, setPaid] = useState('');
+  const [dueDate, setDueDate] = useState('');
+  const [note, setNote] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  useEscape(onClose, !submitting);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (submitting) return;
+    const totalValue = parseAmount(total);
+    const paidValue = paid.trim() ? parseAmount(paid) : 0;
+    if (!party.trim()) {
+      setError(t('dues.nameRequired'));
+      return;
+    }
+    if (!(totalValue > 0)) {
+      setError(t('dues.totalRequired'));
+      return;
+    }
+    if (!(paidValue >= 0)) {
+      setError(t('dues.paymentInvalid'));
+      return;
+    }
+    if (paidValue > totalValue) {
+      setError(t('dues.paidOverTotal'));
+      return;
+    }
+    setError(null);
+    setSubmitting(true);
+    try {
+      await api.post('/dues', {
+        due_type: type,
+        party_name: party.trim(),
+        party_phone: phone.trim() || null,
+        reference: reference.trim() || null,
+        total_amount: totalValue,
+        amount_paid: paidValue,
+        due_date: dueDate || null,
+        note: note.trim() || null,
+      });
+      onCreated();
+    } catch (err: any) {
+      setError(err?.message || t('dues.createFailed'));
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="sheet-backdrop" onClick={() => !submitting && onClose()}>
+      <form
+        onSubmit={submit}
+        className="sheet p-5 space-y-3.5"
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-due-title"
+        noValidate
+      >
+        <div className="flex items-center justify-between">
+          <h2 id="add-due-title" className="section-title">
+            {t('dues.addManual')}
+          </h2>
+          <button type="button" onClick={onClose} className="btn-icon" aria-label={t('common.close')}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-stone-100" role="radiogroup" aria-label={t('dues.typeLabel')}>
+          {(['payable', 'receivable'] as const).map((value) => (
+            <button
+              key={value}
+              type="button"
+              role="radio"
+              aria-checked={type === value}
+              onClick={() => setType(value)}
+              className={`min-h-[40px] rounded-xl text-xs font-semibold transition ${
+                type === value ? 'bg-white text-ink-900 shadow-xs' : 'text-stone-500 hover:text-ink-900'
+              }`}
+            >
+              {value === 'payable' ? t('dues.payables') : t('dues.receivables')}
+            </button>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <div className="col-span-2">
+            <label className="label" htmlFor="add-due-party">
+              {type === 'payable' ? t('receiptScan.vendorName') : t('receiptScan.customerName')}
+            </label>
+            <input
+              id="add-due-party"
+              type="text"
+              value={party}
+              maxLength={120}
+              onChange={(e) => setParty(e.target.value)}
+              className="input"
+              autoFocus
+            />
+          </div>
+          <div>
+            <label className="label" htmlFor="add-due-total">
+              {t('receiptScan.totalBilled')}
+            </label>
+            <input
+              id="add-due-total"
+              type="number"
+              inputMode="decimal"
+              min="0"
+              step="any"
+              value={total}
+              onChange={(e) => setTotal(e.target.value)}
+              className="input tabular-nums font-bold"
+            />
+          </div>
+          <div>
+            <label className="label" htmlFor="add-due-paid">
+              {t('receiptScan.amountPaidNow')}
+            </label>
+            <input
+              id="add-due-paid"
+              type="number"
+              inputMode="decimal"
+              min="0"
+              step="any"
+              value={paid}
+              onChange={(e) => setPaid(e.target.value)}
+              placeholder="0"
+              className="input tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="label" htmlFor="add-due-phone">
+              {t('customers.phone')}
+            </label>
+            <input
+              id="add-due-phone"
+              type="tel"
+              value={phone}
+              maxLength={40}
+              onChange={(e) => setPhone(e.target.value)}
+              className="input"
+            />
+          </div>
+          <div>
+            <label className="label" htmlFor="add-due-date">
+              {t('receiptScan.dueDateOptional')}
+            </label>
+            <input id="add-due-date" type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} className="input" />
+          </div>
+          <div>
+            <label className="label" htmlFor="add-due-reference">
+              {t('dues.reference')}
+            </label>
+            <input
+              id="add-due-reference"
+              type="text"
+              value={reference}
+              maxLength={80}
+              onChange={(e) => setReference(e.target.value)}
+              placeholder={t('dues.referencePlaceholder')}
+              className="input"
+            />
+          </div>
+          <div>
+            <label className="label" htmlFor="add-due-note">
+              {t('dues.note')}
+            </label>
+            <input
+              id="add-due-note"
+              type="text"
+              value={note}
+              maxLength={300}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder={t('common.optional')}
+              className="input"
+            />
+          </div>
+        </div>
+
+        {error && (
+          <p className="text-sm text-danger" role="alert">
+            {error}
+          </p>
+        )}
+
+        <button type="submit" disabled={submitting} className="btn-primary w-full !min-h-[46px]">
+          {submitting ? <Loader2 size={16} className="animate-spin" aria-hidden="true" /> : <Plus size={16} aria-hidden="true" />}
+          {t('common.save')}
+        </button>
+      </form>
     </div>
   );
 }

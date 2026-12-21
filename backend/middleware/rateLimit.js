@@ -6,15 +6,22 @@
 
 const MAX_STORE_ENTRIES = 50_000;
 
+/**
+ * The address a request came from, for rate limiting and audit logs.
+ *
+ * This deliberately reads `req.ip` and never the raw `X-Forwarded-For` header.
+ * The header is whatever the client chose to send, so keying a limiter on it
+ * let anyone sidestep every limit by sending a different value per request.
+ * `req.ip` honours Express's `trust proxy` setting (see server.js): behind
+ * Railway or another proxy it is the address that proxy saw, and on a LAN Hub
+ * with no proxy it is the socket's peer address.
+ */
+function clientIp(req) {
+  return req?.ip || req?.socket?.remoteAddress || null;
+}
+
 function extractClientIp(req) {
-  const forwarded = req.headers?.['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0].trim();
-  }
-  if (Array.isArray(forwarded) && forwarded[0]) {
-    return String(forwarded[0]).split(',')[0].trim();
-  }
-  return req.ip || req.socket?.remoteAddress || 'unknown-ip';
+  return clientIp(req) || 'unknown-ip';
 }
 
 function createRateLimiter(options) {
@@ -124,6 +131,7 @@ const telemetryRateLimiter = createRateLimiter({
 });
 
 module.exports = {
+  clientIp,
   createRateLimiter,
   loginRateLimiter,
   guestSessionRateLimiter,

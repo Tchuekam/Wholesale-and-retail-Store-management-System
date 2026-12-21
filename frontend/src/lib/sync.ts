@@ -1,4 +1,4 @@
-import { db, setMeta, setJsonMeta, META, type Product, type QueuedSale, type OutboxItem } from '../db/dexie';
+import { db, getMeta, setMeta, setJsonMeta, META, type Product, type QueuedSale, type OutboxItem } from '../db/dexie';
 import { api, isServerReachable, hasRealAuthToken, ApiError } from './api';
 import { getDeviceToken } from './devicePairing';
 import { setConnectionState } from './connectionState';
@@ -171,16 +171,37 @@ async function applyPendingSalesToLocalStock() {
 /** Pull the catalog, store profile, permissions and staff list into local storage. */
 export async function pullCatalog(): Promise<{ ok: boolean; error?: string }> {
   try {
+    // Tell the hub which catalog this device already holds, so an unchanged
+    // catalog costs a few bytes instead of a full download and a rewrite of
+    // every product row. Only when there is a local copy to keep.
+    const [knownVersion, localProductCount] = await Promise.all([
+      getMeta(META.catalogVersion),
+      db.products.count(),
+    ]);
+    const query =
+      knownVersion && localProductCount > 0 ? `?since_version=${encodeURIComponent(knownVersion)}` : '';
     const [data, staffRes] = await Promise.all([
       api.get<{
+        unchanged?: boolean;
+        catalog_version?: string;
         products: Product[];
         categories: { id: number; name: string }[];
         store: unknown;
         permissions: { max_discount_percent: number };
         synced_at: string;
-      }>('/sync/catalog'),
+      }>(`/sync/catalog${query}`),
       api.get<{ staff: any[] }>('/devices/staff-list').catch(() => ({ staff: [] })),
     ]);
+
+    // Nothing changed on the hub since this device's last full pull. Local
+    // stock is already current: sales rung up here were taken off the shelf
+    // when they were sold, and any sale that reached the hub since would have
+    // changed the version.
+    if (data && data.unchanged === true) {
+      if (staffRes?.staff?.length) await cacheStaffList(staffRes.staff);
+      await setMeta(META.lastCatalogPull, data.synced_at);
+      return { ok: true };
+    }
 
     // A malformed catalog (missing/!array `products`) must never reach the
     // clear-and-replace below, or a single bad response would wipe the shelf.
@@ -228,7 +249,8 @@ export async function pullCatalog(): Promise<{ ok: boolean; error?: string }> {
           return {
             ...p,
             price: Number(p.price),
-            cost: Number(p.cost),
+            // Cashier sessions are not sent wholesale cost; store 0, not NaN.
+            cost: p.cost == null ? 0 : Number(p.cost) || 0,
             stock_quantity: Number(p.stock_quantity),
             low_stock_threshold: Number(p.low_stock_threshold),
           };
@@ -252,6 +274,9 @@ export async function pullCatalog(): Promise<{ ok: boolean; error?: string }> {
     if (data.permissions) await setJsonMeta(META.permissions, data.permissions);
     if (staffRes?.staff?.length) await cacheStaffList(staffRes.staff);
     await setMeta(META.lastCatalogPull, data.synced_at);
+    // Always rewritten after a full pull, so the stored version describes the
+    // copy now on the device (an older hub sends none).
+    await setMeta(META.catalogVersion, data.catalog_version || '');
     return { ok: true };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'Could not refresh the catalog' };

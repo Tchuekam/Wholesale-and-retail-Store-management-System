@@ -198,36 +198,6 @@ export async function cacheStaffList(staff: OfflineUser[]): Promise<void> {
   } catch {}
 }
 
-export interface PresetAccountInfo {
-  name: string;
-  email: string;
-  role: 'admin' | 'manager' | 'seller';
-  password: string;
-  pin: string;
-}
-
-export const PRESET_STAFF_ACCOUNTS: PresetAccountInfo[] = [
-  { name: 'Admin Store', email: 'admin@store.com', role: 'admin', password: 'admin123', pin: '1234' },
-  { name: 'Manager 1', email: 'manager1@store.com', role: 'manager', password: 'manager123', pin: '2221' },
-  { name: 'Manager 2', email: 'manager2@store.com', role: 'manager', password: 'manager123', pin: '2222' },
-  { name: 'Vendeur 1', email: 'vender1@store.com', role: 'seller', password: 'vender321', pin: '3211' },
-  { name: 'Vendeur 2', email: 'vender2@store.com', role: 'seller', password: 'vender321', pin: '3212' },
-  { name: 'Vendeur 3', email: 'vender3@store.com', role: 'seller', password: 'vender321', pin: '3213' },
-  { name: 'Vendeur 4', email: 'vender4@store.com', role: 'seller', password: 'vender321', pin: '3214' },
-  { name: 'Vendeur 5', email: 'vender5@store.com', role: 'seller', password: 'vender321', pin: '3215' },
-];
-
-export const DEFAULT_PRESET_USERS: OfflineUser[] = PRESET_STAFF_ACCOUNTS.map((acc, idx) => ({
-  id: idx + 1,
-  store_id: 1,
-  role: acc.role,
-  name: acc.name,
-  email: acc.email,
-  max_discount_percent: acc.role === 'admin' ? 100 : acc.role === 'manager' ? 20 : 10,
-  has_pin: true,
-  has_password: true,
-}));
-
 export function getCachedStaffList(): OfflineUser[] {
   try {
     const raw = localStorage.getItem('magida_cached_staff');
@@ -247,19 +217,10 @@ export function getCachedStaffList(): OfflineUser[] {
       list.push(record.user);
     }
   }
-  if (list.length > 0) return list;
-
-  return DEFAULT_PRESET_USERS;
+  return list;
 }
 
-/**
- * Has this device ever learned a real staff list?
- *
- * `getCachedStaffList()` deliberately falls back to the built-in emergency
- * accounts so the sign-in screen is never empty, which makes it useless for
- * answering "is this a fresh install?" — it is never empty. Anything deciding
- * between the welcome screen and the sign-in screen has to ask this instead.
- */
+/** Has this device ever learned a real staff list? */
 export function hasCachedStaff(): boolean {
   try {
     const raw = localStorage.getItem('magida_cached_staff');
@@ -292,175 +253,88 @@ export type OfflineLoginResult =
       lockoutSeconds?: number;
     };
 
-/** Offline PIN authentication for cashiers and managers. */
+/**
+ * Offline PIN authentication, against the PBKDF2 verifier saved the last time
+ * this account signed in online on this device. There is no built-in account
+ * to fall back to: an offline device only knows the people who have used it.
+ */
 export async function tryOfflinePinLogin(userIdOrEmail: number | string, pin: string): Promise<OfflineLoginResult> {
+  if (!offlineLoginSupported) return { ok: false, reason: 'unsupported' };
   const key = String(userIdOrEmail).trim().toLowerCase();
 
-  /** A failure from the stored-credential path, returned only if no preset matches. */
-  let deferred: OfflineLoginResult | null = null;
-
-  // 1. Check PBKDF2 verifiers in local store if supported
-  if (offlineLoginSupported) {
-    const all = readAllStored();
-    let stored: StoredCredential | null = all[key] || null;
-    if (!stored) {
-      for (const record of Object.values(all)) {
-        if (
-          String(record?.id) === key ||
-          record?.user?.email?.trim().toLowerCase() === key ||
-          record?.user?.name?.trim().toLowerCase() === key
-        ) {
-          stored = record;
-          break;
-        }
-      }
-    }
-
-    if (stored && stored.pin_verifier && stored.pin_salt) {
-      const lockout = checkPinLockout(stored.id);
-      if (lockout.locked) {
-        return { ok: false, reason: 'locked', lockoutSeconds: lockout.waitSeconds };
-      }
-
-      // A stale or non-matching stored record must not short-circuit the preset
-      // check below. The emergency accounts are the thing a shop reaches for
-      // when its own credential is the problem, so "your saved copy of this
-      // account expired" is the last moment to stop honouring them. The failure
-      // is remembered and returned only if the presets do not recognise the key
-      // either, so the message the user sees is still the accurate one.
-      if (isExpired(stored)) {
-        deferred = { ok: false, reason: 'expired' };
-      } else {
-        const candidate = await derive(pin, fromBase64(stored.pin_salt), stored.iterations);
-        if (constantTimeEquals(candidate, stored.pin_verifier)) {
-          resetPinFailures(stored.id);
-          return { ok: true, token: stored.token, user: stored.user };
-        }
-        recordPinFailure(stored.id);
-        deferred = { ok: false, reason: 'bad-pin' };
+  const all = readAllStored();
+  let stored: StoredCredential | null = all[key] || null;
+  if (!stored) {
+    for (const record of Object.values(all)) {
+      if (
+        String(record?.id) === key ||
+        record?.user?.email?.trim().toLowerCase() === key ||
+        record?.user?.name?.trim().toLowerCase() === key
+      ) {
+        stored = record;
+        break;
       }
     }
   }
 
-  // 2. Check preset accounts (e.g. Admin Store -> 1234, Manager 1 -> 2221, etc.)
-  const preset = PRESET_STAFF_ACCOUNTS.find(
-    (p, idx) =>
-      String(idx + 1) === key ||
-      p.email.toLowerCase() === key ||
-      p.name.toLowerCase() === key ||
-      (key === 'admin' && p.role === 'admin')
-  );
-  if (preset) {
-    if (preset.pin === pin) {
-      const idx = PRESET_STAFF_ACCOUNTS.indexOf(preset);
-      const user: OfflineUser = {
-        id: idx + 1,
-        store_id: 1,
-        role: preset.role,
-        name: preset.name,
-        email: preset.email,
-        max_discount_percent: preset.role === 'admin' ? 100 : preset.role === 'manager' ? 20 : 10,
-        has_pin: true,
-        has_password: true,
-      };
-      const token = `offline_jwt_${btoa(JSON.stringify({ id: user.id, role: user.role, email: user.email, offline: true }))}`;
-      if (offlineLoginSupported) {
-        rememberCredential(user.email, pin, token, user, true).catch(() => {});
-      }
-      return { ok: true, token, user };
-    }
-    return deferred ?? { ok: false, reason: 'bad-pin' };
+  if (!stored || !stored.pin_verifier || !stored.pin_salt) {
+    return { ok: false, reason: 'no-credential' };
   }
 
-  // There was a third path here: any account keyed 'admin', '1' or
-  // admin@store.local was accepted with the PIN 1234 or 0000, hardcoded, and
-  // handed back a full admin session. It was not the documented emergency
-  // access — that is PRESET_STAFF_ACCOUNTS above, which the Emergency
-  // Credentials screen actually lists — but a separate, invisible one, and
-  // onboarding now defaults an owner's email to admin@store.local, so every new
-  // store would have shipped with a working admin PIN of 1234 that nobody was
-  // told about and no screen could change. It is gone.
-  //
-  // Nobody is locked out by its removal: the documented preset accounts still
-  // work offline, real credentials still verify against the stored PBKDF2
-  // verifiers, and guest mode still opens the app with no credential at all.
-  return deferred ?? { ok: false, reason: 'bad-pin' };
+  const lockout = checkPinLockout(stored.id);
+  if (lockout.locked) {
+    return { ok: false, reason: 'locked', lockoutSeconds: lockout.waitSeconds };
+  }
+  if (isExpired(stored)) {
+    return { ok: false, reason: 'expired' };
+  }
+
+  const candidate = await derive(pin, fromBase64(stored.pin_salt), stored.iterations);
+  if (constantTimeEquals(candidate, stored.pin_verifier)) {
+    resetPinFailures(stored.id);
+    return { ok: true, token: stored.token, user: stored.user };
+  }
+  recordPinFailure(stored.id);
+  return { ok: false, reason: 'bad-pin' };
 }
 
-/** Offline password authentication for owners and managers. */
+/** Offline password authentication, against the verifier saved on this device. */
 export async function tryOfflineLogin(email: string, password: string): Promise<OfflineLoginResult> {
+  if (!offlineLoginSupported) return { ok: false, reason: 'unsupported' };
   const normalized = email.trim().toLowerCase();
 
-  /** A failure from the stored-credential path, returned only if no preset matches. */
-  let deferred: OfflineLoginResult | null = null;
-
-  // 1. First check if credentials were saved in PBKDF2 offline store
-  if (offlineLoginSupported) {
-    const all = readAllStored();
-    let stored: StoredCredential | null = all[normalized] || null;
-    if (!stored) {
-      for (const record of Object.values(all)) {
-        if (
-          record?.user?.name?.trim().toLowerCase() === normalized ||
-          record?.user?.email?.trim().toLowerCase() === normalized
-        ) {
-          stored = record;
-          break;
-        }
-      }
-    }
-    if (!stored) {
-      stored = readSingleStored();
-      if (stored && stored.email !== normalized && stored.user?.name?.trim().toLowerCase() !== normalized) {
-        stored = null;
-      }
-    }
-
-    if (stored) {
-      // An expired saved credential is remembered as the failure to report, but
-      // it does not end the attempt: the emergency accounts below are precisely
-      // what a shop uses when its own saved credential has gone stale.
-      if (isExpired(stored)) {
-        deferred = { ok: false, reason: 'expired' };
-      } else if (stored.verifier && stored.salt) {
-        const candidate = await derive(password, fromBase64(stored.salt), stored.iterations);
-        if (constantTimeEquals(candidate, stored.verifier)) {
-          return { ok: true, token: stored.token, user: stored.user };
-        }
+  const all = readAllStored();
+  let stored: StoredCredential | null = all[normalized] || null;
+  if (!stored) {
+    for (const record of Object.values(all)) {
+      if (
+        record?.user?.name?.trim().toLowerCase() === normalized ||
+        record?.user?.email?.trim().toLowerCase() === normalized
+      ) {
+        stored = record;
+        break;
       }
     }
   }
-
-  // 2. Check preset accounts (e.g. admin@store.com, admin, manager1@store.com, etc.)
-  const preset = PRESET_STAFF_ACCOUNTS.find(
-    (p) =>
-      p.email.toLowerCase() === normalized ||
-      p.name.toLowerCase() === normalized ||
-      (normalized === 'admin' && p.role === 'admin')
-  );
-  if (preset && preset.password === password) {
-    const idx = PRESET_STAFF_ACCOUNTS.indexOf(preset);
-    const user: OfflineUser = {
-      id: idx + 1,
-      store_id: 1,
-      role: preset.role,
-      name: preset.name,
-      email: preset.email,
-      max_discount_percent: preset.role === 'admin' ? 100 : preset.role === 'manager' ? 20 : 10,
-      has_pin: true,
-      has_password: true,
-    };
-    const token = `offline_jwt_${btoa(JSON.stringify({ id: user.id, role: user.role, email: user.email, offline: true }))}`;
-    if (offlineLoginSupported) {
-      rememberCredential(user.email, password, token, user, false).catch(() => {});
+  if (!stored) {
+    stored = readSingleStored();
+    if (stored && stored.email !== normalized && stored.user?.name?.trim().toLowerCase() !== normalized) {
+      stored = null;
     }
-    return { ok: true, token, user };
   }
 
-  // The password twin of the PIN backdoor removed above — 'admin123' or plain
-  // 'admin' for admin@store.local — is gone for the same reason. See the note in
-  // tryOfflinePinLogin.
-  return deferred ?? { ok: false, reason: 'bad-password' };
+  if (!stored || !stored.verifier || !stored.salt) {
+    return { ok: false, reason: 'bad-password' };
+  }
+  if (isExpired(stored)) {
+    return { ok: false, reason: 'expired' };
+  }
+
+  const candidate = await derive(password, fromBase64(stored.salt), stored.iterations);
+  if (constantTimeEquals(candidate, stored.verifier)) {
+    return { ok: true, token: stored.token, user: stored.user };
+  }
+  return { ok: false, reason: 'bad-password' };
 }
 
 export function offlineLoginMessage(

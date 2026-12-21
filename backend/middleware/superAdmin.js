@@ -3,11 +3,11 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
 const { JWT_SECRET, timingSafeHexEquals } = require('./auth');
+const { clientIp } = require('./rateLimit');
 
-const DEFAULT_DEV_EMAIL = 'owner@magida.app';
-const DEFAULT_DEV_PASS = 'magida-owner-2026';
+const DEFAULT_EMAIL = 'owner@magida.app';
 
-let _devNoticePrinted = false;
+let _notConfiguredNoticePrinted = false;
 
 function sha256Hex(value) {
   return crypto.createHash('sha256').update(String(value)).digest('hex');
@@ -18,38 +18,34 @@ function timingSafeStringMatch(a, b) {
   return timingSafeHexEquals(sha256Hex(a), sha256Hex(b));
 }
 
+/**
+ * Command Center credentials come only from the environment.
+ *
+ * There used to be a built-in fallback password, accepted whenever NODE_ENV was
+ * not 'production'. A LAN Hub started with start-magida-hub.cmd never sets
+ * NODE_ENV, so every such Hub exposed platform super-admin on the shop's wifi
+ * behind a password published in this repository, and let any store admin in
+ * as well. With nothing configured the Command Center is now simply off.
+ */
 function getConfiguredAuth() {
-  const email = (process.env.SUPER_ADMIN_EMAIL || DEFAULT_DEV_EMAIL).trim().toLowerCase();
+  const email = (process.env.SUPER_ADMIN_EMAIL || DEFAULT_EMAIL).trim().toLowerCase();
   const password = process.env.SUPER_ADMIN_PASSWORD ? process.env.SUPER_ADMIN_PASSWORD.trim() : '';
   const accessKey = process.env.SUPER_ADMIN_KEY ? process.env.SUPER_ADMIN_KEY.trim() : '';
   const allowStoreAdmin = String(process.env.SUPER_ADMIN_ALLOW_STORE_ADMIN || '').toLowerCase() === 'true';
-  const isProd = process.env.NODE_ENV === 'production';
   const hasExplicitCreds = Boolean(password || accessKey || allowStoreAdmin);
 
-  if (!isProd && !password && !accessKey && !_devNoticePrinted && process.env.NODE_ENV !== 'test') {
-    _devNoticePrinted = true;
+  if (!hasExplicitCreds && !_notConfiguredNoticePrinted && process.env.NODE_ENV !== 'test') {
+    _notConfiguredNoticePrinted = true;
     console.info(
-      `[command-center] Dev mode active — sign in at /command-center with ${email} / ${DEFAULT_DEV_PASS} (set SUPER_ADMIN_PASSWORD or SUPER_ADMIN_KEY in .env for production).`
+      '[command-center] Disabled: set SUPER_ADMIN_PASSWORD or SUPER_ADMIN_KEY (or SUPER_ADMIN_ALLOW_STORE_ADMIN=true) in backend/.env to enable it.'
     );
   }
 
-  return {
-    email,
-    password: password || (!isProd && !accessKey ? DEFAULT_DEV_PASS : ''),
-    accessKey,
-    allowStoreAdmin,
-    isProd,
-    hasExplicitCreds,
-    isDevDefault: !isProd && !password && !accessKey,
-  };
+  return { email, password, accessKey, allowStoreAdmin, hasExplicitCreds };
 }
 
 function extractClientIp(req) {
-  const forwarded = req?.headers?.['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0].trim();
-  }
-  return req?.ip || req?.socket?.remoteAddress || null;
+  return clientIp(req);
 }
 
 /**
@@ -58,12 +54,12 @@ function extractClientIp(req) {
 async function verifySuperAdminCredentials({ email, password, access_key }) {
   const cfg = getConfiguredAuth();
 
-  if (cfg.isProd && !cfg.hasExplicitCreds) {
+  if (!cfg.hasExplicitCreds) {
     return {
       ok: false,
       status: 503,
       error:
-        'Command Center authentication is not configured in production. Set SUPER_ADMIN_PASSWORD, SUPER_ADMIN_KEY, or SUPER_ADMIN_ALLOW_STORE_ADMIN=true.',
+        'Command Center authentication is not configured on this server. Set SUPER_ADMIN_PASSWORD, SUPER_ADMIN_KEY, or SUPER_ADMIN_ALLOW_STORE_ADMIN=true.',
     };
   }
 
@@ -102,8 +98,8 @@ async function verifySuperAdminCredentials({ email, password, access_key }) {
     }
   }
 
-  // 2b. Optional Store Admin fallback (when explicitly enabled or in dev fallback mode)
-  if (cfg.allowStoreAdmin || cfg.isDevDefault) {
+  // 2b. Store administrators, only when the operator has explicitly allowed it.
+  if (cfg.allowStoreAdmin) {
     try {
       const { rows } = await pool.query(
         `SELECT id, name, email, password_hash, is_passwordless
@@ -150,7 +146,7 @@ function signSuperAdminToken({ email, name }) {
 async function requireSuperAdmin(req, res, next) {
   const cfg = getConfiguredAuth();
 
-  if (cfg.isProd && !cfg.hasExplicitCreds) {
+  if (!cfg.hasExplicitCreds) {
     return res.status(503).json({
       error: 'Command Center authentication is not configured on this server.',
     });

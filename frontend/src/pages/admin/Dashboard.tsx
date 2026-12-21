@@ -1,12 +1,12 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   TrendingUp, Receipt, AlertTriangle, RefreshCw, WifiOff, Wallet, Boxes,
-  ShoppingBag, ChevronRight, ArrowUpRight, Clock, Sparkles, User, ArrowRight, Camera, CreditCard,
+  ShoppingBag, ChevronRight, Clock, User, Camera, CreditCard, ScanLine,
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../../lib/api';
 import { getOfflineDashboardMetrics, getUnsyncedTodaySales } from '../../lib/offlineData';
-import { formatMoney, formatNumber, formatTime, paymentLabel, getLocale } from '../../lib/format';
+import { formatMoney, formatNumber, formatTime, paymentLabel, getLocale, capitalizeFirst } from '../../lib/format';
 import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
 import { MagidaBrain } from '../../components/MagidaBrain';
 import { PromoBanner } from '../../components/PromoBanner';
@@ -46,6 +46,8 @@ interface DashboardData {
     created_at: string;
     seller_name: string;
     item_count: string;
+    /** Recorded on this device and not on the store computer yet. */
+    unsynced?: boolean;
   }[];
   dues_summary?: {
     open_payable: number;
@@ -64,10 +66,39 @@ export default function Dashboard() {
   const [unsyncedMergedCount, setUnsyncedMergedCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  // Set when a background refresh failed while figures were already on screen:
+  // the last good figures stay up with a note instead of being replaced by an error page.
+  const [staleSince, setStaleSince] = useState<Date | null>(null);
+  const hasDataRef = useRef(false);
+  const lastLoadedAtRef = useRef<Date | null>(null);
+  const requestSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
 
-  const load = useCallback(async (isRefresh = false) => {
-    if (isRefresh) setRefreshing(true);
-    setError(null);
+  const load = useCallback(async (mode: 'initial' | 'manual' | 'background' = 'initial') => {
+    if (mode === 'background' && inFlightRef.current) return;
+    const seq = ++requestSeqRef.current;
+    const isCurrent = () => seq === requestSeqRef.current;
+    inFlightRef.current = true;
+    if (mode === 'manual') setRefreshing(true);
+    const keepOnFailure = mode !== 'initial' && hasDataRef.current;
+    const showError = (message: string) => {
+      if (!isCurrent()) return;
+      if (keepOnFailure) {
+        setStaleSince(lastLoadedAtRef.current);
+      } else {
+        setError(message);
+      }
+    };
+    const accept = (next: DashboardData, offline: boolean, unsynced: number) => {
+      if (!isCurrent()) return;
+      hasDataRef.current = true;
+      lastLoadedAtRef.current = new Date();
+      setError(null);
+      setStaleSince(null);
+      setOfflineMode(offline);
+      setUnsyncedMergedCount(unsynced);
+      setData(next);
+    };
     try {
       const res = await api.get<DashboardData>('/reports/dashboard', { timeout: 6000 });
       const recentList = Array.isArray(res?.recent_sales) ? res.recent_sales : [];
@@ -125,21 +156,20 @@ export default function Dashboard() {
         mergedRecent.unshift({
           id: sale.local_id,
           local_id: sale.local_id,
-          receipt_number: sale.receipt_number || 'Pending',
+          receipt_number: sale.receipt_number || null,
           total: String(sale.total),
           payment_method: sale.payment_method,
           created_at: sale.created_at,
-          seller_name: sale.seller_name || 'Seller',
+          seller_name: sale.seller_name || '',
           item_count: String(sale.items?.length || 1),
+          unsynced: true,
         });
       }
 
       const baseNet = res.today_net_profit ?? res.today_profit;
       const mergedNet = baseNet + (extraRevenue - extraCost);
 
-      setOfflineMode(false);
-      setUnsyncedMergedCount(unsyncedToday.length);
-      setData({
+      accept({
         ...res,
         today_revenue: (Number(res.today_revenue) || 0) + extraRevenue,
         today_sales_count: (Number(res.today_sales_count) || 0) + unsyncedToday.length,
@@ -159,21 +189,18 @@ export default function Dashboard() {
             revenue: String(info.revenue),
           }))
           .sort((a, b) => Number(b.revenue) - Number(a.revenue)),
-      });
+      }, false, unsyncedToday.length);
     } catch (apiErr: any) {
-      // Only fall back to local device IndexedDB when the Hub is genuinely offline/unreachable.
-      // Auth (401/403) or backend 5xx errors must surface clearly instead of masking Hub data with 0 FCFA.
+      // Fall back to this device's own records only when the store computer is
+      // unreachable. Auth or server errors must show as errors, not as a day of zero sales.
       if (!shouldFallBackOffline(apiErr)) {
-        setOfflineMode(false);
-        setError(apiErr?.message || 'Could not load the dashboard');
+        showError(apiErr?.message || t('dash.loadFailed'));
         return;
       }
 
       try {
         const off = await getOfflineDashboardMetrics();
-        setOfflineMode(true);
-        setUnsyncedMergedCount(off.pendingSyncCount);
-        setData({
+        accept({
           today_revenue: off.todaySalesTotal,
           today_sales_count: off.todaySalesCount,
           today_discount: off.todayDiscountTotal,
@@ -203,34 +230,44 @@ export default function Dashboard() {
           recent_sales: (off.recentSales || []).map((s) => ({
             id: s.local_id,
             local_id: s.local_id,
-            receipt_number: s.receipt_number || 'Receipt',
+            receipt_number: s.receipt_number || null,
             total: String(s.total),
             payment_method: s.payment_method,
             created_at: s.created_at,
-            seller_name: s.seller_name || 'Seller',
+            seller_name: s.seller_name || '',
             item_count: String(s.items?.length || 1),
+            unsynced: s.status !== 'synced',
           })),
-        });
+        }, true, off.pendingSyncCount);
       } catch (err: any) {
-        setError(err.message || 'Could not load the dashboard');
+        showError(err?.message || t('dash.loadFailed'));
       }
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (isCurrent()) {
+        inFlightRef.current = false;
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
-    load();
-    const timer = setInterval(() => {
-      load(true);
-    }, 10000);
-    return () => clearInterval(timer);
+    load('initial');
+    // Live figures while the screen is in front; nothing while it is hidden.
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') load('background');
+    };
+    const timer = setInterval(refreshIfVisible, 10000);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+    };
   }, [load]);
 
   if (loading) {
     return (
-      <div className="space-y-6 max-w-6xl animate-fade-in">
+      <div className="space-y-6 max-w-6xl animate-fade-in" aria-busy="true">
         <div className="flex items-center justify-between">
           <Skeleton className="h-8 w-48 rounded-2xl" />
           <Skeleton className="h-9 w-28 rounded-full" />
@@ -254,17 +291,17 @@ export default function Dashboard() {
 
   if (error) {
     return (
-      <div className="card p-8 text-center max-w-md mx-auto mt-8 animate-scale-in">
+      <div className="card p-8 text-center max-w-md mx-auto mt-8 animate-pop-in" role="alert">
         <div className="w-12 h-12 rounded-2xl bg-stone-100 dark:bg-stone-800 text-stone-500 flex items-center justify-center mx-auto mb-3">
           <WifiOff size={22} />
         </div>
         <div className="font-display font-bold text-base text-ink-900 dark:text-ink-50 mb-1">
           {t('dash.needsConnection')}
         </div>
-        <p className="text-xs text-stone-400 mb-5">
+        <p className="text-xs text-stone-500 mb-5">
           {t('dash.needsConnectionBody', { error })}
         </p>
-        <button onClick={() => load()} className="btn-primary mx-auto">
+        <button onClick={() => load('manual')} className="btn-primary mx-auto">
           <RefreshCw size={14} /> {t('common.retry')}
         </button>
       </div>
@@ -273,10 +310,12 @@ export default function Dashboard() {
 
   if (!data) return null;
 
-  const netProfit = data.today_net_profit ?? data.today_profit;
+  const netProfit = Number(data.today_net_profit ?? data.today_profit) || 0;
   const margin = data.today_revenue > 0 ? (netProfit / data.today_revenue) * 100 : 0;
+  const averageSale = data.today_sales_count > 0 ? data.today_revenue / data.today_sales_count : 0;
+  const overdueDues = data.dues_summary?.overdue_count || 0;
 
-  // Real two-hour revenue activity bars from PostgreSQL / local Dexie sales (zero mock data)
+  // Two-hour revenue buckets from the store's (or this device's) real sales.
   const hourlyBuckets: HourlyBucket[] =
     Array.isArray(data.hourly_sales) && data.hourly_sales.length === 12
       ? data.hourly_sales
@@ -288,19 +327,37 @@ export default function Dashboard() {
         }));
   const maxSlotRev = Math.max(0, ...hourlyBuckets.map((b) => Number(b.revenue) || 0));
   const peakSlotIdx = maxSlotRev > 0 ? hourlyBuckets.findIndex((b) => Number(b.revenue) === maxSlotRev) : -1;
+  const peakLabel =
+    peakSlotIdx >= 0
+      ? `${String(peakSlotIdx * 2).padStart(2, '0')}h–${String((peakSlotIdx * 2 + 2) % 24).padStart(2, '0')}h`
+      : null;
+
+  const payments = data.payment_methods_today || [];
+  const paymentsTotal = payments.reduce((sum, p) => sum + (Number(p.revenue) || 0), 0);
+  const sellers = data.by_seller_today || [];
+  const salesCountLabel = (count: number) =>
+    count === 1 ? t('dash.saleOne') : t('dash.saleMany', { count: formatNumber(count, 0) });
 
   return (
     <div className="space-y-6 max-w-6xl">
-      {/* Offline / local-merge status notice so totals are never misleading */}
       {offlineMode && (
         <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/50 flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
           <div className="flex items-center gap-2 min-w-0">
             <WifiOff size={15} className="shrink-0 text-amber-600" />
-            <span className="font-medium">
-              {t('sync.offline')} — showing local device sales only. Reconnect to Store Hub for store-wide totals.
-            </span>
+            <span className="font-medium">{t('dash.offlineNotice')}</span>
           </div>
-          <button onClick={() => load(true)} className="shrink-0 font-bold underline">
+          <button onClick={() => load('manual')} className="shrink-0 font-bold underline">
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
+      {!offlineMode && staleSince && (
+        <div className="p-3.5 rounded-2xl bg-stone-100 dark:bg-stone-900 border border-stone-200 dark:border-stone-800 flex items-center justify-between gap-3 text-xs text-stone-700 dark:text-stone-300" role="status">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle size={15} className="shrink-0 text-amber-600" />
+            <span className="font-medium">{t('dash.staleNotice', { time: formatTime(staleSince.toISOString()) })}</span>
+          </div>
+          <button onClick={() => load('manual')} className="shrink-0 font-bold underline">
             {t('common.retry')}
           </button>
         </div>
@@ -308,145 +365,98 @@ export default function Dashboard() {
       {!offlineMode && unsyncedMergedCount > 0 && (
         <div className="px-3.5 py-2.5 rounded-2xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200/70 dark:border-sky-800/50 flex items-center gap-2 text-xs text-sky-900 dark:text-sky-200 font-medium">
           <Clock size={14} className="shrink-0 text-sky-600" />
-          <span>Includes {unsyncedMergedCount} local sale(s) waiting to sync to Store Hub.</span>
+          <span>
+            {unsyncedMergedCount === 1
+              ? t('dash.unsyncedOne')
+              : t('dash.unsyncedMany', { count: unsyncedMergedCount })}
+          </span>
         </div>
       )}
-      {/* 1. Header with Calm Spacing */}
+
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="page-title">{t('common.today')}</h1>
-          <p className="meta-label capitalize mt-0.5">
-            {new Date().toLocaleDateString(getLocale(), { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
+          <p className="meta-label mt-0.5">
+            {capitalizeFirst(
+              new Date().toLocaleDateString(getLocale(), { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+            )}
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          <button
-            onClick={() => load(true)}
-            disabled={refreshing}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white dark:bg-stone-900 border border-stone-200/80 dark:border-stone-800 text-stone-700 dark:text-stone-300 text-xs font-semibold hover:bg-stone-50 transition active:scale-95 shadow-xs"
-          >
-            <RefreshCw size={13} className={refreshing ? 'animate-spin text-stone-900 dark:text-stone-100' : ''} />
-            <span>{t('common.refresh')}</span>
-          </button>
-        </div>
+        <button
+          onClick={() => load('manual')}
+          disabled={refreshing}
+          className="btn-secondary self-start sm:self-auto"
+        >
+          <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />
+          <span>{t('common.refresh')}</span>
+        </button>
       </div>
 
-      {/* Onboarding & Public Launch Readiness Checklist (auto-hides when done or dismissed) */}
       <LaunchChecklist
         productCount={data.product_count}
         salesCount={data.today_sales_count + (data.recent_sales?.length || 0)}
       />
 
-      {/* Smart AI Vision & Dues Quick Action Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-        <Link
-          to="/admin/vision?mode=digitize"
-          className="card card-hover p-3.5 flex items-center gap-3 group"
-        >
-          <div className="w-10 h-10 rounded-2xl bg-royal-50 text-royal-600 flex items-center justify-center shrink-0">
-            <Sparkles size={18} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{t('digitalizer.title')}</div>
-            <div className="text-[11px] text-stone-400 truncate">{t('vision.modeDigitize')}</div>
-          </div>
-          <ChevronRight size={15} className="text-stone-300 group-hover:translate-x-0.5 transition" />
-        </Link>
-
-        <Link
-          to="/admin/vision?mode=receipt"
-          className="card card-hover p-3.5 flex items-center gap-3 group"
-        >
-          <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
-            <Camera size={18} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{t('receiptScan.title')}</div>
-            <div className="text-[11px] text-stone-400 truncate">{t('dues.snapReceipt')}</div>
-          </div>
-          <ChevronRight size={15} className="text-stone-300 group-hover:translate-x-0.5 transition" />
-        </Link>
-
-        <Link
+        <QuickLink to="/admin/vision?mode=digitize" icon={<ScanLine size={18} />} title={t('digitalizer.title')} />
+        <QuickLink to="/admin/vision?mode=receipt" icon={<Camera size={18} />} title={t('receiptScan.title')} />
+        <QuickLink
           to="/admin/dues"
-          className="card card-hover p-3.5 flex items-center gap-3 group"
-        >
-          <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
-            (data.dues_summary?.overdue_count || 0) > 0
-              ? 'bg-rose-50 text-rose-600'
-              : 'bg-amber-50 text-amber-700'
-          }`}>
-            <CreditCard size={18} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-bold text-ink-900 dark:text-ink-50 flex items-center gap-1.5">
+          icon={<CreditCard size={18} />}
+          tone={overdueDues > 0 ? 'danger' : 'neutral'}
+          title={
+            <span className="flex items-center gap-1.5">
               <span className="truncate">{t('nav.dues')}</span>
-              {(data.dues_summary?.overdue_count || 0) > 0 && (
-                <span className="badge-danger !px-1.5 !py-0 !text-[10px]">
-                  {data.dues_summary?.overdue_count}
+              {overdueDues > 0 && (
+                <span className="badge-danger !px-1.5 !py-0 !text-[10px]" aria-label={t('dash.overdueCount', { count: overdueDues })}>
+                  {overdueDues}
                 </span>
               )}
-            </div>
-            <div className="text-[11px] text-stone-500 tabular-nums truncate">
+            </span>
+          }
+          detail={
+            <span className="tabular-nums">
               {formatMoney(data.dues_summary?.open_payable || 0)} · {data.dues_summary?.open_payable_count || 0} {t('dues.openAccounts')}
-            </div>
-          </div>
-          <ChevronRight size={15} className="text-stone-300 group-hover:translate-x-0.5 transition" />
-        </Link>
+            </span>
+          }
+        />
       </div>
 
-      {/* 2. Hero Performance Card (Tactile Overview + Mini Sparkline Histogram) */}
-      <div className="card p-5 sm:p-7 relative overflow-hidden">
+      <div className="card p-5 sm:p-7">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-          <div className="space-y-3 min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-stone-400 uppercase tracking-wider">Performance Overview</span>
-              {margin > 0 && (
-                <span className="badge badge-success">
-                  <ArrowUpRight size={11} /> +{margin.toFixed(0)}% Margin
-                </span>
-              )}
+          <div className="space-y-1 min-w-0">
+            <div className="meta-label">{t('dash.revenue')}</div>
+            <div className="text-3xl sm:text-4xl font-display font-extrabold text-ink-900 dark:text-ink-50 tabular-nums">
+              {formatMoney(data.today_revenue)}
             </div>
-            <div>
-              <div className="text-3xl sm:text-4xl font-display font-extrabold text-ink-900 dark:text-ink-50 tabular-nums">
-                {formatMoney(data.today_revenue)}
+            {data.today_discount > 0 && (
+              <div className="text-xs text-stone-500 font-medium">
+                {t('dash.afterDiscount', { amount: formatMoney(data.today_discount) })}
               </div>
-              <div className="text-xs text-stone-400 font-medium mt-1">
-                {formatMoney(netProfit)} net profit
-                {data.today_expenses ? ` (after ${formatMoney(data.today_expenses)} expenses)` : ''} · {data.today_sales_count} transactions
-              </div>
-            </div>
-            <div className="pt-1 flex items-center gap-2">
-              <Link
-                to="/admin/sales"
-                className="pill-action text-xs"
-              >
-                <span>View Full Sales Log</span>
-                <ChevronRight size={14} />
-              </Link>
-            </div>
+            )}
           </div>
 
-          {/* Minimalist Micro Bar Matrix (Inspired by Reference Visual Aesthetic) */}
-          <div className="inset-well p-4 flex flex-col justify-between w-full md:w-64 h-32 shrink-0">
-            <div className="flex items-center justify-between text-[11px] font-semibold text-stone-400">
-              <span>Hourly Activity</span>
-              <span className="text-stone-700 dark:text-stone-200">{formatNumber(data.today_units_sold)} items sold</span>
+          <div className="inset-well p-4 flex flex-col justify-between w-full md:w-72 h-32 shrink-0">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-stone-500">
+              <span>{t('dash.salesByHour')}</span>
+              {peakLabel && (
+                <span className="text-stone-700 dark:text-stone-200 tabular-nums">{t('dash.busiest', { slot: peakLabel })}</span>
+              )}
             </div>
-            <div className="flex items-end justify-between gap-1.5 h-16 pt-2">
+            <div className="flex items-end justify-between gap-1.5 h-16 pt-2" role="img" aria-label={t('dash.salesByHour')}>
               {hourlyBuckets.map((bucket, idx) => {
                 const pct = maxSlotRev > 0 ? Math.max(bucket.revenue > 0 ? 12 : 4, Math.round((bucket.revenue / maxSlotRev) * 100)) : 6;
                 return (
                   <div
                     key={bucket.slot}
-                    title={`${bucket.label}: ${formatMoney(bucket.revenue)} (${bucket.sales_count})`}
+                    title={`${bucket.label}: ${formatMoney(bucket.revenue)} · ${salesCountLabel(Number(bucket.sales_count) || 0)}`}
                     className="flex-1 flex flex-col justify-end items-center h-full group"
                   >
                     <div
                       style={{ height: `${pct}%` }}
-                      className={`w-full rounded-sm transition-all duration-300 ${
-                        idx === peakSlotIdx && maxSlotRev > 0
+                      className={`w-full rounded-sm transition-[height] duration-300 ${
+                        idx === peakSlotIdx
                           ? 'bg-stone-900 dark:bg-stone-100'
                           : bucket.revenue > 0
                           ? 'bg-stone-400/90 dark:bg-stone-500 group-hover:bg-stone-600'
@@ -461,42 +471,29 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* Promotional Ads & Broadcasts Banner */}
       <PromoBanner />
 
-      {/* 3. Magida Brain — Intelligence & Proactive Briefing */}
       <MagidaBrain />
 
-      {/* 4. Headline Figures Grid (Tactile Squircle Cards) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <StatCard
-          icon={TrendingUp}
-          label={t('dash.revenue')}
-          value={formatMoney(data.today_revenue)}
-          hint={data.today_discount > 0 ? t('dash.afterDiscount', { amount: formatMoney(data.today_discount) }) : undefined}
-          badge={margin > 0 ? `${margin.toFixed(0)}% Margin` : undefined}
-        />
-        <StatCard
-          icon={Receipt}
-          label={t('dash.transactions')}
-          value={String(data.today_sales_count)}
-          hint="Completed at till"
-        />
+        <StatCard icon={Receipt} label={t('dash.transactions')} value={formatNumber(data.today_sales_count, 0)} />
+        <StatCard icon={ShoppingBag} label={t('dash.averageSale')} value={formatMoney(averageSale)} />
         <StatCard
           icon={Wallet}
           label={t('dash.profit')}
-          value={formatMoney(data.today_profit)}
-          hint={data.today_revenue > 0 ? t('dash.margin', { percent: margin.toFixed(0) }) : undefined}
+          value={formatMoney(netProfit)}
+          negative={netProfit < 0}
+          hint={
+            data.today_expenses
+              ? t('dash.afterExpenses', { amount: formatMoney(data.today_expenses) })
+              : data.today_revenue > 0
+              ? t('dash.margin', { percent: margin.toFixed(0) })
+              : undefined
+          }
         />
-        <StatCard
-          icon={ShoppingBag}
-          label={t('dash.itemsSold')}
-          value={formatNumber(data.today_units_sold, 0)}
-          hint="Units moved today"
-        />
+        <StatCard icon={TrendingUp} label={t('dash.itemsSold')} value={formatNumber(data.today_units_sold, 0)} />
       </div>
 
-      {/* 5. Inventory Valuation Overview */}
       <div className="card p-5 sm:p-6">
         <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2">
@@ -512,30 +509,13 @@ export default function Dashboard() {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div className="inset-well p-4">
-            <div className="meta-label mb-1">{t('dash.costValue')}</div>
-            <div className="font-display font-extrabold text-lg sm:text-xl text-ink-900 dark:text-ink-50 tabular-nums">
-              {formatMoney(data.inventory_cost_value)}
-            </div>
-          </div>
-          <div className="inset-well p-4">
-            <div className="meta-label mb-1">{t('dash.retailValue')}</div>
-            <div className="font-display font-extrabold text-lg sm:text-xl text-ink-900 dark:text-ink-50 tabular-nums">
-              {formatMoney(data.inventory_retail_value)}
-            </div>
-          </div>
-          <div className="inset-well p-4">
-            <div className="meta-label mb-1">{t('dash.activeProducts')}</div>
-            <div className="font-display font-extrabold text-lg sm:text-xl text-ink-900 dark:text-ink-50 tabular-nums">
-              {formatNumber(data.product_count, 0)} items cataloged
-            </div>
-          </div>
+          <ValueTile label={t('dash.costValue')} value={formatMoney(data.inventory_cost_value)} />
+          <ValueTile label={t('dash.retailValue')} value={formatMoney(data.inventory_retail_value)} />
+          <ValueTile label={t('dash.activeProducts')} value={formatNumber(data.product_count, 0)} />
         </div>
       </div>
 
-      {/* 6. Dual-Column Tactical Panels */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
-        {/* Low Stock Watchlist */}
         <Panel
           title={t('dash.lowStock')}
           icon={<AlertTriangle size={17} className="text-amber-500" />}
@@ -555,7 +535,9 @@ export default function Dashboard() {
               <div key={p.id} className="inset-well p-3 flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{p.name}</div>
-                  <div className="text-[11px] text-stone-400">Threshold: {p.low_stock_threshold} {p.unit}</div>
+                  <div className="text-[11px] text-stone-500">
+                    {t('dash.alertLevel', { amount: `${formatNumber(Number(p.low_stock_threshold) || 0)} ${p.unit}` })}
+                  </div>
                 </div>
                 <span className={isZero ? 'badge badge-danger' : 'badge badge-warning'}>
                   {isZero ? t('pos.outOfStock') : `${formatNumber(qty)} ${p.unit}`}
@@ -565,21 +547,20 @@ export default function Dashboard() {
           })}
         </Panel>
 
-        {/* Best Sellers Today */}
         <Panel
           title={t('dash.topProducts')}
           icon={<TrendingUp size={17} className="text-stone-400" />}
           empty={(data.top_products_today || []).length === 0 ? t('dash.noSalesToday') : null}
         >
           {(data.top_products_today || []).slice(0, 6).map((p, i) => (
-            <div key={i} className="inset-well p-3 flex items-center justify-between gap-3">
+            <div key={`${p.product_name}-${i}`} className="inset-well p-3 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="w-5 h-5 rounded-full bg-stone-200 dark:bg-stone-800 text-[10px] font-bold text-stone-600 dark:text-stone-300 flex items-center justify-center shrink-0">
                   {i + 1}
                 </span>
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{p.product_name}</div>
-                  <div className="text-[11px] text-stone-400">×{formatNumber(p.units_sold)} sold</div>
+                  <div className="text-[11px] text-stone-500">{t('dash.soldCount', { count: formatNumber(Number(p.units_sold) || 0) })}</div>
                 </div>
               </div>
               <div className="text-xs font-extrabold text-ink-900 dark:text-ink-50 tabular-nums shrink-0">
@@ -588,9 +569,53 @@ export default function Dashboard() {
             </div>
           ))}
         </Panel>
+
+        <Panel
+          title={t('dash.paymentMethods')}
+          icon={<Wallet size={17} className="text-stone-400" />}
+          empty={payments.length === 0 ? t('dash.noPayments') : null}
+        >
+          {payments.map((p) => {
+            const revenue = Number(p.revenue) || 0;
+            const share = paymentsTotal > 0 ? Math.round((revenue / paymentsTotal) * 100) : 0;
+            return (
+              <div key={p.payment_method} className="inset-well p-3">
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <span className="font-bold text-ink-900 dark:text-ink-50 truncate">{paymentLabel(p.payment_method, t)}</span>
+                  <span className="font-extrabold tabular-nums text-ink-900 dark:text-ink-50 shrink-0">{formatMoney(revenue)}</span>
+                </div>
+                <div className="mt-2 flex items-center gap-3">
+                  <div className="h-1.5 flex-1 rounded-full bg-stone-200 dark:bg-stone-800 overflow-hidden">
+                    <div className="h-full rounded-full bg-stone-700 dark:bg-stone-300" style={{ width: `${share}%` }} />
+                  </div>
+                  <span className="text-[11px] text-stone-500 tabular-nums shrink-0">
+                    {salesCountLabel(Number(p.sales_count) || 0)} · {share}%
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </Panel>
+
+        <Panel
+          title={t('dash.bySeller')}
+          icon={<User size={17} className="text-stone-400" />}
+          empty={sellers.length === 0 ? t('dash.noSalesToday') : null}
+        >
+          {sellers.slice(0, 6).map((s, i) => (
+            <div key={`${s.seller_name}-${i}`} className="inset-well p-3 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{s.seller_name || t('staff.roleSeller')}</div>
+                <div className="text-[11px] text-stone-500">{salesCountLabel(Number(s.sales_count) || 0)}</div>
+              </div>
+              <div className="text-xs font-extrabold text-ink-900 dark:text-ink-50 tabular-nums shrink-0">
+                {formatMoney(s.revenue)}
+              </div>
+            </div>
+          ))}
+        </Panel>
       </div>
 
-      {/* 7. Recent Transactions (Clean Timeline) */}
       <div className="card p-5 sm:p-6">
         <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2">
@@ -603,43 +628,55 @@ export default function Dashboard() {
         </div>
 
         {(data.recent_sales || []).length === 0 ? (
-          <p className="text-xs text-stone-400 py-6 text-center">{t('dash.noSales')}</p>
+          <p className="text-xs text-stone-500 py-6 text-center">{t('dash.noSales')}</p>
         ) : (
           <div className="space-y-2">
-            {(data.recent_sales || []).slice(0, 8).map((s) => (
-              <Link
-                key={s.id}
-                to={`/admin/sales?open=${s.id}`}
-                className="inset-well p-3.5 flex items-center justify-between gap-3 hover:border-stone-300 dark:hover:border-stone-700 transition"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-8 h-8 rounded-full bg-stone-200 dark:bg-stone-800 text-stone-700 dark:text-stone-300 flex items-center justify-center font-bold text-xs shrink-0">
-                    <User size={14} />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">
-                      {s.receipt_number || `Sale #${s.id}`}
+            {(data.recent_sales || []).slice(0, 8).map((s) => {
+              // Sales still on this device have no server id yet, so there is no
+              // detail page to open.
+              const serverId = !s.unsynced && /^\d+$/.test(String(s.id)) ? String(s.id) : null;
+              const body = (
+                <>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate flex items-center gap-1.5">
+                        <span className="truncate">{s.receipt_number || t('dash.saleNumber', { id: serverId ?? '—' })}</span>
+                        {s.unsynced && <span className="badge badge-warning !text-[10px] shrink-0">{t('dash.notSynced')}</span>}
+                      </div>
+                      <div className="text-[11px] text-stone-500 flex items-center gap-1.5 mt-0.5 truncate">
+                        <Clock size={11} />
+                        <span>{formatTime(s.created_at)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="truncate">{s.seller_name || t('staff.roleSeller')}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{t(Number(s.item_count) === 1 ? 'pos.item' : 'pos.items', { count: s.item_count })}</span>
+                      </div>
                     </div>
-                    <div className="text-[11px] text-stone-400 flex items-center gap-1.5 mt-0.5 truncate">
-                      <Clock size={11} />
-                      <span>{formatTime(s.created_at)}</span>
-                      <span>·</span>
-                      <span>{s.seller_name}</span>
-                      <span>·</span>
-                      <span>{t(Number(s.item_count) === 1 ? 'pos.item' : 'pos.items', { count: s.item_count })}</span>
-                    </div>
                   </div>
-                </div>
 
-                <div className="flex items-center gap-3 shrink-0">
-                  <span className="badge badge-neutral capitalize">{s.payment_method}</span>
-                  <span className="font-display font-extrabold text-sm text-ink-900 dark:text-ink-50 tabular-nums">
-                    {formatMoney(s.total)}
-                  </span>
-                  <ChevronRight size={14} className="text-stone-400 shrink-0" />
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className="badge badge-neutral hidden sm:inline-flex">{paymentLabel(s.payment_method || 'cash', t)}</span>
+                    <span className="font-display font-extrabold text-sm text-ink-900 dark:text-ink-50 tabular-nums">
+                      {formatMoney(s.total)}
+                    </span>
+                    {serverId && <ChevronRight size={14} className="text-stone-400 shrink-0" />}
+                  </div>
+                </>
+              );
+              return serverId ? (
+                <Link
+                  key={s.id}
+                  to={`/admin/sales?open=${serverId}`}
+                  className="inset-well p-3.5 flex items-center justify-between gap-3 hover:border-stone-300 dark:hover:border-stone-700 transition"
+                >
+                  {body}
+                </Link>
+              ) : (
+                <div key={s.id} className="inset-well p-3.5 flex items-center justify-between gap-3">
+                  {body}
                 </div>
-              </Link>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -647,38 +684,77 @@ export default function Dashboard() {
   );
 }
 
-/* --------------------------------------------------------------------------
-   Sub-Components
-   -------------------------------------------------------------------------- */
+function QuickLink({
+  to,
+  icon,
+  title,
+  detail,
+  tone = 'neutral',
+}: {
+  to: string;
+  icon: React.ReactNode;
+  title: React.ReactNode;
+  detail?: React.ReactNode;
+  tone?: 'neutral' | 'danger';
+}) {
+  return (
+    <Link to={to} className="card card-hover p-3.5 flex items-center gap-3 group">
+      <div
+        className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+          tone === 'danger'
+            ? 'bg-danger-soft dark:bg-danger/20 text-danger'
+            : 'bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-200'
+        }`}
+      >
+        {icon}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{title}</div>
+        {detail && <div className="text-[11px] text-stone-500 truncate">{detail}</div>}
+      </div>
+      <ChevronRight size={15} className="text-stone-300 group-hover:translate-x-0.5 transition shrink-0" />
+    </Link>
+  );
+}
 
 function StatCard({
   icon: Icon,
   label,
   value,
   hint,
-  badge,
+  negative = false,
 }: {
   icon: typeof TrendingUp;
   label: string;
   value: string;
   hint?: string;
-  badge?: string;
+  negative?: boolean;
 }) {
   return (
     <div className="card p-4 sm:p-5 flex flex-col justify-between">
-      <div className="flex items-center justify-between mb-3">
-        <div className="w-9 h-9 rounded-2xl bg-stone-100 dark:bg-stone-800 text-stone-800 dark:text-stone-200 flex items-center justify-center shadow-xs">
-          <Icon size={17} strokeWidth={2.2} />
-        </div>
-        {badge && <span className="badge badge-success text-[10px]">{badge}</span>}
+      <div className="w-9 h-9 mb-3 rounded-2xl bg-stone-100 dark:bg-stone-800 text-stone-800 dark:text-stone-200 flex items-center justify-center">
+        <Icon size={17} strokeWidth={2.2} />
       </div>
-      <div>
+      <div className="min-w-0">
         <div className="meta-label mb-0.5">{label}</div>
-        <div className="font-display font-extrabold text-xl sm:text-2xl text-ink-900 dark:text-ink-50 tabular-nums">
+        <div
+          className={`font-display font-extrabold text-lg sm:text-2xl tabular-nums truncate ${
+            negative ? 'text-danger' : 'text-ink-900 dark:text-ink-50'
+          }`}
+        >
           {value}
         </div>
-        {hint && <div className="text-[11px] text-stone-400 mt-1 truncate">{hint}</div>}
+        {hint && <div className="text-[11px] text-stone-500 mt-1 truncate">{hint}</div>}
       </div>
+    </div>
+  );
+}
+
+function ValueTile({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="inset-well p-4">
+      <div className="meta-label mb-1">{label}</div>
+      <div className="font-display font-extrabold text-lg sm:text-xl text-ink-900 dark:text-ink-50 tabular-nums">{value}</div>
     </div>
   );
 }
@@ -697,7 +773,7 @@ function Panel({
   children: React.ReactNode;
 }) {
   return (
-    <div className="card p-5 sm:p-6 flex flex-col justify-between">
+    <section className="card p-5 sm:p-6 flex flex-col">
       <div className="flex items-center justify-between mb-3.5">
         <div className="flex items-center gap-2">
           {icon}
@@ -706,10 +782,10 @@ function Panel({
         {action}
       </div>
       {empty ? (
-        <p className="text-xs text-stone-400 py-4 text-center">{empty}</p>
+        <p className="text-xs text-stone-500 py-4 text-center">{empty}</p>
       ) : (
         <div className="space-y-2">{children}</div>
       )}
-    </div>
+    </section>
   );
 }

@@ -186,7 +186,7 @@ export function useAdminPinPrompt() {
 
   const adminPinDialog = pending ? (
     <div className="fixed inset-0 z-[80] bg-ink/50 flex items-center justify-center p-4 animate-fade-in" role="dialog" aria-modal="true">
-      <div className="w-full max-w-sm card p-5 animate-scale-in">
+      <div className="w-full max-w-sm card p-5 animate-pop-in">
         <div className="flex items-start gap-2.5 mb-3">
           <ShieldAlert size={18} className="text-amber-600 shrink-0 mt-0.5" />
           <p className="text-xs text-stone-600 dark:text-stone-300 leading-relaxed">{pending.label}</p>

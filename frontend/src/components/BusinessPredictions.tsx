@@ -218,7 +218,7 @@ export function BusinessPredictions() {
                   {data.ai_outlook.priorities.map((p, i) => (
                     <span
                       key={i}
-                      className="text-[11px] px-2.5 py-1 rounded-full bg-white/12 dark:bg-stone-900/10 font-medium"
+                      className="text-[11px] px-2.5 py-1 rounded-full bg-white/10 dark:bg-stone-900/10 font-medium"
                     >
                       • {p}
                     </span>

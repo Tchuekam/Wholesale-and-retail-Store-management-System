@@ -66,14 +66,27 @@ async function runTests() {
 
   console.log(`\n🔒 RUNNING MAGIDA EXTREME FORENSIC HARDENING & ADVERSARIAL TEST SUITE (${BASE_URL})...\n`);
 
-  // 0. Setup test store & admin token
+  // 0. Setup test store & admin token. The suite brings its own administrator
+  // rather than assuming user id 1 exists and is active: on an upgraded
+  // database id 1 was a built-in account that is now retired, and suites that
+  // run earlier may deactivate store 1's admins. Its password hash is not a
+  // bcrypt hash, so the account cannot sign in; the suite uses tokens only.
+  const forensicAdmin = (
+    await pool.query(
+      `INSERT INTO users (store_id, name, email, password_hash, role, max_discount_percent, active, is_passwordless)
+       VALUES (1, 'Forensic Admin', 'forensic-admin@magida.test', '!test-fixture', 'admin', 100, true, true)
+       ON CONFLICT (email) DO UPDATE SET store_id = 1, role = 'admin', active = true
+       RETURNING id, token_version`
+    )
+  ).rows[0];
   const adminPayload = {
-    id: 1,
+    id: forensicAdmin.id,
     store_id: 1,
     role: 'admin',
     name: 'Forensic Admin',
-    email: 'admin@magida.local',
+    email: 'forensic-admin@magida.test',
     max_discount_percent: 100,
+    tv: forensicAdmin.token_version,
   };
   const adminToken = jwt.sign(adminPayload, JWT_SECRET, { expiresIn: '1h' });
   const authHeaders = { Authorization: `Bearer ${adminToken}` };
@@ -338,7 +351,7 @@ async function runTests() {
       password: 'CashierPassword123!',
       role: 'seller',
       max_discount_percent: 5,
-      pin: '1234',
+      pin: '2580',
     },
     authHeaders
   );
@@ -364,7 +377,7 @@ async function runTests() {
   // 6th attempt should immediately return 429 lockout
   const lockedRes = await request('POST', '/api/auth/pin-login', {
     user_id: pinCashier.id,
-    pin: '1234', // even with correct PIN, account is locked!
+    pin: '2580', // even with correct PIN, account is locked!
   });
   assert(lockedRes.status === 429, `Expected 429 while locked, got ${lockedRes.status}`);
   console.log('✅ Passed: 5 incorrect PIN attempts strictly locks user account.');
@@ -418,20 +431,32 @@ async function runTests() {
 
   assert(discountExploitRes.status === 200, 'Sync sales succeeded');
   const discountSaleLocalId = discountExploitRes.body.results[0].local_id;
-  const dbDiscountSale = await pool.query('SELECT subtotal, discount, total FROM sales WHERE local_id = $1', [
-    discountSaleLocalId,
-  ]);
+  const dbDiscountSale = await pool.query(
+    'SELECT id, subtotal, discount, total, discount_over_limit FROM sales WHERE local_id = $1',
+    [discountSaleLocalId]
+  );
   const recordedSale = dbDiscountSale.rows[0];
-  // 5% of 10000 is 500. The recorded discount MUST be 500, NOT 5000!
+  // The till caps discounts at the seller's limit, so a sale that arrives over
+  // it came from a stale cached limit or a tampered client, and the customer has
+  // already paid the discounted price. Rewriting the discount to 500 would book
+  // 4500 that never reached the drawer and hide the problem from the owner. The
+  // server records what happened and flags it for review instead.
   assert(
-    Number(recordedSale.discount) === 500,
-    `Expected discount capped to 500 (5%), but got ${recordedSale.discount}`
+    Number(recordedSale.discount) === 5000 && Number(recordedSale.total) === 5000,
+    `Expected the sale recorded as collected (discount 5000, total 5000), got discount ${recordedSale.discount}, total ${recordedSale.total}`
   );
+  assert(recordedSale.discount_over_limit === true, 'Expected the over-limit discount to be flagged');
+  const discountAudit = await pool.query(
+    `SELECT details FROM audit_logs
+     WHERE action = 'sale_discount_over_limit' AND (details->>'sale_id')::int = $1`,
+    [recordedSale.id]
+  );
+  assert(discountAudit.rows.length === 1, 'Expected one audit entry for the over-limit discount');
   assert(
-    Number(recordedSale.total) === 9500,
-    `Expected total 9500, got ${recordedSale.total}`
+    Number(discountAudit.rows[0].details.allowed) === 500,
+    `Expected the audit entry to record the 500 allowed, got ${discountAudit.rows[0].details.allowed}`
   );
-  console.log('✅ Passed: Seller discount limit is strictly enforced on the server.');
+  console.log('✅ Passed: An over-limit discount is recorded as given, flagged, and audited.');
 
   console.log('\n===============================================================');
   console.log('🎉 ALL FORENSIC HARDENING & ADVERSARIAL TESTS PASSED (100% OK)');

@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom';
 import {
   Store, LogOut, LayoutDashboard, Package, Users, BarChart3, Boxes, ReceiptText, Settings as SettingsIcon,
-  Smartphone, HardDrive, Sparkles, ShoppingCart, UsersRound, ShoppingBag, Plus, Menu, X, MoreHorizontal,
+  Smartphone, HardDrive, MessageSquareText, ShoppingCart, UsersRound, ShoppingBag, Menu, X, MoreHorizontal,
   RefreshCw, CheckCircle2, ArrowUpCircle, ScanEye, CreditCard,
 } from 'lucide-react';
 import { useAuth } from '../../lib/auth';
@@ -10,6 +10,8 @@ import { SyncIndicator } from '../../components/SyncIndicator';
 import { CanvasField } from '../../components/ui/Surface';
 import { LanguageToggle } from '../../components/LanguageCard';
 import { useT, type TranslationKey } from '../../lib/i18n';
+import { roleLabelKey } from '../../lib/people';
+import { capitalizeFirst } from '../../lib/format';
 import { APP_VERSION, COMMIT_HASH, forceCheckForUpdate, openDownload, type UpdateInfo } from '../../lib/appUpdate';
 
 interface NavItem {
@@ -17,6 +19,8 @@ interface NavItem {
   end: boolean;
   icon: typeof LayoutDashboard;
   labelKey: TranslationKey;
+  /** Shorter label for the phone dock, where the full one would be cut off. */
+  shortLabelKey?: TranslationKey;
   group: 'operations' | 'analytics' | 'administration';
   primary: boolean;
   adminOnly?: boolean;
@@ -35,8 +39,8 @@ const NAV_GROUPS: NavGroup[] = [
 
 const NAV: NavItem[] = [
   // Operations / Core Commerce
-  { to: '/admin', end: true, icon: LayoutDashboard, labelKey: 'nav.dashboard', group: 'operations', primary: true },
-  { to: '/admin/copilot', end: false, icon: Sparkles, labelKey: 'nav.copilot', group: 'operations', primary: false },
+  { to: '/admin', end: true, icon: LayoutDashboard, labelKey: 'nav.dashboard', shortLabelKey: 'nav.dashboardShort', group: 'operations', primary: true },
+  { to: '/admin/copilot', end: false, icon: MessageSquareText, labelKey: 'nav.copilot', group: 'operations', primary: false },
   { to: '/admin/products', end: false, icon: Package, labelKey: 'nav.products', group: 'operations', primary: true },
   { to: '/admin/inventory', end: false, icon: Boxes, labelKey: 'nav.inventory', group: 'operations', primary: false },
   { to: '/admin/vision', end: false, icon: ScanEye, labelKey: 'nav.visualCounter', group: 'operations', primary: false },
@@ -74,13 +78,13 @@ export default function AdminLayout() {
       const found = await forceCheckForUpdate();
       if (found) {
         setUpdateInfo(found);
-        setCheckMessage(`New release v${found.version} available!`);
+        setCheckMessage(t('update.available', { version: found.version }));
       } else {
-        setCheckMessage('Up to date');
+        setCheckMessage(t('update.upToDate'));
         setTimeout(() => setCheckMessage(null), 3500);
       }
     } catch {
-      setCheckMessage('Check failed (offline)');
+      setCheckMessage(t('update.checkFailed'));
       setTimeout(() => setCheckMessage(null), 3500);
     } finally {
       setCheckingUpdate(false);
@@ -155,8 +159,8 @@ export default function AdminLayout() {
             <div className="font-display font-bold text-base leading-tight text-ink-900 dark:text-ink-50 truncate">
               {store?.name || 'Magida POS'}
             </div>
-            <div className="text-xs text-stone-400 dark:text-stone-500 font-medium capitalize truncate mt-0.5">
-              {t('nav.adminPanel', { role: roleLabel })}
+            <div className="text-xs text-stone-400 dark:text-stone-500 font-medium truncate mt-0.5">
+              {capitalizeFirst(t('nav.adminPanel', { role: roleLabel.toLocaleLowerCase() }))}
             </div>
           </div>
         </div>
@@ -207,7 +211,7 @@ export default function AdminLayout() {
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate leading-tight">{user?.name}</div>
-                <div className="text-[10px] text-stone-400 capitalize truncate">{user?.role}</div>
+                <div className="text-[10px] text-stone-400 truncate">{t(roleLabelKey(user?.role))}</div>
               </div>
             </div>
             <button
@@ -225,7 +229,7 @@ export default function AdminLayout() {
               onClick={() => navigate('/pos')}
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-[11px] font-semibold hover:bg-black dark:hover:bg-white transition"
             >
-              <ShoppingBag size={12} /> Till
+              <ShoppingBag size={12} /> {t('nav.till')}
             </button>
           </div>
 
@@ -238,22 +242,22 @@ export default function AdminLayout() {
             <button
               onClick={handleCheckUpdate}
               disabled={checkingUpdate}
-              title="Check for software updates"
+              title={t('update.check')}
               className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-stone-200/60 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 transition"
             >
               <RefreshCw size={10} className={checkingUpdate ? 'animate-spin' : ''} />
-              <span className="text-[9px]">{checkMessage || (checkingUpdate ? 'Checking...' : 'Updates')}</span>
+              <span className="text-[9px]">{checkMessage || (checkingUpdate ? t('update.checking') : t('update.label'))}</span>
             </button>
           </div>
 
           {updateInfo && (
             <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-1">
-              <span className="truncate font-semibold">v{updateInfo.version} ready</span>
+              <span className="truncate font-semibold">{t('update.ready', { version: updateInfo.version })}</span>
               <button
                 onClick={() => openDownload(updateInfo.url)}
                 className="px-2 py-0.5 rounded-full bg-emerald-600 text-white font-bold text-[10px] shrink-0 hover:bg-emerald-700"
               >
-                Update
+                {t('update.download')}
               </button>
             </div>
           )}
@@ -282,8 +286,8 @@ export default function AdminLayout() {
                   <div className="font-display font-bold text-sm leading-tight text-ink-900 dark:text-ink-50 truncate">
                     {store?.name || 'Magida POS'}
                   </div>
-                  <div className="text-[11px] text-stone-400 font-medium capitalize truncate mt-0.5">
-                    {t('nav.adminPanel', { role: roleLabel })}
+                  <div className="text-[11px] text-stone-400 font-medium truncate mt-0.5">
+                    {capitalizeFirst(t('nav.adminPanel', { role: roleLabel.toLocaleLowerCase() }))}
                   </div>
                 </div>
               </div>
@@ -342,7 +346,7 @@ export default function AdminLayout() {
                   </div>
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate leading-tight">{user?.name}</div>
-                    <div className="text-[10px] text-stone-400 capitalize truncate">{user?.role}</div>
+                    <div className="text-[10px] text-stone-400 truncate">{t(roleLabelKey(user?.role))}</div>
                   </div>
                 </div>
                 <button
@@ -366,7 +370,7 @@ export default function AdminLayout() {
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-[11px] font-semibold hover:bg-black dark:hover:bg-white transition active:scale-95"
                 >
-                  <ShoppingBag size={12} /> Till
+                  <ShoppingBag size={12} /> {t('nav.till')}
                 </button>
               </div>
             </div>
@@ -421,7 +425,7 @@ export default function AdminLayout() {
                 onClick={() => navigate('/pos')}
                 className="hidden md:inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-xs font-semibold shadow-sm hover:bg-black dark:hover:bg-white transition active:scale-95"
               >
-                <ShoppingBag size={14} /> Open POS Till
+                <ShoppingBag size={14} /> {t('nav.openTill')}
               </button>
             </div>
           </div>
@@ -434,7 +438,7 @@ export default function AdminLayout() {
         {/* ---- Floating Bottom Pill Dock (Mobile & Tablets) ---- */}
         <div className="md:hidden fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-30 w-[calc(100%-1.5rem)] max-w-sm">
           <div className="glass-dock flex items-center justify-between gap-0.5 px-1.5 py-1.5">
-            {bottomBarItems.map(({ to, end, icon: Icon, labelKey }) => (
+            {bottomBarItems.map(({ to, end, icon: Icon, labelKey, shortLabelKey }) => (
               <NavLink
                 key={to}
                 to={to}
@@ -450,7 +454,7 @@ export default function AdminLayout() {
                 {({ isActive }) => (
                   <>
                     <Icon size={18} strokeWidth={isActive ? 2.4 : 1.8} />
-                    <span className="text-[9px] font-semibold leading-none truncate max-w-full">{t(labelKey)}</span>
+                    <span className="text-[9px] font-semibold leading-none truncate max-w-full">{t(shortLabelKey ?? labelKey)}</span>
                   </>
                 )}
               </NavLink>
@@ -475,10 +479,11 @@ export default function AdminLayout() {
             {/* Quick Action Trigger Button for POS Till */}
             <button
               onClick={() => navigate('/pos')}
-              title="Open POS Till"
+              title={t('nav.openTill')}
+              aria-label={t('nav.openTill')}
               className="w-10 h-10 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 flex items-center justify-center shrink-0 shadow-md active:scale-90 transition"
             >
-              <Plus size={18} strokeWidth={2.5} />
+              <ShoppingBag size={18} />
             </button>
           </div>
         </div>

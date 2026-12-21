@@ -10,13 +10,17 @@ import {
   Trash2,
   Loader2,
   ShieldCheck,
-  Sparkles,
   LogIn,
+  PackagePlus,
+  Smartphone,
+  KeyRound,
+  UserRound,
+  type LucideIcon,
 } from 'lucide-react';
 import { api, hasRealAuthToken, setToken, shouldFallBackOffline } from '../lib/api';
 import { useAuth, type AuthUser, type StoreProfile } from '../lib/auth';
 import { setupOfflineStoreAndUsers, rememberCredential, cacheStaffList } from '../lib/offlineAuth';
-import { setAdminPin, validatePin, type PinRejection } from '../lib/adminPin';
+import { pinRejectionKey, setAdminPin, validatePin, type PinRejection } from '../lib/adminPin';
 import { CanvasField } from '../components/ui/Surface';
 import { LanguageToggle } from '../components/LanguageCard';
 import { useT } from '../lib/i18n';
@@ -42,6 +46,8 @@ interface StaffDraft {
  *
  * The steps themselves are otherwise the flow that was already there.
  */
+const TOTAL_STEPS = 4;
+
 export default function SetupWizard() {
   const navigate = useNavigate();
   const { user, offlineSession, refreshStore, checkSetupStatus, adoptSession } = useAuth();
@@ -77,7 +83,7 @@ export default function SetupWizard() {
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [currency, setCurrency] = useState('XAF');
-  const [receiptFooter, setReceiptFooter] = useState('Merci pour votre visite !');
+  const [receiptFooter, setReceiptFooter] = useState(() => t('setup.receiptFooterDefault'));
 
   // Step 2: Owner identity + Admin PIN. No password.
   const [ownerName, setOwnerName] = useState('');
@@ -85,13 +91,14 @@ export default function SetupWizard() {
   const [adminPin, setAdminPinValue] = useState('');
   const [adminPinRepeat, setAdminPinRepeat] = useState('');
 
-  // Step 3: Staff
-  const [staffList, setStaffList] = useState<StaffDraft[]>([
-    { name: 'Caisse 1', role: 'seller', pin: '1234' },
+  // Step 3: Staff. Rows start without a PIN: a prefilled one would silently
+  // become a manager's real PIN the moment the role is switched.
+  const [staffList, setStaffList] = useState<StaffDraft[]>(() => [
+    { name: t('setup.defaultCashierName', { n: 1 }), role: 'seller', pin: '' },
   ]);
 
   const addStaffRow = () => {
-    setStaffList((prev) => [...prev, { name: `Caisse ${prev.length + 1}`, role: 'seller', pin: '1234' }]);
+    setStaffList((prev) => [...prev, { name: t('setup.defaultCashierName', { n: prev.length + 1 }), role: 'seller', pin: '' }]);
   };
 
   const removeStaffRow = (index: number) => {
@@ -103,16 +110,7 @@ export default function SetupWizard() {
   };
 
   function pinErrorMessage(reason: PinRejection): string {
-    switch (reason) {
-      case 'too-short':
-        return t('adminPin.tooShort');
-      case 'too-long':
-        return t('adminPin.tooLong');
-      case 'not-numeric':
-        return t('adminPin.notNumeric');
-      case 'too-simple':
-        return t('adminPin.tooSimple');
-    }
+    return t(pinRejectionKey(reason));
   }
 
   /**
@@ -125,14 +123,14 @@ export default function SetupWizard() {
   function buildPayload(staff: StaffDraft[]) {
     return {
       store: {
-        name: storeName.trim() || 'My Supermarket',
+        name: storeName.trim(),
         phone: phone.trim() || null,
         address: address.trim() || null,
         currency: currency.trim() || 'XAF',
         receipt_footer: receiptFooter.trim() || null,
       },
       owner: {
-        name: ownerName.trim() || 'Store Owner',
+        name: ownerName.trim() || t('setup.defaultOwnerName'),
         email: ownerEmail.trim() || 'admin@store.local',
         pin: adminPin.trim() || undefined,
       },
@@ -189,7 +187,7 @@ export default function SetupWizard() {
         if (networkErr?.status === 403) {
           setAlreadyConfigured(true);
         }
-        setError(networkErr.message || 'The store server rejected this setup.');
+        setError(networkErr.message || t('setup.rejected'));
         return false;
       }
     }
@@ -209,7 +207,7 @@ export default function SetupWizard() {
       return true;
     }
 
-    setError('Setup failed. Please try again.');
+    setError(t('setup.failed'));
     return false;
   }
 
@@ -218,11 +216,11 @@ export default function SetupWizard() {
     setLoading(true);
     setError(null);
     try {
-      // No staff yet — the backend seeds its presets, and step 3 replaces them.
+      // No staff yet; step 3 adds them.
       const ok = await commitStore([]);
       if (ok) setStep(2);
     } catch (err: any) {
-      setError(err.message || 'Setup initialization error');
+      setError(err.message || t('setup.failed'));
     } finally {
       setLoading(false);
     }
@@ -284,7 +282,7 @@ export default function SetupWizard() {
             id: 1,
             store_id: 1,
             role: 'admin',
-            name: ownerName.trim() || 'Store Owner',
+            name: ownerName.trim() || t('setup.defaultOwnerName'),
             email: resolvedEmail,
             max_discount_percent: 100,
             has_pin: true,
@@ -301,8 +299,24 @@ export default function SetupWizard() {
   }
 
   async function handleFinishSetup() {
-    setLoading(true);
     setError(null);
+    // Managers sign in with their PIN, so it must exist and must not be one of
+    // the first codes anyone would try. The hub enforces the same rule.
+    for (const member of staffList) {
+      if (member.role !== 'manager' || !member.name.trim()) continue;
+      const name = member.name.trim();
+      if (!member.pin.trim()) {
+        setError(t('setup.managerPinMissing', { name }));
+        return;
+      }
+      const check = validatePin(member.pin.trim());
+      if (!check.ok) {
+        setError(t('setup.managerPinInvalid', { name, reason: pinErrorMessage(check.reason) }));
+        return;
+      }
+    }
+
+    setLoading(true);
     try {
       // Cashiers are created without a PIN — they open the till by tapping their
       // name. Sending the placeholder the row started with would create the very
@@ -325,14 +339,14 @@ export default function SetupWizard() {
           setStep(4);
           return;
         }
-        setError('Setup failed. Please try again.');
+        setError(t('setup.failed'));
         return;
       }
 
       const ok = await commitStore(staff);
       if (ok) setStep(4);
     } catch (err: any) {
-      setError(err.message || 'Setup initialization error');
+      setError(err.message || t('setup.failed'));
     } finally {
       setLoading(false);
     }
@@ -354,11 +368,13 @@ export default function SetupWizard() {
                 <Store size={20} strokeWidth={2.2} />
               </div>
               <div className="min-w-0">
-                <h1 className="section-title text-base truncate">Magida Setup</h1>
-                <p className="meta-label truncate">First-time Store Configuration</p>
+                <h1 className="section-title text-base truncate">{t('setup.title')}</h1>
+                <p className="meta-label truncate">{t('setup.subtitle')}</p>
               </div>
             </div>
-            <div className="badge badge-neutral text-xs shrink-0 whitespace-nowrap">Step {step} of 4</div>
+            <div className="badge badge-neutral text-xs shrink-0 whitespace-nowrap">
+              {t('setup.stepOf', { step, total: TOTAL_STEPS })}
+            </div>
           </div>
 
           {storeCreated && step < 4 && (
@@ -372,22 +388,20 @@ export default function SetupWizard() {
 
           {step === 1 && alreadyConfigured && !storeCreated && !error && (
             <div className="mb-5 p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-900 dark:text-amber-200">
-              <span className="font-medium leading-relaxed">
-                This store is already configured on the server. Sign in as an administrator to make changes.
-              </span>
+              <span className="font-medium leading-relaxed">{t('setup.alreadyConfigured')}</span>
               <button
                 type="button"
                 onClick={() => navigate('/login')}
                 className="btn-secondary !min-h-[34px] !py-1.5 !px-3 text-xs shrink-0 whitespace-nowrap self-start sm:self-auto"
               >
                 <LogIn size={13} />
-                <span>Sign in</span>
+                <span>{t('auth.signIn')}</span>
               </button>
             </div>
           )}
 
           {error && (
-            <div className="mb-5 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200/60 dark:border-rose-800 text-rose-600 text-xs font-semibold animate-shake space-y-2.5">
+            <div className="mb-5 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200/60 dark:border-rose-800 text-rose-600 text-xs font-semibold space-y-2.5">
               <p className="leading-relaxed">{error}</p>
               {alreadyConfigured && (
                 <button
@@ -396,7 +410,7 @@ export default function SetupWizard() {
                   className="btn-secondary !min-h-[36px] !py-1.5 !px-3 text-xs bg-white dark:bg-stone-900 text-stone-800 dark:text-stone-100 border border-rose-200/70 dark:border-rose-800/70"
                 >
                   <LogIn size={13} />
-                  <span>Sign in as Administrator</span>
+                  <span>{t('setup.signInAsAdmin')}</span>
                 </button>
               )}
             </div>
@@ -404,21 +418,19 @@ export default function SetupWizard() {
 
           {/* STEP 1: STORE PROFILE */}
           {step === 1 && (
-            <div className="space-y-4 animate-scale-in">
+            <div className="space-y-4 animate-pop-in">
               <div>
-                <h2 className="section-title text-lg">Name Your Store</h2>
-                <p className="meta-label mt-0.5">
-                  Enter your supermarket name and details as they should appear on receipts.
-                </p>
+                <h2 className="section-title text-lg">{t('setup.storeStepTitle')}</h2>
+                <p className="meta-label mt-0.5">{t('setup.storeStepDesc')}</p>
               </div>
 
               <div>
-                <label className="label">Store Name *</label>
+                <label className="label">{t('setup.storeName')}</label>
                 <input
                   type="text"
                   required
                   autoFocus
-                  placeholder="e.g. Supermarché Central"
+                  placeholder={t('setup.storeNamePlaceholder')}
                   value={storeName}
                   onChange={(e) => setStoreName(e.target.value)}
                   className="input"
@@ -427,17 +439,17 @@ export default function SetupWizard() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="label">Phone Number</label>
+                  <label className="label">{t('setup.phone')}</label>
                   <input
                     type="tel"
-                    placeholder="e.g. +237 690 00 00 00"
+                    placeholder={t('setup.phonePlaceholder')}
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
                     className="input"
                   />
                 </div>
                 <div>
-                  <label className="label">Currency</label>
+                  <label className="label">{t('setup.currency')}</label>
                   <select value={currency} onChange={(e) => setCurrency(e.target.value)} className="input">
                     <option value="XAF">FCFA (XAF)</option>
                     <option value="EUR">Euro (€)</option>
@@ -449,10 +461,10 @@ export default function SetupWizard() {
               </div>
 
               <div>
-                <label className="label">Address / Location</label>
+                <label className="label">{t('setup.address')}</label>
                 <input
                   type="text"
-                  placeholder="e.g. Akwa, Douala"
+                  placeholder={t('setup.addressPlaceholder')}
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
                   className="input"
@@ -460,10 +472,10 @@ export default function SetupWizard() {
               </div>
 
               <div>
-                <label className="label">Receipt Tagline</label>
+                <label className="label">{t('setup.receiptFooter')}</label>
                 <input
                   type="text"
-                  placeholder="e.g. Merci pour votre visite !"
+                  placeholder={t('setup.receiptFooterDefault')}
                   value={receiptFooter}
                   onChange={(e) => setReceiptFooter(e.target.value)}
                   className="input"
@@ -471,10 +483,10 @@ export default function SetupWizard() {
               </div>
 
               <div>
-                <label className="label">Owner / Manager Name</label>
+                <label className="label">{t('setup.ownerName')}</label>
                 <input
                   type="text"
-                  placeholder="e.g. Rostand"
+                  placeholder={t('setup.ownerNamePlaceholder')}
                   value={ownerName}
                   onChange={(e) => setOwnerName(e.target.value)}
                   className="input"
@@ -488,8 +500,8 @@ export default function SetupWizard() {
                 className="pill-action w-full mt-4"
                 data-testid="create-store"
               >
-                {loading ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
-                <span>Create My Store</span>
+                {loading && <Loader2 size={14} className="animate-spin" />}
+                <span>{t('setup.createStore')}</span>
                 {!loading && <ArrowRight size={14} />}
               </button>
             </div>
@@ -497,7 +509,7 @@ export default function SetupWizard() {
 
           {/* STEP 2: ADMIN PIN — no password anywhere in this flow */}
           {step === 2 && (
-            <div className="space-y-4 animate-scale-in">
+            <div className="space-y-4 animate-pop-in">
               <div className="flex items-start gap-3">
                 <div className="w-10 h-10 rounded-2xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 flex items-center justify-center shrink-0">
                   <ShieldCheck size={19} strokeWidth={2.2} />
@@ -509,10 +521,10 @@ export default function SetupWizard() {
               </div>
 
               <div>
-                <label className="label">Email or Username (optional)</label>
+                <label className="label">{t('setup.ownerEmail')}</label>
                 <input
                   type="text"
-                  placeholder="e.g. owner@gmail.com"
+                  placeholder={t('setup.ownerEmailPlaceholder')}
                   value={ownerEmail}
                   onChange={(e) => setOwnerEmail(e.target.value)}
                   className="input"
@@ -521,17 +533,17 @@ export default function SetupWizard() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="label">Admin PIN</label>
+                  <label className="label">{t('setup.adminPin')}</label>
                   <input
                     type="password"
                     autoFocus
                     maxLength={8}
                     inputMode="numeric"
                     autoComplete="new-password"
-                    placeholder="4–8 digits"
+                    placeholder={t('setup.pinPlaceholder')}
                     value={adminPin}
                     onChange={(e) => setAdminPinValue(e.target.value)}
-                    className="input text-center font-mono tracking-[0.2em]"
+                    className="input text-center font-mono tracking-[0.2em] placeholder:font-sans placeholder:tracking-normal"
                     data-testid="admin-pin"
                   />
                 </div>
@@ -542,10 +554,10 @@ export default function SetupWizard() {
                     maxLength={8}
                     inputMode="numeric"
                     autoComplete="new-password"
-                    placeholder="4–8 digits"
+                    placeholder={t('setup.pinPlaceholder')}
                     value={adminPinRepeat}
                     onChange={(e) => setAdminPinRepeat(e.target.value)}
-                    className="input text-center font-mono tracking-[0.2em]"
+                    className="input text-center font-mono tracking-[0.2em] placeholder:font-sans placeholder:tracking-normal"
                     data-testid="admin-pin-repeat"
                   />
                 </div>
@@ -553,7 +565,7 @@ export default function SetupWizard() {
 
               <div className="flex gap-2.5 pt-2">
                 <button type="button" onClick={() => setStep(1)} className="btn-secondary shrink-0">
-                  <ArrowLeft size={14} /> Back
+                  <ArrowLeft size={14} /> {t('common.back')}
                 </button>
                 <button
                   type="button"
@@ -563,7 +575,7 @@ export default function SetupWizard() {
                   data-testid="save-admin-pin"
                 >
                   {loading ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
-                  <span>Continue to Staff</span>
+                  <span>{t('setup.continue')}</span>
                 </button>
               </div>
 
@@ -579,42 +591,20 @@ export default function SetupWizard() {
 
           {/* STEP 3: STAFF CASHIERS */}
           {step === 3 && (
-            <div className="space-y-4 animate-scale-in">
+            <div className="space-y-4 animate-pop-in">
               <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                 <div className="min-w-0">
-                  <h2 className="section-title text-lg">Add Cashiers & Staff</h2>
-                  <p className="meta-label mt-0.5 leading-relaxed">
-                    Cashiers open the till by tapping their name — no PIN needed.
-                  </p>
+                  <h2 className="section-title text-lg">{t('setup.staffStepTitle')}</h2>
+                  <p className="meta-label mt-0.5 leading-relaxed">{t('setup.staffStepDesc')}</p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStaffList([
-                        { name: 'Manager 1', role: 'manager', pin: '2221' },
-                        { name: 'Manager 2', role: 'manager', pin: '2222' },
-                        { name: 'Vendeur 1', role: 'seller', pin: '3211' },
-                        { name: 'Vendeur 2', role: 'seller', pin: '3212' },
-                        { name: 'Vendeur 3', role: 'seller', pin: '3213' },
-                        { name: 'Vendeur 4', role: 'seller', pin: '3214' },
-                        { name: 'Vendeur 5', role: 'seller', pin: '3215' },
-                      ]);
-                    }}
-                    className="btn-secondary flex-1 sm:flex-none whitespace-nowrap text-[11px] !min-h-[38px] !py-1.5 !px-3 bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"
-                  >
-                    <Sparkles size={12} className="shrink-0" />
-                    <span>Preset (2 Mgr, 5 Sellers)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={addStaffRow}
-                    className="btn-secondary flex-1 sm:flex-none whitespace-nowrap text-xs !min-h-[38px] !py-1.5 !px-3"
-                  >
-                    <Plus size={13} className="shrink-0" />
-                    <span>Add Cashier</span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={addStaffRow}
+                  className="btn-secondary whitespace-nowrap text-xs !min-h-[38px] !py-1.5 !px-3 self-start sm:shrink-0"
+                >
+                  <Plus size={13} className="shrink-0" />
+                  <span>{t('setup.addStaff')}</span>
+                </button>
               </div>
 
               <div className="space-y-2.5 max-h-72 sm:max-h-80 overflow-y-auto overscroll-contain pr-0.5">
@@ -623,7 +613,8 @@ export default function SetupWizard() {
                     <div className="flex items-center gap-2 flex-1 min-w-0">
                       <input
                         type="text"
-                        placeholder="Cashier Name"
+                        placeholder={t('setup.staffNamePlaceholder')}
+                        aria-label={t('setup.staffNamePlaceholder')}
                         value={st.name}
                         onChange={(e) => updateStaffRow(idx, 'name', e.target.value)}
                         className="input flex-1 min-w-0 !min-h-[40px] !px-3 text-xs"
@@ -632,7 +623,7 @@ export default function SetupWizard() {
                         <button
                           type="button"
                           onClick={() => removeStaffRow(idx)}
-                          aria-label="Remove staff member"
+                          aria-label={t('setup.removeStaff')}
                           className="sm:hidden shrink-0 w-9 h-9 flex items-center justify-center text-stone-400 hover:text-rose-600 rounded-full transition-colors"
                         >
                           <Trash2 size={15} />
@@ -645,31 +636,33 @@ export default function SetupWizard() {
                         onChange={(e) => updateStaffRow(idx, 'role', e.target.value as any)}
                         className="input flex-1 sm:flex-none sm:w-28 !min-h-[40px] !px-3 text-xs"
                       >
-                        <option value="seller">Cashier</option>
-                        <option value="manager">Manager</option>
+                        <option value="seller">{t('setup.roleCashier')}</option>
+                        <option value="manager">{t('setup.roleManager')}</option>
                       </select>
                       {/* Managers still sign in with a PIN; cashiers do not, so the
                           field only appears where it is actually used. */}
                       {st.role === 'manager' ? (
                         <input
                           type="text"
-                          maxLength={6}
+                          maxLength={8}
                           inputMode="numeric"
-                          placeholder="PIN"
+                          autoComplete="off"
+                          placeholder={t('setup.managerPin')}
+                          aria-label={t('setup.managerPinLabel', { name: st.name.trim() || t('setup.roleManager') })}
                           value={st.pin}
                           onChange={(e) => updateStaffRow(idx, 'pin', e.target.value)}
                           className="input w-24 sm:w-20 !min-h-[40px] !px-2.5 text-center font-mono text-xs tracking-wider shrink-0"
                         />
                       ) : (
                         <span className="w-24 sm:w-20 text-center text-[11px] font-semibold text-stone-400 shrink-0">
-                          no PIN
+                          {t('setup.noPinNeeded')}
                         </span>
                       )}
                       {staffList.length > 1 && (
                         <button
                           type="button"
                           onClick={() => removeStaffRow(idx)}
-                          aria-label="Remove staff member"
+                          aria-label={t('setup.removeStaff')}
                           className="hidden sm:flex shrink-0 w-8 h-8 items-center justify-center text-stone-400 hover:text-rose-600 rounded-full transition-colors"
                         >
                           <Trash2 size={14} />
@@ -682,7 +675,7 @@ export default function SetupWizard() {
 
               <div className="flex items-center gap-2.5 pt-2">
                 <button type="button" onClick={() => setStep(2)} className="btn-secondary shrink-0">
-                  <ArrowLeft size={14} /> Back
+                  <ArrowLeft size={14} /> {t('common.back')}
                 </button>
                 <button
                   type="button"
@@ -692,7 +685,7 @@ export default function SetupWizard() {
                   data-testid="finish-setup"
                 >
                   {loading ? <Loader2 size={15} className="animate-spin shrink-0" /> : <Users size={15} className="shrink-0" />}
-                  <span className="truncate">Save Staff & Finish</span>
+                  <span className="truncate">{t('setup.finish')}</span>
                 </button>
               </div>
             </div>
@@ -700,24 +693,26 @@ export default function SetupWizard() {
 
           {/* STEP 4: READY */}
           {step === 4 && (
-            <div className="py-6 flex flex-col items-center text-center space-y-5 animate-scale-in">
+            <div className="py-6 flex flex-col items-center text-center space-y-5 animate-pop-in">
               <div className="w-16 h-16 rounded-3xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 flex items-center justify-center shadow-sm">
                 <CheckCircle2 size={36} />
               </div>
 
               <div>
-                <h2 className="page-title text-xl">Your Store is Ready!</h2>
+                <h2 className="page-title text-xl">{t('setup.readyTitle')}</h2>
                 <p className="text-xs font-semibold text-stone-500 mt-1">{storeName}</p>
               </div>
 
-              <div className="w-full inset-well p-4 text-left space-y-2 text-xs text-stone-600 dark:text-stone-300">
-                <ReadyLine text="Store & receipt settings configured" />
-                <ReadyLine text="Local database & products initialized" />
-                <ReadyLine
-                  text={adminPin.trim() ? 'Admin PIN protects settings, staff & backups' : 'Admin PIN not set — add one in Settings'}
+              <div className="w-full inset-well p-4 text-left space-y-3 text-xs text-stone-600 dark:text-stone-300">
+                <p className="meta-label">{t('setup.nextStepsTitle')}</p>
+                <NextStep icon={PackagePlus} text={t('setup.nextProducts', { products: t('nav.products') })} />
+                <NextStep icon={Smartphone} text={t('setup.nextDevices', { devices: t('nav.devices') })} />
+                <NextStep icon={UserRound} text={t('setup.nextCashiers')} />
+                <NextStep
+                  icon={KeyRound}
+                  text={adminPin.trim() ? t('setup.nextPinSet') : t('setup.nextPinMissing', { settings: t('nav.settings') })}
                 />
-                <ReadyLine text="Cashiers can open the till by tapping their name" />
-                <ReadyLine text="100% Offline-first operation enabled" />
+                {createdOffline && <p className="pt-1 text-stone-500 leading-relaxed">{t('setup.offlineNote')}</p>}
               </div>
 
               <button
@@ -725,7 +720,7 @@ export default function SetupWizard() {
                 onClick={() => navigate('/admin', { replace: true })}
                 className="pill-action w-full !py-3.5 text-sm"
               >
-                <span>Start Using Magida</span>
+                <span>{t('setup.start')}</span>
                 <ArrowRight size={15} />
               </button>
             </div>
@@ -736,11 +731,11 @@ export default function SetupWizard() {
   );
 }
 
-function ReadyLine({ text }: { text: string }) {
+function NextStep({ icon: Icon, text }: { icon: LucideIcon; text: string }) {
   return (
-    <div className="flex items-center gap-2">
-      <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
-      <span>{text}</span>
+    <div className="flex items-start gap-2.5">
+      <Icon size={15} className="text-stone-500 shrink-0 mt-px" />
+      <span className="leading-relaxed">{text}</span>
     </div>
   );
 }

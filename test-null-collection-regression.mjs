@@ -158,26 +158,21 @@ assert.strictEqual(catalogWouldReplace({ products: [], categories: [] }), true, 
 console.log('✓ Existing catalog is preserved when a bad response arrives.\n');
 
 // -----------------------------------------------------------------------------
-// [5/5] Offline & preset account password / PIN verification resilience.
+// [5/5] No shared credentials ship in the offline sign-in path.
 // -----------------------------------------------------------------------------
-console.log('[TEST 5/5] Preset accounts (Admin, Managers, Sellers) verify passwords and PINs offline...');
+console.log('[TEST 5/5] Offline sign-in carries no built-in accounts or published passwords...');
 
-const PRESET_STAFF_ACCOUNTS = [
-  { name: 'Admin Store', email: 'admin@store.com', role: 'admin', password: 'admin123', pin: '1234' },
-  { name: 'Manager 1', email: 'manager1@store.com', role: 'manager', password: 'manager123', pin: '2221' },
-  { name: 'Manager 2', email: 'manager2@store.com', role: 'manager', password: 'manager123', pin: '2222' },
-  { name: 'Vendeur 1', email: 'vender1@store.com', role: 'seller', password: 'vender321', pin: '3211' },
-  { name: 'Vendeur 2', email: 'vender2@store.com', role: 'seller', password: 'vender321', pin: '3212' },
-  { name: 'Vendeur 3', email: 'vender3@store.com', role: 'seller', password: 'vender321', pin: '3213' },
-  { name: 'Vendeur 4', email: 'vender4@store.com', role: 'seller', password: 'vender321', pin: '3214' },
-  { name: 'Vendeur 5', email: 'vender5@store.com', role: 'seller', password: 'vender321', pin: '3215' },
-];
-
-for (const p of PRESET_STAFF_ACCOUNTS) {
-  assert.ok(p.password.length >= 6, `Password for ${p.name} must be >= 6 chars`);
-  assert.ok(p.pin.length === 4, `PIN for ${p.name} must be 4 digits`);
+const offlineAuthSrc = fs.readFileSync(path.join(FRONTEND, 'src', 'lib', 'offlineAuth.ts'), 'utf8');
+for (const secret of ['admin123', 'manager123', 'vender321']) {
+  assert.ok(!offlineAuthSrc.includes(secret), `offlineAuth.ts must not contain the published password "${secret}"`);
 }
-console.log('✓ All 8 emergency preset accounts (Admin, Managers, Cashiers) are valid.\n');
+assert.ok(!/PRESET_STAFF_ACCOUNTS|DEFAULT_PRESET_USERS/.test(offlineAuthSrc), 'the preset account tables must be gone');
+assert.match(
+  offlineAuthSrc,
+  /export function getCachedStaffList\(\): OfflineUser\[\] \{[\s\S]*?return list;\n\}/,
+  'the cached staff list falls back to the people this device knows, not invented accounts'
+);
+console.log('✓ Offline sign-in only accepts credentials this device has verified online.\n');
 
 console.log('====================================================');
 console.log(' ALL REGRESSION & ARCHITECTURAL CHECKS PASSED (100% OK)');

@@ -1,30 +1,33 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { useNavigate, Navigate } from 'react-router-dom';
 import {
   Store,
   Loader2,
   Lock,
   QrCode,
-  Sparkles,
   ArrowRight,
   AlertCircle,
   Eye,
   EyeOff,
   Server,
   RefreshCw,
-  User,
   Smartphone,
-  KeyRound,
+  CheckCircle2,
+  XCircle,
 } from 'lucide-react';
 import { useAuth, ApiError } from '../lib/auth';
 import { useT } from '../lib/i18n';
+import { roleLabelKey } from '../lib/people';
 import { api } from '../lib/api';
-import { getCachedStaffList, cacheStaffList, type OfflineUser, type PresetAccountInfo } from '../lib/offlineAuth';
+import { getCachedStaffList, cacheStaffList, type OfflineUser } from '../lib/offlineAuth';
 import { discoverLocalHubs, DiscoveredHub } from '../lib/discovery';
 import { setServerUrl, getSavedServerUrl, normalizeServerUrl, testServerUrl } from '../lib/serverUrl';
 import { PinPad } from '../components/PinPad';
-import { QRScannerModal } from '../components/QRScannerModal';
-import { EmergencyCredentialsModal } from '../components/EmergencyCredentialsModal';
+// The scanner pulls in the QR decoder; load it when someone opens it, not on
+// every launch of the sign-in screen.
+const QRScannerModal = lazy(() =>
+  import('../components/QRScannerModal').then((m) => ({ default: m.QRScannerModal }))
+);
 import { LanguageToggle } from '../components/LanguageCard';
 import { InstallAppLink } from '../components/InstallAppBanner';
 import { CanvasField } from '../components/ui/Surface';
@@ -37,13 +40,7 @@ export default function Login() {
   const [mode, setMode] = useState<'staff_select' | 'pin_entry' | 'password'>('staff_select');
   const [selectedStaff, setSelectedStaff] = useState<OfflineUser | null>(null);
 
-  /**
-   * Who the PIN pad is signing in — a staff id, or an emergency account's email.
-   *
-   * The emergency accounts are not in the staff list on purpose, so they have no
-   * id this device can know. `/auth/pin-login` accepts either, and so does the
-   * offline verifier, so the address is a perfectly good identity for them.
-   */
+  /** Who the PIN pad is signing in: the picked staff member's id. */
   const [pinIdentity, setPinIdentity] = useState<number | string | null>(null);
 
   const [staff, setStaff] = useState<OfflineUser[]>(() => getCachedStaffList());
@@ -56,7 +53,6 @@ export default function Login() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
-  const [emergencyModalOpen, setEmergencyModalOpen] = useState(false);
   const [discoveredHub, setDiscoveredHub] = useState<DiscoveredHub | null>(null);
   const [guestAllowed, setGuestAllowed] = useState(true);
   const [isDiscovering, setIsDiscovering] = useState(false);
@@ -190,36 +186,6 @@ export default function Login() {
     }
   };
 
-  /**
-   * Emergency access, PIN. The account is addressed by email because it has no
-   * card on this screen and therefore no id — see `pinIdentity`.
-   */
-  const handleEmergencyPin = (account: PresetAccountInfo) => {
-    setEmergencyModalOpen(false);
-    setError(null);
-    setSelectedStaff({
-      id: -1,
-      store_id: 1,
-      role: account.role,
-      name: account.name,
-      email: account.email,
-      max_discount_percent: account.role === 'admin' ? 100 : account.role === 'manager' ? 20 : 10,
-      has_pin: true,
-      has_password: true,
-    });
-    setPinIdentity(account.email);
-    setMode('pin_entry');
-  };
-
-  /** Emergency access, password. Prefilled so a shop in trouble only taps once. */
-  const handleEmergencyPassword = (account: PresetAccountInfo) => {
-    setEmergencyModalOpen(false);
-    setError(null);
-    setEmail(account.email);
-    setPassword(account.password);
-    setMode('password');
-  };
-
   function handleGuest() {
     setGuestMode();
     navigate('/admin', { replace: true });
@@ -256,15 +222,14 @@ export default function Login() {
             <Store size={26} strokeWidth={2.2} />
           </div>
           <h1 className="page-title text-xl sm:text-2xl">
-            {store?.name || discoveredHub?.store_name || 'MAGIDA'}
+            {discoveredHub?.store_name || store?.name || 'MAGIDA'}
           </h1>
-          <p className="meta-label mt-1">{t('auth.systemSubtitle')}</p>
+          <p className="meta-label mt-1">{t('auth.subtitle')}</p>
         </div>
 
         {/* Setup Wizard Banner for fresh installs */}
         {setupRequired && (
-          <div className="mb-6 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/60 dark:border-amber-800/40 text-center animate-scale-in">
-            <Sparkles className="mx-auto text-amber-600 dark:text-amber-400 mb-1.5" size={22} />
+          <div className="mb-6 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/60 dark:border-amber-800/40 text-center animate-pop-in">
             <h2 className="text-xs font-bold text-ink-900 dark:text-ink-50">{t('auth.welcomeTitle')}</h2>
             <p className="text-[11px] text-stone-500 dark:text-stone-400 mt-0.5 mb-3">
               {t('auth.setupNeeded')}
@@ -283,14 +248,14 @@ export default function Login() {
         {/* Local Discovery Status Banner */}
         {discoveredHub && (
           <div className="mb-5 px-3.5 py-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200/60 dark:border-emerald-800/40 flex items-center justify-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            <span className="w-2 h-2 rounded-full bg-emerald-500" aria-hidden="true" />
             <span>{t('auth.storeConnected', { name: discoveredHub.store_name })}</span>
           </div>
         )}
 
         {/* MODE 1: CASHIER / STAFF SELECT */}
         {mode === 'staff_select' && (
-          <div className="space-y-4 animate-scale-in">
+          <div className="space-y-4 animate-pop-in">
             <div className="text-center">
               <h2 className="section-title text-sm">
                 {t('auth.selectAccount')}
@@ -301,7 +266,7 @@ export default function Login() {
             {/* Seller entry can fail (revoked account, deactivated seller), and
                 this mode has no other place to say so. */}
             {error && (
-              <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 text-xs font-semibold flex items-center gap-2 animate-shake border border-rose-200/60 dark:border-rose-800">
+              <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 text-xs font-semibold flex items-center gap-2 border border-rose-200/60 dark:border-rose-800">
                 <AlertCircle size={15} className="shrink-0" />
                 <span>{error}</span>
               </div>
@@ -328,25 +293,25 @@ export default function Login() {
                     <span className="text-xs font-bold text-ink-900 dark:text-ink-50 line-clamp-1">
                       {member.name}
                     </span>
-                    <span className="text-[10px] font-medium text-stone-400 capitalize mt-0.5">
+                    <span className="text-[10px] font-medium text-stone-400 mt-0.5">
                       {loading && selectedStaff?.id === member.id ? (
                         <Loader2 size={11} className="animate-spin inline" />
                       ) : (
-                        member.role
+                        t(roleLabelKey(member.role))
                       )}
                     </span>
                   </button>
                 ))}
               </div>
             ) : (
-              <div className="py-5 px-4 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200/60 dark:border-stone-800 text-center space-y-3.5 animate-scale-in">
+              <div className="py-5 px-4 rounded-2xl bg-stone-50 dark:bg-stone-900/60 border border-stone-200/60 dark:border-stone-800 text-center space-y-3.5 animate-pop-in">
                 <div className="w-10 h-10 rounded-2xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 mx-auto flex items-center justify-center shadow-xs">
                   <Smartphone size={20} strokeWidth={2.2} />
                 </div>
                 <div>
-                  <h3 className="text-xs font-bold text-ink-900 dark:text-ink-50">Bienvenue sur Magida !</h3>
+                  <h3 className="text-xs font-bold text-ink-900 dark:text-ink-50">{t('auth.newDeviceTitle')}</h3>
                   <p className="text-[11px] text-stone-500 dark:text-stone-400 mt-0.5 leading-relaxed">
-                    Entrez directement dans l’application en accès libre, ou connectez cet appareil à votre boutique.
+                    {guestAllowed ? t('auth.newDeviceBodyGuest') : t('auth.newDeviceBody')}
                   </p>
                 </div>
                 <div className="pt-1 flex flex-col gap-2">
@@ -366,7 +331,7 @@ export default function Login() {
                     className="btn-secondary w-full text-xs !py-2.5"
                   >
                     <QrCode size={14} />
-                    <span>Connecter à l’ordinateur de caisse</span>
+                    <span>{t('auth.connectToHub')}</span>
                   </button>
                   <button
                     type="button"
@@ -374,7 +339,7 @@ export default function Login() {
                     className="text-xs text-stone-500 font-semibold py-1 hover:underline"
                   >
                     <Lock size={12} className="inline mr-1" />
-                    <span>Connexion E-mail & Mot de passe</span>
+                    <span>{t('auth.signInWithPassword')}</span>
                   </button>
                 </div>
               </div>
@@ -412,28 +377,15 @@ export default function Login() {
               </div>
             )}
 
-            {/* Emergency access is deliberately outside the `staff.length > 0`
-                branch above. It used to render only when the device already had
-                a staff list, which hid it on exactly the devices most likely to
-                need it: a fresh install, or a till whose staff list never
-                loaded. */}
-            <button
-              type="button"
-              onClick={() => setEmergencyModalOpen(true)}
-              className="w-full text-xs text-amber-700 dark:text-amber-400 bg-amber-500/10 hover:bg-amber-500/20 font-semibold py-1.5 px-3 rounded-full flex items-center justify-center gap-1.5 transition border border-amber-500/20"
-            >
-              <KeyRound size={13} />
-              <span>Identifiants de secours (Emergency Access)</span>
-            </button>
           </div>
         )}
 
         {/* MODE 2: PIN ENTRY */}
         {mode === 'pin_entry' && selectedStaff && (
-          <div className="animate-scale-in">
+          <div className="animate-pop-in">
             <PinPad
               title={selectedStaff.name}
-              subtitle={t('auth.enterPinFor', { role: selectedStaff.role })}
+              subtitle={t('auth.enterPinFor', { role: t(roleLabelKey(selectedStaff.role)) })}
               onComplete={handlePinSubmit}
               onCancel={() => {
                 setMode('staff_select');
@@ -462,7 +414,7 @@ export default function Login() {
 
         {/* MODE 3: EMAIL / PASSWORD SIGN IN */}
         {mode === 'password' && (
-          <form onSubmit={handlePasswordSubmit} className="space-y-4 animate-scale-in">
+          <form onSubmit={handlePasswordSubmit} className="space-y-4 animate-pop-in">
             <div>
               <h2 className="section-title text-sm text-center mb-0.5">
                 {t('auth.adminSignIn')}
@@ -471,7 +423,7 @@ export default function Login() {
             </div>
 
             {error && (
-              <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 text-xs font-semibold flex items-center gap-2 animate-shake border border-rose-200/60 dark:border-rose-800">
+              <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 text-xs font-semibold flex items-center gap-2 border border-rose-200/60 dark:border-rose-800">
                 <AlertCircle size={15} className="shrink-0" />
                 <span>{error}</span>
               </div>
@@ -487,7 +439,7 @@ export default function Login() {
                 autoFocus
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="admin@store.com"
+                placeholder={t('auth.emailPlaceholder')}
                 className="input"
               />
             </div>
@@ -575,31 +527,35 @@ export default function Login() {
                 disabled={manualState === 'testing'}
                 className="btn-secondary text-xs flex-1 py-1.5 rounded-full"
               >
-                {manualState === 'testing' ? 'Testing...' : t('auth.saveAndTest')}
+                {manualState === 'testing' ? t('auth.testing') : t('auth.saveAndTest')}
               </button>
             </div>
-            {manualState === 'ok' && <p className="text-[11px] text-emerald-600 font-medium">✓ {t('auth.connSuccess')}</p>}
-            {manualState === 'fail' && <p className="text-[11px] text-rose-600 font-medium">✗ {t('auth.connFail')}</p>}
+            {manualState === 'ok' && (
+              <p className="text-[11px] text-emerald-600 font-medium flex items-center gap-1">
+                <CheckCircle2 size={12} aria-hidden="true" /> {t('auth.connSuccess')}
+              </p>
+            )}
+            {manualState === 'fail' && (
+              <p className="text-[11px] text-rose-600 font-medium flex items-center gap-1">
+                <XCircle size={12} aria-hidden="true" /> {t('auth.connFail')}
+              </p>
+            )}
           </div>
         )}
       </div>
 
-      {/* QR Scanner Modal */}
-      <QRScannerModal
-        isOpen={scannerOpen}
-        onClose={() => setScannerOpen(false)}
-        onSuccess={() => {
-          fetchStaff();
-        }}
-      />
+      {scannerOpen && (
+        <Suspense fallback={null}>
+          <QRScannerModal
+            isOpen
+            onClose={() => setScannerOpen(false)}
+            onSuccess={() => {
+              fetchStaff();
+            }}
+          />
+        </Suspense>
+      )}
 
-      {/* Emergency Credentials Modal */}
-      <EmergencyCredentialsModal
-        isOpen={emergencyModalOpen}
-        onClose={() => setEmergencyModalOpen(false)}
-        onUsePin={handleEmergencyPin}
-        onUsePassword={handleEmergencyPassword}
-      />
     </CanvasField>
   );
 }

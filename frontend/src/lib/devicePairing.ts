@@ -87,13 +87,43 @@ export interface PairingPayload {
   device_name?: string;
 }
 
+/** Why pairing failed. The UI turns this into a translated message. */
+export type PairingErrorCode =
+  | 'hub-not-found'
+  | 'timeout'
+  | 'unreachable'
+  | 'bad-response'
+  | 'invalid-code'
+  | 'rate-limited'
+  | 'rejected'
+  | 'failed';
+
+export interface PairingResult {
+  ok: boolean;
+  store?: PairedStoreInfo;
+  /** Set when ok is false. */
+  code?: PairingErrorCode;
+  /** English detail for logs; never shown as-is. */
+  error?: string;
+  /** The API address that was tried, for messages that name it. */
+  address?: string;
+}
+
+function rejectionCode(status: number): PairingErrorCode {
+  if (status === 429) return 'rate-limited';
+  if (status === 400 || status === 401 || status === 404 || status === 410) return 'invalid-code';
+  return 'rejected';
+}
+
 /**
  * Complete the device pairing handshake.
  * Takes either a scanned QR payload or manual 6-digit code.
+ *
+ * The hub address is saved only once the hub accepts this device, so a wrong,
+ * expired or unreachable code never replaces a server address that works.
  */
-export async function completePairing(
-  payload: PairingPayload
-): Promise<{ ok: boolean; error?: string; store?: PairedStoreInfo }> {
+export async function completePairing(payload: PairingPayload): Promise<PairingResult> {
+  let apiBase = getApiBase();
   try {
     const candidateUrls: string[] = [];
     if (payload.hub_urls && Array.isArray(payload.hub_urls)) {
@@ -104,31 +134,25 @@ export async function completePairing(
     }
 
     if (candidateUrls.length > 0) {
-      // Race candidate URLs to find the fastest responding one
+      // Race candidate URLs to find the fastest responding one; if every probe
+      // times out, still try the first valid address directly.
       const probeResults = await Promise.all(candidateUrls.map((u) => probeHub(u, 1500)));
       const healthyHub = probeResults.find((r) => r !== null);
-      if (healthyHub) {
-        setServerUrl(healthyHub.url);
-      } else {
-        // If probes timed out, try the first normalized URL directly
-        const normalized = normalizeServerUrl(candidateUrls[0]);
-        if (normalized) setServerUrl(normalized);
-      }
+      const chosen = healthyHub?.url ?? candidateUrls.map((u) => normalizeServerUrl(u)).find(Boolean);
+      if (chosen) apiBase = chosen;
     } else if (!getSavedServerUrl() || getApiBase() === '/api') {
       // Auto-discover local Store Hub if no URL was explicitly provided
       try {
         const hubs = await discoverLocalHubs();
-        if (hubs.length > 0) {
-          setServerUrl(hubs[0].url);
-        }
+        if (hubs.length > 0) apiBase = hubs[0].url;
       } catch {}
     }
 
-    const apiBase = getApiBase();
     if (apiBase === '/api' && typeof window !== 'undefined' && (window as any).Capacitor?.isNativePlatform?.()) {
       return {
         ok: false,
-        error: 'Store Hub not found on local network. Please scan the QR code from the store computer screen or enter the Hub IP address.',
+        code: 'hub-not-found',
+        error: 'Store Hub not found on the local network and no address was given.',
       };
     }
 
@@ -154,10 +178,15 @@ export async function completePairing(
         }),
       });
     } catch (fetchErr: any) {
-      if (fetchErr.name === 'AbortError') {
-        return { ok: false, error: 'Connection timed out. Please check that the Store Hub computer is running.' };
+      if (fetchErr?.name === 'AbortError') {
+        return { ok: false, code: 'timeout', error: 'Pairing request timed out.', address: apiBase };
       }
-      return { ok: false, error: `Could not reach Store Hub at ${apiBase}. (${fetchErr.message})` };
+      return {
+        ok: false,
+        code: 'unreachable',
+        error: `Could not reach ${apiBase}: ${fetchErr?.message ?? fetchErr}`,
+        address: apiBase,
+      };
     } finally {
       clearTimeout(timer);
     }
@@ -166,7 +195,9 @@ export async function completePairing(
     if (!contentType.includes('application/json')) {
       return {
         ok: false,
-        error: `Invalid response from server (${res.status}). Ensure the Store Hub is running on this address.`,
+        code: 'bad-response',
+        error: `Non-JSON response (${res.status}) from ${apiBase}.`,
+        address: apiBase,
       };
     }
 
@@ -174,13 +205,19 @@ export async function completePairing(
     try {
       data = await res.json();
     } catch {
-      return { ok: false, error: 'Server returned a malformed response.' };
+      return { ok: false, code: 'bad-response', error: 'Malformed JSON response.', address: apiBase };
     }
 
-    if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error || 'Pairing was rejected. Please check the code.' };
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        code: rejectionCode(res.status),
+        error: data?.error || `Pairing rejected (${res.status}).`,
+        address: apiBase,
+      };
     }
 
+    if (apiBase !== getApiBase()) setServerUrl(apiBase);
     setDeviceToken(data.device_token);
     if (data.store) {
       setPairedStore(data.store);
@@ -189,7 +226,7 @@ export async function completePairing(
 
     return { ok: true, store: data.store };
   } catch (err: any) {
-    return { ok: false, error: err.message || 'Could not complete pairing with Store Hub.' };
+    return { ok: false, code: 'failed', error: err?.message || 'Pairing failed.', address: apiBase };
   }
 }
 

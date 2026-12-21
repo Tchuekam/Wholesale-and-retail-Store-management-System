@@ -1,15 +1,47 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { en } from './locales/en';
-import { fr } from './locales/fr';
-import { pcm } from './locales/pcm';
-import { nuf } from './locales/nuf';
-import { fub } from './locales/fub';
 import { setLocale } from './format';
 
 export type Language = 'en' | 'fr' | 'pcm' | 'nuf' | 'fub';
 export type TranslationKey = keyof typeof en;
+export type Translate = (key: TranslationKey, vars?: Record<string, string | number>) => string;
+type Dictionary = Record<string, string>;
 
-const DICTIONARIES: Record<Language, Record<string, string>> = { en, fr, pcm, nuf, fub };
+/**
+ * English ships in the main bundle because it is the fallback for every
+ * missing key. The other languages are loaded on demand: together they were
+ * more than half of the code every device parsed at startup, and a device uses
+ * one. The service worker precaches every chunk, and the Android app bundles
+ * them, so a language that is not loaded yet is still available offline.
+ */
+const LOADERS: Record<Exclude<Language, 'en'>, () => Promise<Dictionary>> = {
+  fr: () => import('./locales/fr').then((m) => m.fr),
+  pcm: () => import('./locales/pcm').then((m) => m.pcm),
+  nuf: () => import('./locales/nuf').then((m) => m.nuf),
+  fub: () => import('./locales/fub').then((m) => m.fub),
+};
+const loadedDictionaries: Partial<Record<Language, Dictionary>> = { en };
+
+function loadDictionary(language: Language): Promise<Dictionary> {
+  const cached = loadedDictionaries[language];
+  if (cached) return Promise.resolve(cached);
+  return LOADERS[language as Exclude<Language, 'en'>]().then((dictionary) => {
+    loadedDictionaries[language] = dictionary;
+    return dictionary;
+  });
+}
+
+/**
+ * Load the device's language before the first render, so a French till never
+ * flashes English while its dictionary arrives. Never rejects: if the chunk
+ * cannot be loaded the app starts in English rather than not at all.
+ */
+export function preloadInitialLanguage(): Promise<void> {
+  return loadDictionary(detectLanguage()).then(
+    () => undefined,
+    () => undefined
+  );
+}
 
 export const LANGUAGES: { code: Language; label: string }[] = [
   { code: 'en', label: 'English' },
@@ -42,36 +74,58 @@ interface I18nValue {
    * Falls back to English, then to the key itself, so a missing string is
    * visible in development but never crashes a till mid-sale.
    */
-  t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
+  t: Translate;
 }
 
 const I18nContext = createContext<I18nValue | null>(null);
 
 export function I18nProvider({ children }: { children: React.ReactNode }) {
-  const [language, setLanguageState] = useState<Language>(() => detectLanguage());
+  // The language and its dictionary change together, so the UI never shows
+  // one language's strings under another's date and number formats.
+  const [state, setState] = useState<{ language: Language; dictionary: Dictionary }>(() => {
+    const detected = detectLanguage();
+    const dictionary = loadedDictionaries[detected];
+    return dictionary ? { language: detected, dictionary } : { language: 'en', dictionary: en };
+  });
+  const { language, dictionary } = state;
 
   useEffect(() => {
     document.documentElement.lang = language;
     setLocale(localeTag(language));
   }, [language]);
 
+  // If the stored language was not preloaded (preloadInitialLanguage failed or
+  // was skipped), start in English and switch once its dictionary arrives.
+  useEffect(() => {
+    const detected = detectLanguage();
+    if (detected === state.language) return;
+    let cancelled = false;
+    loadDictionary(detected)
+      .then((loaded) => {
+        if (!cancelled) setState({ language: detected, dictionary: loaded });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // Runs once at mount: later changes go through setLanguage.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const setLanguage = useCallback((lang: Language) => {
-    localStorage.setItem(STORAGE_KEY, lang);
-    setLanguageState(lang);
+    loadDictionary(lang)
+      .then((loaded) => {
+        localStorage.setItem(STORAGE_KEY, lang);
+        setState({ language: lang, dictionary: loaded });
+      })
+      // Offline in a browser that never cached this language: keep the
+      // current one rather than switching to a half-translated screen.
+      .catch((err) => console.warn(`Language ${lang} could not be loaded`, err));
   }, []);
 
   const t = useCallback<I18nValue['t']>(
-    (key, vars) => {
-      const dictionary = DICTIONARIES[language] || en;
-      let text = dictionary[key] ?? en[key] ?? String(key);
-      if (vars) {
-        for (const [name, value] of Object.entries(vars)) {
-          text = text.replace(new RegExp(`\\{${name}\\}`, 'g'), String(value));
-        }
-      }
-      return text;
-    },
-    [language]
+    (key, vars) => interpolate(dictionary[key] ?? en[key] ?? String(key), vars),
+    [dictionary]
   );
 
   const value = useMemo(() => ({ language, setLanguage, t }), [language, setLanguage, t]);
@@ -87,6 +141,25 @@ export function useI18n(): I18nValue {
 /** Shorthand for the common case where only the translate function is needed. */
 export function useT() {
   return useI18n().t;
+}
+
+/**
+ * Translate without the provider, for the few screens that render above it
+ * (the crash screen) and for messages built outside React (the API client). Uses the device's language if its dictionary is already
+ * loaded — it is preloaded before the first render — and English otherwise.
+ */
+export function translateOutsideProvider(key: TranslationKey, vars?: Record<string, string | number>): string {
+  const dictionary = loadedDictionaries[detectLanguage()] ?? en;
+  return interpolate(dictionary[key] ?? en[key] ?? String(key), vars);
+}
+
+function interpolate(text: string, vars?: Record<string, string | number>): string {
+  if (!vars) return text;
+  let result = text;
+  for (const [name, value] of Object.entries(vars)) {
+    result = result.replace(new RegExp(`\\{${name}\\}`, 'g'), String(value));
+  }
+  return result;
 }
 
 /** The locale tag used for dates and numbers. */

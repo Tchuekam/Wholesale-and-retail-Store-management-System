@@ -44,7 +44,7 @@ import {
 } from '../../lib/serverUrl';
 import { discoverLocalHubs } from '../../lib/discovery';
 import { AdminPinNotSetBanner } from '../../components/AdminPinGate';
-import { adminPinUpdatedAt, clearAdminPin, isAdminPinSet, setAdminPin, validatePin } from '../../lib/adminPin';
+import { adminPinUpdatedAt, clearAdminPin, isAdminPinSet, pinRejectionKey, setAdminPin, validatePin } from '../../lib/adminPin';
 import type { ReceiptData } from '../../lib/receipt';
 import { useT } from '../../lib/i18n';
 
@@ -245,7 +245,7 @@ function AdminAccountSection({
     if (trimmed) {
       const check = validatePin(trimmed);
       if (!check.ok) {
-        toast.error(t(`adminPin.${check.reason === 'not-numeric' ? 'notNumeric' : check.reason === 'too-short' ? 'tooShort' : check.reason === 'too-long' ? 'tooLong' : 'tooSimple'}`));
+        toast.error(t(pinRejectionKey(check.reason)));
         return;
       }
     }
@@ -504,8 +504,8 @@ function AdminAccountSection({
 
       {/* Password Modal */}
       {showPasswordModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs animate-fade-in">
-          <div className="w-full max-w-sm card p-5 space-y-4 bg-white dark:bg-stone-900 shadow-xl border border-stone-200 dark:border-stone-800 animate-scale-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 animate-fade-in">
+          <div className="w-full max-w-sm card p-5 space-y-4 bg-white dark:bg-stone-900 shadow-xl border border-stone-200 dark:border-stone-800 animate-pop-in">
             <div className="flex items-center justify-between">
               <h3 className="font-display font-bold text-sm text-ink-900 dark:text-ink-50">
                 {user?.has_password ? t('settings.changePassword') : t('settings.setPassword')}
@@ -580,8 +580,8 @@ function AdminAccountSection({
 
       {/* PIN Modal */}
       {showPinModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs animate-fade-in">
-          <div className="w-full max-w-xs card p-5 space-y-4 bg-white dark:bg-stone-900 shadow-xl border border-stone-200 dark:border-stone-800 animate-scale-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 animate-fade-in">
+          <div className="w-full max-w-xs card p-5 space-y-4 bg-white dark:bg-stone-900 shadow-xl border border-stone-200 dark:border-stone-800 animate-pop-in">
             <div className="flex items-center justify-between">
               <h3 className="font-display font-bold text-sm text-ink-900 dark:text-ink-50">
                 {t('settings.pinTitle')}
@@ -913,7 +913,7 @@ function StoreForm({
         <ImageUploader
           value={form.logo_url}
           onChange={(url) => update('logo_url', url || '')}
-          label="Logo de l'entreprise (Imprimé sur les reçus)"
+          label={t('settings.logoLabel')}
         />
         <div>
           <label className="label">{t('settings.storeName')}</label>

@@ -22,6 +22,12 @@ const require = createRequire(import.meta.url);
 // Deterministic strong JWT secret for this test process (never hardcoded in prod)
 process.env.JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 process.env.NODE_ENV = 'test';
+// The scenarios below stand in for different shop clients by sending distinct
+// X-Forwarded-For addresses. That is only meaningful behind a reverse proxy,
+// so run the hub the way production runs it (one trusted proxy hop, as the
+// Dockerfile sets). Without a trusted proxy the header is ignored, which
+// test-security-regressions.mjs verifies.
+process.env.TRUST_PROXY = '1';
 
 let pgliteInstance = null;
 let engineLabel = 'PostgreSQL (DATABASE_URL)';
@@ -581,11 +587,18 @@ try {
     assert.strictEqual(spoofSale.status, 200);
     assert.strictEqual(spoofSale.body.results[0].status, 'synced');
 
-    // Verify in DB that seller_id spoofing was ignored and discount was clamped to seller's 5% cap (1000)
-    const saved = await pool.query('SELECT seller_id, discount, total FROM sales WHERE local_id = $1', [spoofLocalId]);
+    // The spoofed admin seller_id is ignored, so the sale is judged against the
+    // seller's own 5% limit. The customer already paid 10000; the server records
+    // that and flags the sale for the owner instead of booking money that was
+    // never collected.
+    const saved = await pool.query(
+      'SELECT seller_id, discount, total, discount_over_limit FROM sales WHERE local_id = $1',
+      [spoofLocalId]
+    );
     assert.strictEqual(saved.rows[0].seller_id, sellerUser.id, 'Spoofed admin seller_id must be ignored');
-    assert.strictEqual(Number(saved.rows[0].discount), 1000, 'Discount must be clamped to seller 5% limit (1000), not 10000');
-    assert.strictEqual(Number(saved.rows[0].total), 19000, 'Total must reflect clamped discount');
+    assert.strictEqual(Number(saved.rows[0].discount), 10000, 'Discount is recorded as given');
+    assert.strictEqual(Number(saved.rows[0].total), 10000, 'Total matches the money collected');
+    assert.strictEqual(saved.rows[0].discount_over_limit, true, 'Over-limit discount against the seller limit is flagged');
   });
 
   // ---------------------------------------------------------------------------

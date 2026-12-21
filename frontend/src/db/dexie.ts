@@ -339,6 +339,8 @@ export const META = {
    *  never consume a receipt number the tax record expects to be sequential. */
   proformaSeq: 'proforma_seq',
   lastCatalogPull: 'last_catalog_pull',
+  /** Version of the catalog held locally; lets the hub answer "unchanged". */
+  catalogVersion: 'catalog_version',
   cart: 'open_cart',
   permissions: 'permissions',
 } as const;

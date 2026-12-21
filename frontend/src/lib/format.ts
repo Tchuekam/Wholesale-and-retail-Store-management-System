@@ -22,23 +22,66 @@ export function getCurrency(): string {
   return activeCurrency;
 }
 
+/**
+ * Building an Intl formatter costs far more than using one: on a low-end phone
+ * a sales grid that built one per price spent most of each render doing it.
+ * One formatter is kept per locale and option set (a handful in practice).
+ */
+const formatters = new Map<string, Intl.NumberFormat | Intl.DateTimeFormat>();
+
+function numberFormatter(minimumFractionDigits: number | undefined, maximumFractionDigits: number): Intl.NumberFormat {
+  const key = `n|${activeLocale}|${minimumFractionDigits ?? ''}|${maximumFractionDigits}`;
+  let formatter = formatters.get(key) as Intl.NumberFormat | undefined;
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(activeLocale, { minimumFractionDigits, maximumFractionDigits });
+    formatters.set(key, formatter);
+  }
+  return formatter;
+}
+
+/**
+ * French groups thousands with a narrow no-break space (U+202F). The display
+ * font has no glyph for it, so "416 180" rendered as "416180" in large figures,
+ * and receipt printers without the glyph print a box. A regular no-break space
+ * keeps the grouping visible everywhere and still never wraps.
+ */
+const NARROW_NBSP = /\u202F/g;
+
+function numberFormat(minimumFractionDigits: number | undefined, maximumFractionDigits: number) {
+  const formatter = numberFormatter(minimumFractionDigits, maximumFractionDigits);
+  return { format: (value: number) => formatter.format(value).replace(NARROW_NBSP, '\u00A0') };
+}
+
+function dateFormat(name: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const key = `d|${activeLocale}|${name}`;
+  let formatter = formatters.get(key) as Intl.DateTimeFormat | undefined;
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(activeLocale, options);
+    formatters.set(key, formatter);
+  }
+  return formatter;
+}
+
+/** Placeholder for a timestamp that does not parse (Intl would throw on it). */
+const NO_DATE = '\u2014';
+
+function formatDateWith(value: Date, name: string, options: Intl.DateTimeFormatOptions): string {
+  return Number.isNaN(value.getTime()) ? NO_DATE : dateFormat(name, options).format(value);
+}
+
 export function formatMoney(amount: number | string, options: { compact?: boolean } = {}): string {
   const value = Number(amount) || 0;
   const zeroDecimal = ZERO_DECIMAL.has(activeCurrency);
   const digits = zeroDecimal ? 0 : 2;
 
   if (options.compact && Math.abs(value) >= 1_000_000) {
-    return `${new Intl.NumberFormat(activeLocale, { maximumFractionDigits: 1 }).format(value / 1_000_000)}M ${activeCurrency}`;
+    return `${numberFormat(undefined, 1).format(value / 1_000_000)}M ${activeCurrency}`;
   }
   if (options.compact && Math.abs(value) >= 10_000) {
-    return `${new Intl.NumberFormat(activeLocale, { maximumFractionDigits: 0 }).format(Math.round(value / 1000))}k ${activeCurrency}`;
+    return `${numberFormat(undefined, 0).format(Math.round(value / 1000))}k ${activeCurrency}`;
   }
 
-  const formatted = new Intl.NumberFormat(activeLocale, {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  }).format(zeroDecimal ? Math.round(value) : value);
-
+  const formatted = numberFormat(digits, digits).format(zeroDecimal ? Math.round(value) : value);
   return `${formatted} ${activeCurrency}`;
 }
 
@@ -46,32 +89,32 @@ export function formatMoney(amount: number | string, options: { compact?: boolea
 export function formatAmount(amount: number | string): string {
   const value = Number(amount) || 0;
   const digits = ZERO_DECIMAL.has(activeCurrency) ? 0 : 2;
-  return new Intl.NumberFormat(activeLocale, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
+  return numberFormat(digits, digits).format(value);
 }
 
 export function formatNumber(value: number | string, maximumFractionDigits = 2): string {
-  return new Intl.NumberFormat(activeLocale, { maximumFractionDigits }).format(Number(value) || 0);
+  return numberFormat(undefined, maximumFractionDigits).format(Number(value) || 0);
 }
 
 export function formatDateTime(iso: string): string {
-  return new Date(iso).toLocaleString(activeLocale, {
-    day: '2-digit',
-    month: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return formatDateWith(new Date(iso), 'dateTime', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
 export function formatTime(iso: string): string {
-  return new Date(iso).toLocaleTimeString(activeLocale, { hour: '2-digit', minute: '2-digit' });
+  return formatDateWith(new Date(iso), 'time', { hour: '2-digit', minute: '2-digit' });
 }
 
+/** A calendar day (YYYY-MM-DD) is that day where the reader is, not midnight UTC. */
+const CALENDAR_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
 export function formatDate(iso: string): string {
-  return new Date(iso).toLocaleDateString(activeLocale, { day: '2-digit', month: 'short', year: 'numeric' });
+  const day = CALENDAR_DAY.exec(iso);
+  const date = day ? new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])) : new Date(iso);
+  return formatDateWith(date, 'date', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
 export function formatFullDateTime(iso: string): string {
-  return new Date(iso).toLocaleString(activeLocale, {
+  return formatDateWith(new Date(iso), 'fullDateTime', {
     weekday: 'short',
     day: '2-digit',
     month: 'short',
@@ -112,9 +155,9 @@ function parseLocalDate(value: string): Date {
 /** Bucket label for a report series point. */
 export function formatBucket(iso: string, group: 'day' | 'week' | 'month'): string {
   const d = parseLocalDate(iso);
-  if (group === 'month') return d.toLocaleDateString(activeLocale, { month: 'short', year: '2-digit' });
-  if (group === 'week') return `w/c ${d.toLocaleDateString(activeLocale, { day: '2-digit', month: 'short' })}`;
-  return d.toLocaleDateString(activeLocale, { day: '2-digit', month: 'short' });
+  if (group === 'month') return formatDateWith(d, 'bucketMonth', { month: 'short', year: '2-digit' });
+  if (group === 'week') return `w/c ${formatDateWith(d, 'bucketDay', { day: '2-digit', month: 'short' })}`;
+  return formatDateWith(d, 'bucketDay', { day: '2-digit', month: 'short' });
 }
 
 export function uuid(): string {
@@ -147,4 +190,14 @@ export function paymentLabel(method: string, t?: (key: any, vars?: any) => strin
     if (method === 'other') return t('payment.other');
   }
   return PAYMENT_LABELS[method] ?? method.toUpperCase();
+}
+
+/**
+ * Upper-cases only the first letter, the way a sentence starts. CSS
+ * `capitalize` upper-cases every word, which is wrong in French
+ * ("Dimanche 20 Décembre") and in most languages but English titles.
+ */
+export function capitalizeFirst(text: string): string {
+  if (!text) return text;
+  return text.charAt(0).toLocaleUpperCase(getLocale()) + text.slice(1);
 }

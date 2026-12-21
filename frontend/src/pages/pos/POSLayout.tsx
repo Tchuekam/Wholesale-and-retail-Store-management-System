@@ -8,6 +8,7 @@ import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { CanvasField } from '../../components/ui/Surface';
 import { subscribeSyncStatus, type SyncStatus } from '../../lib/sync';
 import { useT } from '../../lib/i18n';
+import { roleLabelKey } from '../../lib/people';
 
 const TABS = [
   { to: '/pos', end: true, icon: ShoppingCart, labelKey: 'nav.sell' },
@@ -54,7 +55,7 @@ export default function POSLayout() {
                 {store?.name || t('nav.pointOfSale')}
               </div>
               <div className="text-[11px] text-stone-400 font-medium truncate mt-0.5">
-                {user?.name} · {user?.role}
+                {user?.name} · {t(roleLabelKey(user?.role))}
               </div>
             </div>
           </div>
@@ -67,7 +68,7 @@ export default function POSLayout() {
                 onClick={() => navigate('/admin')}
                 className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300 text-xs font-semibold hover:bg-stone-200 transition"
               >
-                <LayoutDashboard size={13} /> Admin
+                <LayoutDashboard size={13} /> {t('nav.dashboard')}
               </button>
             )}
             <button

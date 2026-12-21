@@ -217,7 +217,28 @@ await check('SetupWizard uses resilient timeout, preserves setupTokenRef, and st
   assert.ok(timeoutMatch, 'SetupWizard /setup/init call must specify a timeout');
   assert.ok(Number(timeoutMatch[1]) >= 15000, `SetupWizard /setup/init timeout must be >= 15000ms (got ${timeoutMatch[1]})`);
   assert.match(wizardSrc, /setupTokenRef/, 'SetupWizard must preserve setupTokenRef across steps');
-  assert.match(wizardSrc, /flex-col sm:flex-row[\s\S]*?Add Cashiers & Staff/, 'Step 3 header must stack on mobile');
+  assert.match(wizardSrc, /flex-col sm:flex-row[\s\S]*?setup\.staffStepTitle/, 'Step 3 header must stack on mobile');
+});
+
+await check('Broadcast buttons open only web pages or app screens, never a script', async () => {
+  const res = await build({
+    entryPoints: [path.join(SRC, 'lib/broadcastLinks.ts')],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    target: 'es2022',
+    platform: 'neutral',
+    logLevel: 'silent',
+  });
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(res.outputFiles[0].text).toString('base64')}`);
+  for (const bad of ['javascript:alert(1)', ' JavaScript:alert(1)', 'data:text/html,x', 'vbscript:x', '//evil.example', '/\\evil.example', '', null, undefined]) {
+    assert.strictEqual(mod.broadcastTarget(bad), null, `${JSON.stringify(bad)} must be ignored`);
+  }
+  assert.deepStrictEqual(mod.broadcastTarget('https://example.com/offer'), { kind: 'external', href: 'https://example.com/offer' });
+  assert.deepStrictEqual(mod.broadcastTarget('/admin/settings'), { kind: 'internal', href: '/admin/settings' });
+  const banner = fs.readFileSync(path.join(SRC, 'components/PromoBanner.tsx'), 'utf8');
+  assert.doesNotMatch(banner, /location\.href\s*=/, 'PromoBanner must not assign window.location from broadcast data');
+  assert.match(banner, /broadcastTarget\(/, 'PromoBanner must check the link with broadcastTarget');
 });
 
 console.log('\n===============================================================');

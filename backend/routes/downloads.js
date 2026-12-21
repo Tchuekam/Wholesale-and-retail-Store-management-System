@@ -18,6 +18,7 @@ const pool = require('../db');
 const { getAppVersion, getVersionCode, BUILD_TIME } = require('../lib/version');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { wrapRouter } = require('../middleware/asyncHandler');
+const { clientIp } = require('../middleware/rateLimit');
 
 const router = express.Router();
 
@@ -56,12 +57,7 @@ function hashIp(ip) {
 }
 
 function getClientIp(req) {
-  return (
-    req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
-    req.headers['x-real-ip'] ||
-    req.socket?.remoteAddress ||
-    null
-  );
+  return clientIp(req);
 }
 
 function detectPlatform(userAgent = '') {

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { User, KeyRound, Loader2, Save, Image as ImageIcon, Check, CheckCircle2, Lock, LogOut, Shield, ShoppingBag } from 'lucide-react';
+import { User, KeyRound, Loader2, Save, Image as ImageIcon, CheckCircle2, Lock, LogOut, type LucideIcon } from 'lucide-react';
 import { api, setToken } from '../../lib/api';
 import { readSession, writeSession } from '../../lib/session';
 import { rememberCredential } from '../../lib/offlineAuth';
@@ -12,8 +12,10 @@ import { ImageUploader } from '../../components/ImageUploader';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, type Product } from '../../db/dexie';
 import { ProductImage } from '../../components/ui/ProductImage';
+import { ShowMoreFooter, useIncrementalList } from '../../components/ui/IncrementalList';
 import { formatMoney } from '../../lib/format';
 import { useT } from '../../lib/i18n';
+import { roleLabelKey, visibleEmail } from '../../lib/people';
 
 export default function SellerSettings() {
   const { user, store, logout, refreshStore } = useAuth();
@@ -34,6 +36,8 @@ export default function SellerSettings() {
   // Products with no images
   const allProducts = useLiveQuery(() => db.products.toArray(), []) ?? [];
   const productsWithoutImage = (allProducts || []).filter((p) => p && p.active && !p.image_url);
+  // Each row carries an uploader; a fresh catalogue can have thousands of them.
+  const photoRows = useIncrementalList(productsWithoutImage, 24, 'photos');
   const [uploadingProductId, setUploadingProductId] = useState<number | null>(null);
 
   async function handleSaveAvatar(newUrl: string | null) {
@@ -43,10 +47,10 @@ export default function SellerSettings() {
     try {
       await api.post('/auth/avatar', { avatar_url: newUrl });
       await refreshStore();
-      toast.success('Photo de profil mise à jour avec succès!');
+      toast.success(t('sellerSettings.photoSaved'));
     } catch (err: any) {
       setAvatarUrl(previousAvatar);
-      toast.error(err.message || 'Erreur lors de la mise à jour de la photo.');
+      toast.error(err.message || t('sellerSettings.photoFailed'));
     } finally {
       setSavingAvatar(false);
     }
@@ -102,7 +106,7 @@ export default function SellerSettings() {
           return;
         } catch {}
       }
-      toast.error(err.message || 'Erreur lors du changement de mot de passe.');
+      toast.error(err.message || t('sellerSettings.passwordFailed'));
     } finally {
       setChangingPassword(false);
     }
@@ -115,9 +119,9 @@ export default function SellerSettings() {
       // Persist to server first so a 403/400/offline failure never leaves Dexie out of sync
       await api.patch(`/products/${product.id}/image`, { image_url: dataUrl });
       await db.products.update(product.id, { image_url: dataUrl });
-      toast.success(`Photo ajoutée pour ${product.name}!`);
+      toast.success(t('sellerSettings.productPhotoAdded', { name: product.name }));
     } catch (err: any) {
-      toast.error(err.message || 'Erreur lors de l\'ajout de la photo.');
+      toast.error(err.message || t('sellerSettings.productPhotoFailed'));
     } finally {
       setUploadingProductId(null);
     }
@@ -140,100 +144,82 @@ export default function SellerSettings() {
     // Normal document flow — POSLayout's <main> owns the scrolling. The bottom
     // padding clears the tab dock so the last card is never half-hidden behind it.
     <div className="p-4 sm:p-6 max-w-4xl mx-auto space-y-5 pb-10">
-      {/* Header */}
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h1 className="font-display font-black text-xl sm:text-2xl text-slate-900">
-            Paramètres Vendeur & Profil
-          </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            {store?.name || 'Supermarché'} · Compte {user?.name} ({user?.role})
-          </p>
-        </div>
+      <div>
+        <h1 className="page-title">{t('sellerSettings.title')}</h1>
+        <p className="meta-label mt-1">
+          {store?.name ? `${store.name} · ` : ''}
+          {user?.name} · {t(roleLabelKey(user?.role))}
+        </p>
       </div>
 
-      {/* Seller Profile & Avatar Card */}
-      <div className="card p-4 sm:p-5 space-y-4">
-        <div className="flex items-center gap-3 border-b pb-3 border-slate-100">
-          <div className="w-10 h-10 rounded-2xl bg-royal-50 text-royal-600 flex items-center justify-center font-bold">
-            <User size={20} />
-          </div>
-          <div>
-            <h2 className="font-bold text-sm text-slate-900">Mon Profil Vendeur</h2>
-            <p className="text-xs text-slate-500">Changer ma photo de profil et mes informations</p>
-          </div>
-        </div>
+      <section className="card p-4 sm:p-5 space-y-4">
+        <SectionHeader icon={User} title={t('sellerSettings.profileTitle')} subtitle={t('sellerSettings.profileDesc')} />
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
           <ImageUploader
             value={avatarUrl}
             onChange={handleSaveAvatar}
-            label="Photo de profil Vendeur"
+            label={t('sellerSettings.photoLabel')}
             maxDimension={400}
+            disabled={savingAvatar}
           />
 
-          <div className="space-y-3 bg-slate-50 p-4 rounded-2xl border border-slate-200/80 text-xs">
+          <dl className="inset-well space-y-3 text-xs">
             <div>
-              <span className="font-semibold text-slate-500 block">Nom complet:</span>
-              <span className="font-bold text-slate-900 text-sm">{user?.name}</span>
+              <dt className="meta-label">{t('sellerSettings.name')}</dt>
+              <dd className="font-semibold text-ink-900 dark:text-ink-50 text-sm mt-0.5">{user?.name}</dd>
             </div>
+            {visibleEmail(user?.email) && (
+              <div>
+                <dt className="meta-label">{t('sellerSettings.email')}</dt>
+                <dd className="font-medium text-stone-700 dark:text-stone-300 mt-0.5 break-all">{visibleEmail(user?.email)}</dd>
+              </div>
+            )}
             <div>
-              <span className="font-semibold text-slate-500 block">Adresse E-mail:</span>
-              <span className="font-medium text-slate-800">{user?.email}</span>
+              <dt className="meta-label">{t('sellerSettings.maxDiscount')}</dt>
+              <dd className="mt-1">
+                <span className="badge-neutral tabular-nums">
+                  {t('sellerSettings.upTo', { percent: user?.max_discount_percent ?? 0 })}
+                </span>
+              </dd>
             </div>
-            <div>
-              <span className="font-semibold text-slate-500 block">Autorisation de Remise Max:</span>
-              <span className="font-bold text-royal-700 bg-royal-50 px-2 py-0.5 rounded-lg border border-royal-200">
-                Jusqu'à {user?.max_discount_percent ?? 0}%
-              </span>
-            </div>
-          </div>
+          </dl>
         </div>
-      </div>
+      </section>
 
-      {/* Language Preferences Card */}
       <LanguageCard />
 
-      {/* Missing Product Photos Uploader (Seller Feature) */}
-      <div className="card p-4 sm:p-5 space-y-4">
-        <div className="flex items-center justify-between border-b pb-3 border-slate-100">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center font-bold">
-              <ImageIcon size={20} />
-            </div>
-            <div>
-              <h2 className="font-bold text-sm text-slate-900">
-                Ajouter des Photos aux Produits sans Image ({productsWithoutImage.length})
-              </h2>
-              <p className="text-xs text-slate-500">
-                Vous pouvez ajouter une photo aux produits qui n'en possèdent pas encore.
-              </p>
-            </div>
-          </div>
-        </div>
+      {/* Sellers may add a photo where a product has none; only managers can
+          change or remove one. */}
+      <section className="card p-4 sm:p-5 space-y-4">
+        <SectionHeader
+          icon={ImageIcon}
+          title={t('sellerSettings.photosTitle', { count: productsWithoutImage.length })}
+          subtitle={t('sellerSettings.photosDesc')}
+        />
 
-        <p className="text-xs text-slate-600 bg-amber-50/80 border border-amber-200 p-3 rounded-xl flex items-center gap-2 font-medium">
-          <Lock size={16} className="text-amber-700 shrink-0" />
-          Règle d'image: Le vendeur peut ajouter une photo uniquement si le produit n'en a pas. Seul l'administrateur peut modifier ou supprimer une image existante.
+        <p className="text-xs text-stone-600 dark:text-stone-300 inset-well !py-2.5 flex items-start gap-2">
+          <Lock size={14} className="text-stone-400 shrink-0 mt-px" />
+          {t('sellerSettings.photosRule')}
         </p>
 
         {productsWithoutImage.length === 0 ? (
-          <div className="p-6 text-center text-xs text-slate-500 font-medium bg-slate-50 rounded-2xl border border-dashed">
-            <CheckCircle2 size={28} className="mx-auto mb-2 text-slate-300" />
-            Tous les produits actifs possèdent déjà une photo
+          <div className="p-6 text-center text-xs text-stone-500 rounded-2xl border border-dashed border-stone-200 dark:border-stone-800">
+            <CheckCircle2 size={24} className="mx-auto mb-2 text-stone-300" />
+            {t('sellerSettings.photosNone')}
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-96 overflow-y-auto pr-1">
-            {productsWithoutImage.map((p) => (
+            {photoRows.visible.map((p) => (
               <div
                 key={p.id}
-                className="p-3 rounded-2xl border border-slate-200 bg-white flex flex-col justify-between space-y-2 shadow-sm"
+                className="p-3 rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-stone-900 flex flex-col justify-between space-y-2"
               >
                 <div className="flex items-center gap-2.5">
                   <ProductImage name={p.name} src={p.image_url} className="w-10 h-10 text-xs shrink-0" />
                   <div className="min-w-0">
-                    <h4 className="font-bold text-xs text-slate-900 truncate">{p.name}</h4>
-                    <p className="text-[11px] text-slate-500">{formatMoney(p.price)}</p>
+                    <h4 className="font-semibold text-xs text-ink-900 dark:text-ink-50 truncate">{p.name}</h4>
+                    <p className="text-[11px] text-stone-500 tabular-nums">{formatMoney(p.price)}</p>
                   </div>
                 </div>
 
@@ -246,45 +232,53 @@ export default function SellerSettings() {
                 />
               </div>
             ))}
+            {photoRows.hasMore && (
+              <div className="col-span-full">
+                <ShowMoreFooter
+                  shown={photoRows.visible.length}
+                  total={photoRows.total}
+                  onShowMore={photoRows.showMore}
+                  endRef={photoRows.endRef}
+                />
+              </div>
+            )}
           </div>
         )}
-      </div>
+      </section>
 
       {/* Password Change Form */}
       <form onSubmit={handleChangePassword} className="card p-4 sm:p-5 space-y-4">
-        <div className="flex items-center gap-3 border-b pb-3 border-slate-100">
-          <div className="w-10 h-10 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center font-bold">
-            <KeyRound size={20} />
-          </div>
-          <div>
-            <h2 className="font-bold text-sm text-slate-900">Changer mon Mot de Passe</h2>
-            <p className="text-xs text-slate-500">Mettre à jour le mot de passe de ma caisse</p>
-          </div>
-        </div>
+        <SectionHeader icon={KeyRound} title={t('sellerSettings.passwordTitle')} subtitle={t('sellerSettings.passwordDesc')} />
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
-            <label className="label">{t('settings.currentPassword')}</label>
+            <label className="label" htmlFor="seller-current-password">{t('settings.currentPassword')}</label>
             <input
+              id="seller-current-password"
               type="password"
+              autoComplete="current-password"
               className="input"
               value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
             />
           </div>
           <div>
-            <label className="label">Nouveau mot de passe</label>
+            <label className="label" htmlFor="seller-new-password">{t('sellerSettings.newPassword')}</label>
             <input
+              id="seller-new-password"
               type="password"
+              autoComplete="new-password"
               className="input"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
             />
           </div>
           <div>
-            <label className="label">{t('settings.repeatPassword')}</label>
+            <label className="label" htmlFor="seller-repeat-password">{t('settings.repeatPassword')}</label>
             <input
+              id="seller-repeat-password"
               type="password"
+              autoComplete="new-password"
               className="input"
               value={repeatPassword}
               onChange={(e) => setRepeatPassword(e.target.value)}
@@ -306,17 +300,9 @@ export default function SellerSettings() {
 
       {/* Session — the last card on the page, and the reason the page has to scroll. */}
       <div className="card p-4 sm:p-5 space-y-4" data-testid="seller-session-card">
-        <div className="flex items-center gap-3 border-b pb-3 border-slate-100">
-          <div className="w-10 h-10 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center font-bold">
-            <LogOut size={20} />
-          </div>
-          <div>
-            <h2 className="font-bold text-sm text-slate-900">{t('pos.sessionTitle')}</h2>
-            <p className="text-xs text-slate-500">{t('pos.signedInAs', { name: user?.name || '—' })}</p>
-          </div>
-        </div>
+        <SectionHeader icon={LogOut} title={t('pos.sessionTitle')} subtitle={t('pos.signedInAs', { name: user?.name || '—' })} />
 
-        <p className="text-xs text-slate-600 leading-relaxed">{t('pos.sessionDesc')}</p>
+        <p className="text-xs text-stone-600 dark:text-stone-300 leading-relaxed">{t('pos.sessionDesc')}</p>
 
         <button
           type="button"
@@ -327,6 +313,20 @@ export default function SellerSettings() {
           <LogOut size={16} />
           <span>{t('common.signOut')}</span>
         </button>
+      </div>
+    </div>
+  );
+}
+
+function SectionHeader({ icon: Icon, title, subtitle }: { icon: LucideIcon; title: string; subtitle: string }) {
+  return (
+    <div className="flex items-center gap-3 border-b pb-3 border-stone-100 dark:border-stone-800">
+      <div className="w-9 h-9 rounded-xl bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 flex items-center justify-center shrink-0">
+        <Icon size={18} />
+      </div>
+      <div className="min-w-0">
+        <h2 className="font-semibold text-sm text-ink-900 dark:text-ink-50">{title}</h2>
+        <p className="text-xs text-stone-500 dark:text-stone-400">{subtitle}</p>
       </div>
     </div>
   );

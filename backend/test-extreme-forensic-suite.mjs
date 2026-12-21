@@ -228,11 +228,11 @@ describe('MAGIDA Extreme Forensic Reliability & Hardening Suite', async () => {
     assert.equal(lockedUser.rows[0].failed_pin_attempts, 5);
     assert.notEqual(lockedUser.rows[0].pin_locked_until, null);
 
-    // 3. Admin resets PIN to 5678
+    // 3. Admin resets PIN to 5826
     const resetRes = await request(`/auth/sellers/${store1Seller.id}/pin`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${store1AdminToken}` },
-      body: JSON.stringify({ pin: '5678' }),
+      body: JSON.stringify({ pin: '5826' }),
     });
     assert.equal(resetRes.status, 200);
 

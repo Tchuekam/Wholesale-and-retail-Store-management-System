@@ -1,3 +1,16 @@
+export type ImageReadErrorCode = 'not-an-image' | 'unreadable';
+
+/** Raised when a chosen file cannot become a product photo. Callers map `code` to a translated message. */
+export class ImageReadError extends Error {
+  readonly code: ImageReadErrorCode;
+
+  constructor(code: ImageReadErrorCode, message: string) {
+    super(message);
+    this.name = 'ImageReadError';
+    this.code = code;
+  }
+}
+
 /**
  * Converts a local file selected from a file input into an optimized, compressed data URL.
  * Resizes large photos to a maximum dimension (default 600px) so they load instantly and
@@ -6,15 +19,15 @@
 export async function readAndCompressImage(file: File, maxDimension = 600): Promise<string> {
   return new Promise((resolve, reject) => {
     if (!file.type.startsWith('image/')) {
-      reject(new Error('Veuillez sélectionner un fichier image valide (PNG, JPG, WEBP).'));
+      reject(new ImageReadError('not-an-image', `Not an image file: ${file.type || 'unknown type'}`));
       return;
     }
 
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Impossible de lire le fichier image.'));
+    reader.onerror = () => reject(new ImageReadError('unreadable', 'The file could not be read'));
     reader.onload = (event) => {
       const img = new Image();
-      img.onerror = () => reject(new Error('Impossible de charger l\'image.'));
+      img.onerror = () => reject(new ImageReadError('unreadable', 'The image could not be decoded'));
       img.onload = () => {
         let width = img.width;
         let height = img.height;

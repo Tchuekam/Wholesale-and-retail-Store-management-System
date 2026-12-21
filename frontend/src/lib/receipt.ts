@@ -1,5 +1,7 @@
 import { formatMoney, formatFullDateTime, formatDate, paymentLabel } from './format';
 import type { StoreProfile } from './auth';
+import type { Translate } from './i18n';
+import { printElement } from './print';
 
 export interface ReceiptLine {
   product_name: string;
@@ -45,32 +47,32 @@ export function proformaValidUntil(from: string | Date = new Date()): string {
 }
 
 /**
- * Print the receipt currently on screen.
- *
- * The printable sheet is already in the DOM behind a `print-area` class; the
- * print stylesheet hides everything else. Going through the browser's own print
- * dialog is what makes "Save as PDF" and paired thermal printers both work,
- * including on phones where popup windows are blocked.
+ * Print a receipt sheet on its own (see printElement). Without an element it
+ * falls back to the most recently rendered `.print-area` sheet.
  */
-export function printReceipt() {
-  window.print();
+export function printReceipt(sheet?: Element | null) {
+  const areas = document.querySelectorAll('.print-area');
+  printElement(sheet ?? areas[areas.length - 1] ?? null);
 }
 
-/** Plain-text receipt for WhatsApp/SMS sharing. */
-export function receiptToText(receipt: ReceiptData, store: StoreProfile): string {
+/**
+ * Plain-text receipt for WhatsApp/SMS sharing, in the till's language — the
+ * same words as the printed sheet, so the customer gets one receipt, not two.
+ */
+export function receiptToText(receipt: ReceiptData, store: StoreProfile, t: Translate): string {
   const lines: string[] = [];
   if (receipt.is_proforma) {
-    lines.push('*** PRO FORMA RECEIPT ***');
+    lines.push(`*** ${t('receipt.proformaHeader')} ***`);
   }
   lines.push(store.name.toUpperCase());
   if (store.address) lines.push(store.address);
-  if (store.phone) lines.push(`Tel: ${store.phone}`);
+  if (store.phone) lines.push(`${t('receipt.storePhone')} ${store.phone}`);
   lines.push('');
-  lines.push(`${receipt.is_proforma ? 'Pro Forma' : 'Receipt'}: ${receipt.receipt_number}`);
+  lines.push(`${receipt.is_proforma ? t('receipt.proformaTitle') : t('receipt.number')}: ${receipt.receipt_number}`);
   lines.push(formatFullDateTime(receipt.created_at));
-  lines.push(`Served by: ${receipt.seller_name}`);
-  if (receipt.customer_name) lines.push(`Customer: ${receipt.customer_name}`);
-  if (receipt.customer_phone) lines.push(`Phone: ${receipt.customer_phone}`);
+  lines.push(`${t('receipt.servedBy')}: ${receipt.seller_name}`);
+  if (receipt.customer_name) lines.push(`${t('receipt.customer')}: ${receipt.customer_name}`);
+  if (receipt.customer_phone) lines.push(`${t('receipt.phone')}: ${receipt.customer_phone}`);
   lines.push('--------------------------------');
 
   for (const item of receipt.items) {
@@ -80,26 +82,26 @@ export function receiptToText(receipt: ReceiptData, store: StoreProfile): string
 
   lines.push('--------------------------------');
   if (receipt.discount > 0) {
-    lines.push(`Subtotal: ${formatMoney(receipt.subtotal)}`);
-    lines.push(`Discount: -${formatMoney(receipt.discount)}`);
+    lines.push(`${t('pos.subtotal')}: ${formatMoney(receipt.subtotal)}`);
+    lines.push(`${t('pos.discount')}: -${formatMoney(receipt.discount)}`);
   }
-  lines.push(`TOTAL: ${formatMoney(receipt.total)}`);
+  lines.push(`${receipt.is_proforma ? t('receipt.proformaTotal') : t('receipt.total')}: ${formatMoney(receipt.total)}`);
 
   // A quote must never read as a paid receipt once it is out of the shop and in
   // someone's messages — no payment line, and the disclaimer travels with it.
   if (receipt.is_proforma) {
-    if (receipt.valid_until) lines.push(`Valid until: ${formatDate(receipt.valid_until)}`);
+    if (receipt.valid_until) lines.push(`${t('receipt.validUntil')}: ${formatDate(receipt.valid_until)}`);
     lines.push('');
-    lines.push('Quote only — not a proof of payment.');
+    lines.push(t('receipt.proformaNotice'));
   } else {
-    lines.push(`Paid by ${paymentLabel(receipt.payment_method)}: ${formatMoney(receipt.amount_paid ?? 0)}`);
-    if ((receipt.change ?? 0) > 0) lines.push(`Change: ${formatMoney(receipt.change ?? 0)}`);
+    lines.push(
+      `${t('receipt.paidBy', { method: paymentLabel(receipt.payment_method, t) })}: ${formatMoney(receipt.amount_paid ?? 0)}`
+    );
+    if ((receipt.change ?? 0) > 0) lines.push(`${t('receipt.change')}: ${formatMoney(receipt.change ?? 0)}`);
   }
 
-  if (store.receipt_footer) {
-    lines.push('');
-    lines.push(store.receipt_footer);
-  }
+  lines.push('');
+  lines.push(store.receipt_footer || t('receipt.thankYou'));
   return lines.join('\n');
 }
 
@@ -109,18 +111,18 @@ export const canShareReceipt = typeof navigator !== 'undefined' && Boolean(navig
  * Share via the OS share sheet, falling back to the clipboard on desktop.
  * @returns a short status message to show the user, or null if they cancelled.
  */
-export async function shareReceipt(receipt: ReceiptData, store: StoreProfile): Promise<string | null> {
-  const text = receiptToText(receipt, store);
-  const label = receipt.is_proforma ? 'Pro Forma' : 'Receipt';
+export async function shareReceipt(receipt: ReceiptData, store: StoreProfile, t: Translate): Promise<string | null> {
+  const text = receiptToText(receipt, store, t);
+  const label = receipt.is_proforma ? t('receipt.proformaTitle') : t('receipt.number');
   try {
     if (navigator.share) {
       await navigator.share({ title: `${label} ${receipt.receipt_number}`, text });
       return null;
     }
     await navigator.clipboard.writeText(text);
-    return `${label} copied to clipboard`;
+    return t(receipt.is_proforma ? 'receipt.proformaCopied' : 'receipt.copied');
   } catch (err: any) {
     if (err?.name === 'AbortError') return null;
-    return 'Could not share the receipt';
+    return t('receipt.shareFailed');
   }
 }

@@ -12,13 +12,10 @@ import React from 'react';
 
 type Div = React.HTMLAttributes<HTMLDivElement>;
 
-/**
- * The ambient colour field. Glass is invisible over flat white, so the app
- * paints soft royal gradients behind everything and floats surfaces on top.
- */
+/** Full-height page background: the flat canvas colour set on body in index.css. */
 export function CanvasField({ className = '', children, ...rest }: Div) {
   return (
-    <div className={`canvas-field min-h-dvh ${className}`} {...rest}>
+    <div className={`min-h-dvh ${className}`} {...rest}>
       {children}
     </div>
   );
@@ -80,7 +77,8 @@ export function PageHeader({
 }) {
   return (
     <div className={`flex flex-wrap items-start justify-between gap-3 ${className}`}>
-      <div className="min-w-0 flex-1">
+      {/* A 14rem basis makes the actions drop below the title on a phone instead of truncating it. */}
+      <div className="min-w-0 flex-[1_1_14rem]">
         <h1 className="page-title truncate">{title}</h1>
         {subtitle && <p className="page-subtitle">{subtitle}</p>}
       </div>
@@ -109,7 +107,7 @@ export function EmptyState({
 }) {
   return (
     <div className="flex flex-col items-center text-center gap-2 py-12 px-6">
-      <div className="w-14 h-14 rounded-2xl bg-royal-50 text-royal-400 flex items-center justify-center mb-1">
+      <div className="w-14 h-14 rounded-2xl bg-stone-100 text-stone-400 flex items-center justify-center mb-1">
         <Icon size={28} />
       </div>
       <div className="font-semibold text-sm text-ink-900">{title}</div>
@@ -135,7 +133,7 @@ export function Section({
 }) {
   return (
     <Card className="overflow-hidden">
-      <div className="flex items-center gap-2 px-4 sm:px-5 py-3.5 border-b border-royal-100/70">
+      <div className="flex items-center gap-2 px-4 sm:px-5 py-3.5 border-b border-black/5">
         {icon}
         <h2 className="section-title min-w-0 truncate">{title}</h2>
         {action && <div className="ml-auto shrink-0">{action}</div>}

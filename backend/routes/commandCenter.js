@@ -24,7 +24,7 @@ const {
 const router = express.Router();
 
 const ALL_ROLES = ['admin', 'manager', 'seller'];
-const PIN_REGEX = /^\d{4,8}$/;
+const { pinProblem } = require('../lib/pinPolicy');
 
 function clampPagination(query, defaultLimit = 50, maxLimit = 200) {
   const page = Math.max(1, parseInt(query.page, 10) || 1);
@@ -451,8 +451,8 @@ router.post('/stores', requireSuperAdmin, async (req, res) => {
   if (owner?.password && String(owner.password).trim().length < 6) {
     return res.status(400).json({ error: 'Owner password must be at least 6 characters' });
   }
-  if (owner?.pin && !PIN_REGEX.test(String(owner.pin).trim())) {
-    return res.status(400).json({ error: 'Owner PIN must be 4 to 8 digits' });
+  if (owner?.pin && pinProblem(owner.pin)) {
+    return res.status(400).json({ error: `Owner PIN: ${pinProblem(owner.pin)}` });
   }
 
   const client = await pool.connect();
@@ -1234,8 +1234,9 @@ router.post('/users/:id/reset-credentials', requireSuperAdmin, async (req, res) 
   let pinHash = null;
   if (updatingPin && pin !== null && String(pin).trim() !== '') {
     const pinStr = String(pin).trim();
-    if (!PIN_REGEX.test(pinStr)) {
-      return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+    const pinIssue = pinProblem(pinStr);
+    if (pinIssue) {
+      return res.status(400).json({ error: pinIssue });
     }
     pinHash = await bcrypt.hash(pinStr, 10);
   }
@@ -1654,12 +1655,33 @@ router.get('/broadcasts', requireSuperAdmin, async (req, res) => {
   res.json({ broadcasts: rows });
 });
 
+// A broadcast button opens either a web page (http/https) or a screen of the
+// app ("/admin/settings"). Anything else — javascript:, data:, protocol-relative
+// "//host" — would run or load in every store's dashboard, so it is refused.
+function cleanBroadcastLink(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return { ok: true, value: null };
+  const value = String(raw).trim();
+  if (value.length > 300) return { ok: false };
+  if (value.startsWith('/') && !value.startsWith('//') && !value.includes('\\')) return { ok: true, value };
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' || url.protocol === 'http:') return { ok: true, value: url.href };
+  } catch {
+    /* not an absolute URL */
+  }
+  return { ok: false };
+}
+
 router.post('/broadcasts', requireSuperAdmin, async (req, res) => {
   const { title, message, badge, type, target_platform, target_store_id, cta_label, cta_url, is_active, expires_at } =
     req.body || {};
 
   if (!title || !String(title).trim() || !message || !String(message).trim()) {
     return res.status(400).json({ error: 'Title and message are required' });
+  }
+  const link = cleanBroadcastLink(cta_url);
+  if (!link.ok) {
+    return res.status(400).json({ error: 'The button link must be an http(s) address or an app path starting with /' });
   }
 
   const cleanType = ['banner', 'modal', 'ticker'].includes(type) ? type : 'banner';
@@ -1683,7 +1705,7 @@ router.post('/broadcasts', requireSuperAdmin, async (req, res) => {
       cleanPlatform,
       cleanStoreId,
       cta_label ? String(cta_label).trim().slice(0, 60) : null,
-      cta_url ? String(cta_url).trim().slice(0, 300) : null,
+      link.value,
       typeof is_active === 'boolean' ? is_active : true,
       expDate,
       req.superAdmin.email,

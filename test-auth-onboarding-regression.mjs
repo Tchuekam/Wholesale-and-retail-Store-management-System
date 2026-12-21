@@ -38,6 +38,7 @@ const SRC = path.join(FRONTEND, 'src');
 // esbuild ships as a Vite dependency, so it is already installed under
 // frontend/node_modules and the suite adds nothing to install.
 const requireFromFrontend = createRequire(path.join(FRONTEND, 'package.json'));
+const ts = requireFromFrontend('typescript');
 
 let passed = 0;
 let failed = 0;
@@ -85,9 +86,34 @@ function readSrc(rel) {
  * that fails on its own documentation teaches people to delete the documentation.
  */
 function readCode(rel) {
-  return readSrc(rel)
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+  // Comments are found by the TypeScript parser, not by a regex: a line
+  // comment such as "answering /api/* with a 404" contains "/*", and a regex
+  // stripper then swallowed everything up to the next "*/" (180 lines of the
+  // setup wizard), so assertions about that code passed without reading it.
+  const text = readSrc(rel);
+  const kind = rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const file = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, kind);
+  const comments = new Map();
+  const collect = (pos) => {
+    for (const range of ts.getLeadingCommentRanges(text, pos) || []) comments.set(range.pos, range.end);
+    for (const range of ts.getTrailingCommentRanges(text, pos) || []) comments.set(range.pos, range.end);
+  };
+  const visit = (node) => {
+    if (node.kind !== ts.SyntaxKind.JsxText) {
+      collect(node.getFullStart());
+      collect(node.getEnd());
+    }
+    for (const child of node.getChildren(file)) visit(child);
+  };
+  visit(file);
+  let code = '';
+  let last = 0;
+  for (const [start, end] of [...comments].sort((a, b) => a[0] - b[0])) {
+    if (start < last) continue;
+    code += text.slice(last, start);
+    last = end;
+  }
+  return code + text.slice(last);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -454,16 +480,16 @@ check('WELCOME TO MAGIDA is the literal heading in English', () => {
   assert.match(en, /'welcome\.title':\s*'WELCOME TO MAGIDA'/);
 });
 
-await checkAsync('A fresh install reaches Welcome — the staff fallback must not mask it', async () => {
-  // getCachedStaffList() falls back to the built-in emergency accounts so the
-  // sign-in screen is never blank. Using its length to answer "is this a fresh
-  // install?" therefore always says no, and /welcome becomes unreachable — this
-  // was caught driving the real app, not by reading the code.
+await checkAsync('A fresh install reaches Welcome, and shows no invented staff', async () => {
+  // getCachedStaffList() used to fall back to eight built-in accounts with fake
+  // ids, so a fresh device showed staff cards for people who did not exist and
+  // could open a till as one of them. It now returns only people this device
+  // has actually learned about.
   const offlineAuth = await loadModule('lib/offlineAuth.ts');
   localStorage.clear();
 
-  assert.ok(offlineAuth.getCachedStaffList().length > 0, 'the picker still has a non-empty fallback');
-  assert.strictEqual(offlineAuth.hasCachedStaff(), false, 'but a fresh device must report no real staff');
+  assert.deepStrictEqual(offlineAuth.getCachedStaffList(), [], 'a fresh device knows no staff');
+  assert.strictEqual(offlineAuth.hasCachedStaff(), false, 'and reports no real staff');
   assert.strictEqual(
     session.entryScreenFor({ onboarded: false, hasStaff: offlineAuth.hasCachedStaff() }),
     '/welcome',
@@ -548,10 +574,22 @@ check('Step 2 is the Admin PIN, and it is hashed by the shared module', () => {
 });
 
 check('The rest of the onboarding flow is intact', () => {
-  assert.match(setupWizard, /Add Cashiers & Staff/, 'staff step still present');
-  assert.match(setupWizard, /Your Store is Ready!/, 'completion step still present');
-  assert.match(setupWizard, /Step \{step\} of 4/, 'still a four-step wizard');
+  const enLocale = readSrc('lib/locales/en.ts');
+  assert.match(setupWizard, /t\('setup\.staffStepTitle'\)/, 'staff step still present');
+  assert.match(enLocale, /'setup\.staffStepTitle': 'Add cashiers and staff'/);
+  assert.match(setupWizard, /t\('setup\.readyTitle'\)/, 'completion step still present');
+  assert.match(setupWizard, /const TOTAL_STEPS = 4;/, 'still a four-step wizard');
+  assert.match(setupWizard, /t\('setup\.stepOf', \{ step, total: TOTAL_STEPS \}\)/);
   assert.match(setupWizard, /setupOfflineStoreAndUsers/, 'still works with no hub');
+});
+
+check('Staff rows never start with a guessable manager PIN', () => {
+  const code = readCode('pages/SetupWizard.tsx');
+  assert.ok(!/pin: '\d{4,}'/.test(code), 'no staff row may be prefilled with a PIN');
+  assert.ok(!/Preset \(/.test(code), 'the preset with fixed manager PINs is gone');
+  const finish = code.slice(code.indexOf('async function handleFinishSetup'));
+  assert.match(finish, /member\.role !== 'manager'/, 'manager rows are checked before saving');
+  assert.match(finish, /validatePin\(member\.pin\.trim\(\)\)/, 'with the same rule as the Admin PIN');
 });
 
 check('Cashiers are created without a PIN', () => {
@@ -585,13 +623,15 @@ check('The guest admin the hub auto-creates is also passwordless', () => {
   assert.match(guest, /crypto\.randomBytes\(32\)/);
 });
 
-check('An explicit empty staff list is honoured, not replaced by presets', () => {
+check('Setup creates only the staff it is given, never preset accounts', () => {
   const setupRoute = fs.readFileSync(path.join(ROOT, 'backend', 'routes', 'setup.js'), 'utf8');
   assert.match(
     setupRoute,
-    /const staffToCreate = Array\.isArray\(staff\) \? staff : defaultPresets;/,
-    'creating the store on step 1 must not seed seven preset accounts with shared passwords'
+    /const staffToCreate = Array\.isArray\(staff\) \? staff : \[\];/,
+    'an omitted staff list must create nobody'
   );
+  assert.ok(!/defaultPresets|ensurePresetAccounts/.test(setupRoute), 'the preset seeding path must be gone');
+  assert.ok(!/manager123|vender321|admin123/.test(setupRoute), 'no published password may remain in setup');
 });
 
 /* ========================================================================== */
@@ -833,13 +873,36 @@ await checkAsync('The undocumented admin backdoors are gone', async () => {
   assert.ok(!/password === 'admin123' \|\| password === 'admin'/.test(code), 'the hardcoded password branch must be deleted');
 });
 
-await checkAsync('Real credentials and documented emergency access still work', async () => {
-  // Removing a backdoor must not lock anybody out.
+await checkAsync('Published preset credentials no longer sign in offline; real ones still do', async () => {
+  // The eight "emergency" accounts were printed on every sign-in screen and
+  // accepted offline on any device, so they were a shared admin password for
+  // every installation. They are gone; credentials this device has verified
+  // online still work.
   const offlineAuth = await loadModule('lib/offlineAuth.ts');
   localStorage.clear();
 
-  const preset = await offlineAuth.tryOfflineLogin('admin@store.com', 'admin123');
-  assert.strictEqual(preset.ok, true, 'the documented emergency preset account still signs in');
+  for (const [key, password] of [
+    ['admin@store.com', 'admin123'],
+    ['admin', 'admin123'],
+    ['manager1@store.com', 'manager123'],
+    ['vender1@store.com', 'vender321'],
+  ]) {
+    const res = await offlineAuth.tryOfflineLogin(key, password);
+    assert.strictEqual(res.ok, false, `${key} / ${password} must not sign anyone in`);
+  }
+  for (const [key, pin] of [
+    ['admin@store.com', '1234'],
+    ['1', '1234'],
+    ['2', '2221'],
+    ['4', '3211'],
+    ['vender1@store.com', '3211'],
+  ]) {
+    const res = await offlineAuth.tryOfflinePinLogin(key, pin);
+    assert.strictEqual(res.ok, false, `${key} / PIN ${pin} must not sign anyone in`);
+  }
+  assert.ok(!('PRESET_STAFF_ACCOUNTS' in offlineAuth), 'the preset table must not be exported any more');
+  const code = readCode('lib/offlineAuth.ts');
+  assert.ok(!/admin123|manager123|vender321/.test(code), 'no published password may remain in the offline module');
 
   localStorage.clear();
   const owner = {
@@ -855,6 +918,30 @@ await checkAsync('Real credentials and documented emergency access still work', 
   const bad = await offlineAuth.tryOfflinePinLogin('owner@store.local', '1234');
   assert.strictEqual(bad.ok, false, 'and a wrong one still does not');
   localStorage.clear();
+});
+
+check('No screen prints shared credentials, and the Hub no longer restores them', () => {
+  assert.ok(
+    !fs.existsSync(path.join(ROOT, 'frontend', 'src', 'components', 'EmergencyCredentialsModal.tsx')),
+    'the emergency credentials modal must be deleted'
+  );
+  const login = readCode('pages/Login.tsx');
+  assert.ok(!/EmergencyCredentials|Identifiants de secours|Emergency Access/.test(login), 'no emergency button on sign-in');
+  assert.ok(!/admin@store\.com/.test(login), 'the sign-in screen must not suggest the preset address');
+
+  const schema = fs.readFileSync(path.join(ROOT, 'backend', 'schema.sql'), 'utf8');
+  assert.ok(
+    !/INSERT INTO users[^;]*admin@store\.com/s.test(schema),
+    'the schema must not (re)create the preset accounts on boot'
+  );
+  assert.ok(!/active = true,\s*is_passwordless = false,\s*failed_pin_attempts = 0/.test(schema), 'no self-healing reactivation');
+
+  const presets = fs.readFileSync(path.join(ROOT, 'backend', 'lib', 'presetAccounts.js'), 'utf8');
+  assert.ok(!/admin123|manager123|vender321/.test(presets), 'no plaintext preset passwords on the server either');
+  assert.match(presets, /retirePresetAccounts/, 'the server retires the accounts that still exist');
+
+  const migrate = fs.readFileSync(path.join(ROOT, 'backend', 'lib', 'migrate.js'), 'utf8');
+  assert.match(migrate, /retirePresetAccounts\(client, null\)/, 'retirement runs on every boot');
 });
 
 check('A passwordless owner is not mistaken for a guest', () => {

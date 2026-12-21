@@ -7,6 +7,7 @@
 import { getApiBase } from './serverUrl';
 import { getDeviceToken } from './devicePairing';
 import { getInstallId } from './identity';
+import { translateOutsideProvider } from './i18n';
 
 /** Requests must fail fast — a till waiting on a hung socket looks broken. */
 const DEFAULT_TIMEOUT = 15_000;
@@ -152,9 +153,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       trackApiCall(path, init.method || 'GET', durationMs, 0, { offline: true }).catch(() => {});
     }).catch(() => {});
     throw new ApiError(
-      err?.name === 'AbortError'
-        ? 'The server took too long to respond. Working offline.'
-        : 'Store Hub is currently offline or unreachable.',
+      err?.name === 'AbortError' ? translateOutsideProvider('api.timeout') : translateOutsideProvider('api.unreachable'),
       0,
       true
     );
@@ -189,7 +188,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       const currentToken = getToken();
       if (!currentToken || currentToken === token) authErrorHandler?.();
     }
-    throw new ApiError('The store server is not reachable from this address.', 0, true);
+    throw new ApiError(translateOutsideProvider('api.wrongAddress'), 0, true);
   }
 
   if (!res.ok) {
@@ -205,7 +204,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       const currentToken = getToken();
       if (currentToken && currentToken !== token) {
         if (!noRetry) return request<T>(path, { ...options, noRetry: true });
-        throw new ApiError(body?.error || `Store request could not be completed (${res.status})`, res.status);
+        throw new ApiError(body?.error || translateOutsideProvider('api.requestFailed', { status: res.status }), res.status);
       }
       if (!noRetry) {
         const refreshed = await refreshToken();
@@ -213,7 +212,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       }
       authErrorHandler?.();
     }
-    throw new ApiError(body?.error || `Store request could not be completed (${res.status})`, res.status);
+    throw new ApiError(body?.error || translateOutsideProvider('api.requestFailed', { status: res.status }), res.status);
   }
 
   // Log slow successful calls

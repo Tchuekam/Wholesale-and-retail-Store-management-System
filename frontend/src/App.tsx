@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { AuthProvider, useAuth } from './lib/auth';
@@ -79,6 +79,16 @@ function SessionEffects() {
   const { user, store } = useAuth();
   const { language } = useI18n();
 
+  // The effects below follow who is signed in to which store, not every new
+  // profile object: re-running them on object identity restarted sync and sent
+  // a heartbeat each time the profile was refreshed. They read the latest names
+  // through this ref.
+  const userId = user?.id;
+  const userRole = user?.role;
+  const storeId = store?.id;
+  const identity = useRef({ user, store });
+  identity.current = { user, store };
+
   // Route analytics — fires SCREEN_VIEWED on every navigation
   useRouteAnalytics();
 
@@ -103,11 +113,13 @@ function SessionEffects() {
 
   // Live heartbeat every 60s & on foreground resume
   useEffect(() => {
-    const beat = () =>
+    const beat = () => {
+      const { user, store } = identity.current;
       sendNativeHeartbeat(
         store ? { id: store.id, name: store.name, email: user?.email } : undefined,
         user ? { id: user.id, name: user.name, role: user.role } : undefined
       ).catch(() => {});
+    };
 
     const heartbeatId = setInterval(beat, 60 * 1000);
     const onVisible = () => {
@@ -118,10 +130,11 @@ function SessionEffects() {
       clearInterval(heartbeatId);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [user, store]);
+  }, [userId, storeId]);
 
-  // Update identity context + heartbeat when user / store changes
+  // Update identity context + heartbeat when the signed-in user or store changes
   useEffect(() => {
+    const { user, store } = identity.current;
     if (user && store) {
       setIdentityContext({ userId: String(user.id), storeId: String(store.id) });
       updateSessionContext({ userId: String(user.id), storeId: String(store.id) }).catch(() => {});
@@ -137,7 +150,7 @@ function SessionEffects() {
     } else if (!user) {
       setIdentityContext({ userId: null, storeId: null });
     }
-  }, [user, store]);
+  }, [userId, userRole, storeId]);
 
   useEffect(() => {
     setCurrency(store?.currency);
@@ -155,10 +168,10 @@ function SessionEffects() {
   }, []);
 
   useEffect(() => {
-    if (!user) return;
+    if (userId == null) return;
     startAutoSync();
     return () => stopAutoSync();
-  }, [user]);
+  }, [userId]);
 
   return null;
 }
@@ -167,7 +180,6 @@ function MaintenanceGate({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
   const [config, setConfig] = useState(getRemoteConfig());
   const [blockState, setBlockState] = useState(getClientBlockState());
-  const [adminOverride, setAdminOverride] = useState(false);
 
   useEffect(() => {
     const syncState = () => {
@@ -190,20 +202,12 @@ function MaintenanceGate({ children }: { children: React.ReactNode }) {
     return <MaintenanceScreen mode="suspended" reason={blockState.store_suspended_reason} />;
   }
 
-  const isAdmin = user?.role === 'admin';
-  const inMaintenance = config.maintenance_mode && !adminOverride;
-  const roleAllowed = isAdmin || (config.maintenance_allowed_roles ?? ['admin']).includes(user?.role ?? '');
+  // Owners always get through, so they can see and fix their shop while the
+  // platform is in maintenance; the roles listed by the platform do too.
+  const roleAllowed = user?.role === 'admin' || (config.maintenance_allowed_roles ?? ['admin']).includes(user?.role ?? '');
 
-  if (inMaintenance && !roleAllowed) {
-    return (
-      <MaintenanceScreen
-        mode="maintenance"
-        message={config.maintenance_message}
-        endAt={config.maintenance_end}
-        isAdmin={isAdmin}
-        onAdminOverride={isAdmin ? () => setAdminOverride(true) : undefined}
-      />
-    );
+  if (config.maintenance_mode && !roleAllowed) {
+    return <MaintenanceScreen mode="maintenance" message={config.maintenance_message} endAt={config.maintenance_end} />;
   }
 
   return <>{children}</>;

@@ -1660,7 +1660,7 @@ export default function VisualCounter() {
 
             {/* Analyzing / Teaching overlay */}
             {(analyzing || teaching) && (
-              <div className="absolute inset-0 z-20 bg-stone-950/65 backdrop-blur-xs flex flex-col items-center justify-center gap-2 text-white">
+              <div className="absolute inset-0 z-20 bg-stone-950/65 flex flex-col items-center justify-center gap-2 text-white">
                 <Loader2 size={28} className="animate-spin" />
                 <span className="text-xs font-semibold">
                   {teaching ? t('vision.teachingProduct') : t('vision.analyzing')}

@@ -37,9 +37,12 @@ export interface ParsedPairingQr {
   store_id?: number;
 }
 
+/** Why a scanned or typed value is not a usable pairing code. The UI turns this into a translated message. */
+export type PairingQrErrorCode = 'empty' | 'too-large' | 'corrupted' | 'not-pairing' | 'unrecognized';
+
 export type ParsePairingQrResult =
   | ParsedPairingQr
-  | { ok: false; error: string };
+  | { ok: false; code: PairingQrErrorCode; error: string };
 
 const PAIRING_CODE_RE = /^\d{6}$/;
 
@@ -78,10 +81,10 @@ export function buildPairingQrPayload(session: PairingSessionData, fallbackOrigi
 export function parsePairingQrPayload(rawInput: string): ParsePairingQrResult {
   const raw = typeof rawInput === 'string' ? rawInput.trim() : '';
   if (!raw) {
-    return { ok: false, error: 'Empty QR code or pairing code.' };
+    return { ok: false, code: 'empty', error: 'Empty QR code or pairing code.' };
   }
   if (raw.length > 4096) {
-    return { ok: false, error: 'QR payload is too large to be a valid Magida pairing code.' };
+    return { ok: false, code: 'too-large', error: 'QR payload is too large to be a valid Magida pairing code.' };
   }
 
   // Case 1: Pure 6-digit manual or plain-text pairing code (strip spaces/dashes)
@@ -96,16 +99,17 @@ export function parsePairingQrPayload(rawInput: string): ParsePairingQrResult {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return { ok: false, error: 'Corrupted or incomplete QR code. Hold the camera steady and try again.' };
+      return { ok: false, code: 'corrupted', error: 'Corrupted or incomplete QR code. Hold the camera steady and try again.' };
     }
 
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ok: false, error: 'Unrecognized QR code format.' };
+      return { ok: false, code: 'unrecognized', error: 'Unrecognized QR code format.' };
     }
 
     if (parsed.type !== undefined && parsed.type !== 'magida_pair') {
       return {
         ok: false,
+        code: 'not-pairing',
         error: 'This QR code is not a Magida device pairing code. Open Admin → Connection Center on the Store Hub.',
       };
     }
@@ -122,6 +126,7 @@ export function parsePairingQrPayload(rawInput: string): ParsePairingQrResult {
     if (!token && !pairingCode) {
       return {
         ok: false,
+        code: 'not-pairing',
         error: 'This QR code is not a Magida device pairing code. Open Admin → Connection Center on the Store Hub.',
       };
     }
@@ -159,6 +164,7 @@ export function parsePairingQrPayload(rawInput: string): ParsePairingQrResult {
 
   return {
     ok: false,
+    code: 'unrecognized',
     error: 'Unrecognized QR code. Scan the pairing QR shown in Admin → Connection Center or enter a 6-digit code.',
   };
 }

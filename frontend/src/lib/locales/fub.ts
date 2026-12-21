@@ -93,7 +93,6 @@ const fubOverrides: Record<string, string> = {
   'pos.amountReceived': 'Cede de kustomer hoki',
   'pos.changeDue': 'Cede de artirtee: {amount}',
   'pos.shortBy': 'Cede ɗon lora e {amount}',
-  'pos.proforma': 'Reçu Pro Forma',
   'pos.completeSale': 'Tabbintin Yeeyre ({amount})',
   'pos.item': '{count} kuuje',
   'pos.items': '{count} kuuje',

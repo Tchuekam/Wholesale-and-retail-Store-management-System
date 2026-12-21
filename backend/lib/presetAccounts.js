@@ -1,149 +1,86 @@
 /**
- * The eight built-in emergency accounts.
+ * Built-in accounts from earlier releases, and their retirement.
  *
- * These are exactly the credentials the Emergency Login Credentials screen
- * prints, so they are only useful if the rows really exist on the Hub with
- * really these hashes. `backend/schema.sql` seeds them on every boot; this
- * module exists so the setup route can restore them immediately, without the
- * shop having to restart the Hub to get its emergency access back.
+ * Earlier versions seeded eight accounts (admin@store.com, manager1-2@store.com,
+ * vender1-5@store.com) whose passwords and PINs were printed on the sign-in
+ * screen of every installation and restored on every Hub boot. A credential that
+ * every shop shares is not a credential: anyone who had seen one MAGIDA install
+ * could open the admin area of any other. They are no longer created.
  *
- * Keep in step with the seed block in backend/schema.sql and with
- * PRESET_STAFF_ACCOUNTS in frontend/src/lib/offlineAuth.ts, which is the same
- * list again for the offline path. All three must agree or the screen lies.
+ * Where they still exist, `retirePresetAccounts` takes them out of service:
+ * the account is deactivated, its password is replaced with a value no input can
+ * match, its PIN is cleared and its sessions are revoked. The row is kept, so
+ * the sales, stock movements and audit history attributed to it stay intact, and
+ * the owner can bring a staff account back from the Staff page by re-activating
+ * it with a new PIN, which turns it into an ordinary account.
  *
- * The hashes are bcrypt of the plaintext shown on that screen. They are checked
- * in deliberately: a credential a shop is *told* to use in an emergency is not a
- * secret, and generating them at install time would mean the screen could not
- * print them.
+ * A store is only touched once it has a real administrator who can still sign
+ * in, by PIN or by a password of their own. Before that the store is unclaimed:
+ * the guest session already opens it to whoever is at the till, and retiring the
+ * only administrator it has would lock the shop out of its own data.
  */
 
-/** Plaintext is documented here only because the app displays it to the user. */
-const PRESET_ACCOUNTS = [
-  {
-    name: 'Admin Store',
-    email: 'admin@store.com',
-    role: 'admin',
-    max_discount_percent: 100,
-    password: 'admin123',
-    pin: '1234',
-    password_hash: '$2a$10$K/gAFa46jrhI0bQV5iwwU.HYeUBhct/5FRl5AfLThDJ0Q5/K.497y',
-    pin_hash: '$2a$10$W9VhgbWsYMfboqbxvZz.9.0wLfyA4jJ4TFNAv0M.IukWA9dhEqaS6',
-  },
-  {
-    name: 'Manager 1',
-    email: 'manager1@store.com',
-    role: 'manager',
-    max_discount_percent: 20,
-    password: 'manager123',
-    pin: '2221',
-    password_hash: '$2a$10$VmycC9mrsVyRbDxE6JEAx.Qud.WCOSLPNP0Ndoxyyv48zoXH4PYvy',
-    pin_hash: '$2a$10$r2c7kiRZTT1oW0A9eS08T.qvrLtwiMVQgUh6w6DaPdaQ2jMyj6QNm',
-  },
-  {
-    name: 'Manager 2',
-    email: 'manager2@store.com',
-    role: 'manager',
-    max_discount_percent: 20,
-    password: 'manager123',
-    pin: '2222',
-    password_hash: '$2a$10$VmycC9mrsVyRbDxE6JEAx.Qud.WCOSLPNP0Ndoxyyv48zoXH4PYvy',
-    pin_hash: '$2a$10$LHzRw9PqFoYbKm3LAw6cf.ZB83oyMSYRPAIJgB64yMxifh6wGwzs6',
-  },
-  {
-    name: 'Vendeur 1',
-    email: 'vender1@store.com',
-    role: 'seller',
-    max_discount_percent: 10,
-    password: 'vender321',
-    pin: '3211',
-    password_hash: '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG',
-    pin_hash: '$2a$10$8Ld0WpedJW4SuMYv6d2tRuFp9NzbjQIy5r2o56MC1bVerKLA8lcNC',
-  },
-  {
-    name: 'Vendeur 2',
-    email: 'vender2@store.com',
-    role: 'seller',
-    max_discount_percent: 10,
-    password: 'vender321',
-    pin: '3212',
-    password_hash: '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG',
-    pin_hash: '$2a$10$P/enpvlqhsWF1Q2HKX2TeusJMSEqscmjMucKZMutmWrbUEGEzU8Ii',
-  },
-  {
-    name: 'Vendeur 3',
-    email: 'vender3@store.com',
-    role: 'seller',
-    max_discount_percent: 10,
-    password: 'vender321',
-    pin: '3213',
-    password_hash: '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG',
-    pin_hash: '$2a$10$.74vOUfwNnfNtSkuG8czu.KwhFEveAfgIh8WHmL7j4twM5M8oNj.K',
-  },
-  {
-    name: 'Vendeur 4',
-    email: 'vender4@store.com',
-    role: 'seller',
-    max_discount_percent: 10,
-    password: 'vender321',
-    pin: '3214',
-    password_hash: '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG',
-    pin_hash: '$2a$10$NglrMMG2EJ9q/FpvpVwC5ejnd3gklVixdY5xjpjt7JblFnYD20eEq',
-  },
-  {
-    name: 'Vendeur 5',
-    email: 'vender5@store.com',
-    role: 'seller',
-    max_discount_percent: 10,
-    password: 'vender321',
-    pin: '3215',
-    password_hash: '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG',
-    pin_hash: '$2a$10$HM.Qv1kTLUiEP51fEvzwTeLj0VYeDHMfNqaY.sHeZwM4Dmdbgqv76',
-  },
-];
-
-const PRESET_EMAILS = PRESET_ACCOUNTS.map((a) => a.email);
+/** Not a bcrypt hash, so `bcrypt.compare` returns false for every input. */
+const RETIRED_PASSWORD_HASH = '!retired-preset';
 
 /**
- * Create or restore the preset accounts for `storeId`.
- *
- * Idempotent, and safe to run against a store that already has real staff: the
- * ON CONFLICT arm only fires `WHERE users.is_preset`, so an owner who registered
- * as one of these email addresses keeps their own password and their own role.
- * They are simply not a preset, and the emergency entry for that one address
- * does not exist for that shop.
- *
- * @param {import('pg').PoolClient | import('pg').Pool} client
- * @param {number} storeId
+ * Retire built-in accounts in every store (storeId null) or in one store.
+ * Idempotent: an account already retired is skipped. Writes one audit row per
+ * account retired. Returns the retired user ids.
  */
-async function ensurePresetAccounts(client, storeId) {
-  for (const account of PRESET_ACCOUNTS) {
-    await client.query(
-      `INSERT INTO users
-         (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, active, is_passwordless, is_preset, pin_set_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, true, false, true, now())
-       ON CONFLICT (email) DO UPDATE SET
-         store_id = EXCLUDED.store_id,
-         name = EXCLUDED.name,
-         password_hash = EXCLUDED.password_hash,
-         pin_hash = EXCLUDED.pin_hash,
-         role = EXCLUDED.role,
-         max_discount_percent = EXCLUDED.max_discount_percent,
-         active = true,
-         is_passwordless = false,
-         failed_pin_attempts = 0,
-         pin_locked_until = NULL
-       WHERE users.is_preset`,
-      [
-        storeId,
-        account.name,
-        account.email,
-        account.password_hash,
-        account.pin_hash,
-        account.role,
-        account.max_discount_percent,
-      ]
-    );
-  }
+const RETIRE_PRESETS_SQL = `
+WITH retired AS (
+  UPDATE users u SET
+    active = false,
+    password_hash = '${RETIRED_PASSWORD_HASH}',
+    is_passwordless = true,
+    pin_hash = NULL,
+    pin_set_at = NULL,
+    failed_pin_attempts = 0,
+    pin_locked_until = NULL,
+    token_version = COALESCE(u.token_version, 1) + 1
+  WHERE u.is_preset
+    AND u.password_hash <> '${RETIRED_PASSWORD_HASH}'
+    AND ($1::int IS NULL OR u.store_id = $1::int)
+    AND EXISTS (
+      SELECT 1 FROM users a
+      WHERE a.store_id = u.store_id
+        AND a.role = 'admin'
+        AND a.active
+        AND NOT a.is_preset
+        AND (a.pin_hash IS NOT NULL OR NOT a.is_passwordless)
+    )
+  RETURNING u.id, u.store_id, u.email, u.role
+)
+INSERT INTO audit_logs (store_id, user_id, action, details)
+SELECT store_id, id, 'preset_account_retired', jsonb_build_object('email', email, 'role', role)
+FROM retired
+RETURNING user_id`;
+
+/**
+ * @param {{ query: Function }} db  a pg Pool or a client inside a transaction
+ * @param {number|null} storeId     limit to one store, or null for all stores
+ * @returns {Promise<number[]>}     ids of the accounts retired by this call
+ */
+async function retirePresetAccounts(db, storeId = null) {
+  const { rows } = await db.query(RETIRE_PRESETS_SQL, [storeId ?? null]);
+  return rows.map((r) => r.user_id);
 }
 
-module.exports = { PRESET_ACCOUNTS, PRESET_EMAILS, ensurePresetAccounts };
+/**
+ * Stores that still have active built-in accounts, i.e. stores with no
+ * administrator able to sign in. Reported at boot so the operator knows why the
+ * accounts are still there and what retires them.
+ */
+async function findStoresWithActivePresets(db) {
+  const { rows } = await db.query(
+    `SELECT store_id, COUNT(*)::int AS count
+     FROM users
+     WHERE is_preset AND active AND password_hash <> '${RETIRED_PASSWORD_HASH}'
+     GROUP BY store_id
+     ORDER BY store_id`
+  );
+  return rows;
+}
+
+module.exports = { RETIRED_PASSWORD_HASH, retirePresetAccounts, findStoresWithActivePresets };

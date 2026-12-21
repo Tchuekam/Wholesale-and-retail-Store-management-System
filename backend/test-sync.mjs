@@ -1,16 +1,24 @@
 /**
  * End-to-end check of the admin -> seller -> admin round trip.
  *
- *   node test-sync.mjs [baseUrl]
+ *   MAGIDA_ADMIN_EMAIL=owner@shop.cm MAGIDA_ADMIN_PASSWORD=... node test-sync.mjs [baseUrl]
  *
  * Exercises the path a real shop depends on: an admin changes something, the
  * seller's device picks it up on its next catalog pull, the seller sells, and the
- * sale comes back to the admin exactly once. Everything it creates is removed
- * again at the end, so it is safe to run against a live shop database.
+ * sale comes back to the admin exactly once.
+ *
+ * It creates a product, a category, a seller and one sale, named so that
+ * cleanup-test-sync.sql can find and remove them. Sales are never deleted
+ * through the API, so on a real shop database the test sale counts in that
+ * day's reports until the SQL file has been run.
  */
 
 const BASE = (process.argv[2] || 'http://127.0.0.1:4000').replace(/\/$/, '');
-const ADMIN = { email: 'admin@store.com', password: 'admin123' };
+const ADMIN = { email: process.env.MAGIDA_ADMIN_EMAIL, password: process.env.MAGIDA_ADMIN_PASSWORD };
+if (!ADMIN.email || !ADMIN.password) {
+  console.error('Set MAGIDA_ADMIN_EMAIL and MAGIDA_ADMIN_PASSWORD to an administrator account on the hub under test.');
+  process.exit(2);
+}
 
 let pass = 0;
 let fail = 0;
@@ -269,11 +277,6 @@ check(
   afterDisable.status === 401,
   `HTTP ${afterDisable.status}`
 );
-
-// ------------------------------------------------------------------- teardown
-console.log('\nCleaning up');
-const cleanup = await api('/__none__', { token: adminToken }).catch(() => null);
-void cleanup;
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) {

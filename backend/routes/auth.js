@@ -10,11 +10,13 @@ const {
   sellerEntryRateLimiter,
 } = require('../middleware/rateLimit');
 const { wrapRouter, parsePositiveInt, isSafeImageUrl } = require('../middleware/asyncHandler');
+const { retirePresetAccounts } = require('../lib/presetAccounts');
+const { isStoreClaimed } = require('../lib/storeClaim');
 
 const router = express.Router();
 
 const STAFF_ROLES = ['manager', 'seller'];
-const PIN_REGEX = /^\d{4,8}$/;
+const { pinProblem } = require('../lib/pinPolicy');
 // Dummy bcrypt hash used to equalize response timing when an unknown email is submitted
 const DUMMY_BCRYPT_HASH = '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
 
@@ -70,22 +72,7 @@ router.post('/guest-session', guestSessionRateLimiter, async (req, res) => {
     // Security boundary: once a store has been claimed or configured with a real
     // administrator, unauthenticated guest-session minting MUST be rejected so an
     // anonymous caller cannot escalate to store admin.
-    const claimedAdminRes = await pool.query(
-      `SELECT id FROM users
-       WHERE store_id = $1
-         AND role = 'admin'
-         AND active = true
-         AND NOT is_preset
-         AND (
-           lower(email) <> 'admin@store.local'
-           OR name <> 'Administrateur'
-           OR NOT is_passwordless
-           OR pin_hash IS NOT NULL
-         )
-       LIMIT 1`,
-      [store.id]
-    );
-    if (store.setup_completed === true || claimedAdminRes.rows[0]) {
+    if (await isStoreClaimed(pool, store)) {
       return res.status(403).json({
         error: 'This store has already been claimed. Please sign in with your administrator credentials.',
       });
@@ -104,16 +91,29 @@ router.post('/guest-session', guestSessionRateLimiter, async (req, res) => {
       // column satisfied without shipping every fresh install a guessable owner
       // password. Guest admins are reached through guest mode, not /auth/login.
       const hash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+      // Emails are unique across every store, so the conflict arm may only ever
+      // revive this store's own placeholder. Without the WHERE it moved whichever
+      // account held the address, from any store, into this one and handed an
+      // anonymous caller a session for it.
       const insert = await pool.query(
         `INSERT INTO users (store_id, name, email, password_hash, role, max_discount_percent, is_passwordless, is_preset)
          VALUES ($1, 'Administrateur', 'admin@store.local', $2, 'admin', 100, true, false)
          ON CONFLICT (email) DO UPDATE SET
-           store_id = EXCLUDED.store_id,
            active = true
+         WHERE users.store_id = EXCLUDED.store_id
+           AND users.role = 'admin'
+           AND users.name = 'Administrateur'
+           AND users.is_passwordless
+           AND users.pin_hash IS NULL
          RETURNING *`,
         [store.id, hash]
       );
       user = insert.rows[0];
+      if (!user) {
+        return res.status(409).json({
+          error: 'Guest mode is not available for this store. Please sign in with your administrator credentials.',
+        });
+      }
     }
 
     const payload = tokenPayload({ ...user, is_guest: true });
@@ -163,8 +163,9 @@ router.post('/claim-admin', requireAuth, requireAdmin, passwordChangeRateLimiter
     const updatingPin = pin !== undefined;
     if (updatingPin && pin !== null && String(pin).trim().length > 0) {
       const pinStr = String(pin).trim();
-      if (!PIN_REGEX.test(pinStr)) {
-        return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+      const pinIssue = pinProblem(pinStr);
+      if (pinIssue) {
+        return res.status(400).json({ error: pinIssue });
       }
       pinHash = await bcrypt.hash(pinStr, 10);
     }
@@ -216,6 +217,10 @@ router.post('/claim-admin', requireAuth, requireAdmin, passwordChangeRateLimiter
 
     // Mark the store as claimed so unauthenticated guest-session minting is closed.
     await client.query('UPDATE stores SET setup_completed = true WHERE id = $1', [req.user.store_id]);
+
+    // The store now has an owner who can sign in, so the built-in accounts with
+    // published credentials stop working here and now, not at the next restart.
+    await retirePresetAccounts(client, req.user.store_id);
 
     await client.query(
       `INSERT INTO audit_logs (store_id, user_id, action, details)
@@ -580,7 +585,7 @@ router.get('/me', requireAuth, async (req, res) => {
 router.get('/sellers', requireAuth, requireAdmin, async (req, res) => {
   const { rows } = await pool.query(
     `SELECT u.id, u.name, u.email, u.role, u.active, u.created_at,
-            u.max_discount_percent, u.last_login_at,
+            u.max_discount_percent, u.last_login_at, u.is_preset,
             (u.pin_hash IS NOT NULL) AS has_pin,
             COALESCE(perf.sales_count, 0)  AS sales_count_30d,
             COALESCE(perf.revenue, 0)      AS revenue_30d,
@@ -615,8 +620,9 @@ router.post('/sellers', requireAuth, requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Password must be at least 6 characters' });
     }
     if (pin !== undefined && pin !== null && String(pin).trim() !== '') {
-      if (!PIN_REGEX.test(String(pin).trim())) {
-        return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+      const pinIssue = pinProblem(pin);
+      if (pinIssue) {
+        return res.status(400).json({ error: pinIssue });
       }
     }
 
@@ -655,8 +661,9 @@ router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
   let pinHash = undefined;
   if (pin !== undefined) {
     if (pin !== null && String(pin).trim() !== '') {
-      if (!PIN_REGEX.test(String(pin).trim())) {
-        return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+      const pinIssue = pinProblem(pin);
+      if (pinIssue) {
+        return res.status(400).json({ error: pinIssue });
       }
       pinHash = await bcrypt.hash(String(pin).trim(), 10);
     } else {
@@ -677,7 +684,10 @@ router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
        pin_set_at = CASE WHEN $5::boolean THEN (CASE WHEN $6::text IS NULL THEN NULL ELSE now() END) ELSE pin_set_at END,
        failed_pin_attempts = CASE WHEN $5::boolean THEN 0 ELSE failed_pin_attempts END,
        pin_locked_until = CASE WHEN $5::boolean THEN NULL ELSE pin_locked_until END,
-       token_version = CASE WHEN $7::boolean THEN COALESCE(token_version, 1) + 1 ELSE token_version END
+       token_version = CASE WHEN $7::boolean THEN COALESCE(token_version, 1) + 1 ELSE token_version END,
+       -- Once the owner edits a built-in account it is theirs: it shows in the
+       -- staff picker and is never treated as a preset again.
+       is_preset = false
      WHERE id = $8 AND store_id = $9 AND role <> 'admin'
      RETURNING id, name, email, role, active, max_discount_percent, (pin_hash IS NOT NULL) AS has_pin`,
     [
@@ -705,8 +715,9 @@ router.post('/sellers/:id/pin', requireAuth, requireAdmin, async (req, res) => {
   let pinHash = null;
   if (pin !== null && pin !== undefined && String(pin).trim() !== '') {
     const pinStr = String(pin).trim();
-    if (!PIN_REGEX.test(pinStr)) {
-      return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+    const pinIssue = pinProblem(pinStr);
+    if (pinIssue) {
+      return res.status(400).json({ error: pinIssue });
     }
     pinHash = await bcrypt.hash(pinStr, 10);
   }
@@ -717,7 +728,8 @@ router.post('/sellers/:id/pin', requireAuth, requireAdmin, async (req, res) => {
        pin_set_at = CASE WHEN $1::text IS NULL THEN NULL ELSE now() END,
        failed_pin_attempts = 0,
        pin_locked_until = NULL,
-       token_version = COALESCE(token_version, 1) + 1
+       token_version = COALESCE(token_version, 1) + 1,
+       is_preset = false
      WHERE id = $2 AND store_id = $3 AND role <> 'admin'
      RETURNING id, name, email, (pin_hash IS NOT NULL) AS has_pin`,
     [pinHash, sellerId, req.user.store_id]
@@ -734,8 +746,9 @@ router.post('/pin', requireAuth, passwordChangeRateLimiter, async (req, res) => 
   let pinHash = null;
   if (pin !== null && pin !== undefined && String(pin).trim() !== '') {
     const pinStr = String(pin).trim();
-    if (!PIN_REGEX.test(pinStr)) {
-      return res.status(400).json({ error: 'PIN must be 4 to 8 digits' });
+    const pinIssue = pinProblem(pinStr);
+    if (pinIssue) {
+      return res.status(400).json({ error: pinIssue });
     }
     pinHash = await bcrypt.hash(pinStr, 10);
   }
@@ -746,7 +759,8 @@ router.post('/pin', requireAuth, passwordChangeRateLimiter, async (req, res) => 
        pin_set_at = CASE WHEN $1::text IS NULL THEN NULL ELSE now() END,
        failed_pin_attempts = 0,
        pin_locked_until = NULL,
-       token_version = COALESCE(token_version, 1) + 1
+       token_version = COALESCE(token_version, 1) + 1,
+       is_preset = false
      WHERE id = $2 AND store_id = $3
      RETURNING *`,
     [pinHash, req.user.id, req.user.store_id]
@@ -754,6 +768,9 @@ router.post('/pin', requireAuth, passwordChangeRateLimiter, async (req, res) => 
   if (!rows[0]) return res.status(404).json({ error: 'User not found' });
 
   const updated = rows[0];
+  if (updated.role === 'admin' && pinHash) {
+    await retirePresetAccounts(pool, updated.store_id);
+  }
   const payload = tokenPayload({ ...updated, is_guest: req.user.is_guest });
   const expiresIn = updated.role === 'seller' ? '12h' : '30d';
   const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn });
@@ -775,7 +792,8 @@ router.post('/sellers/:id/password', requireAuth, requireAdmin, async (req, res)
     `UPDATE users SET
        password_hash = $1,
        is_passwordless = false,
-       token_version = COALESCE(token_version, 1) + 1
+       token_version = COALESCE(token_version, 1) + 1,
+       is_preset = false
      WHERE id = $2 AND store_id = $3 AND role <> 'admin'
      RETURNING id, name, email`,
     [hash, sellerId, req.user.store_id]
@@ -814,12 +832,17 @@ router.post('/password', requireAuth, passwordChangeRateLimiter, async (req, res
     `UPDATE users SET
        password_hash = $1,
        is_passwordless = false,
-       token_version = COALESCE(token_version, 1) + 1
-     WHERE id = $2
+       token_version = COALESCE(token_version, 1) + 1,
+       is_preset = false
+     WHERE id = $2 AND store_id = $3
      RETURNING *`,
-    [hash, req.user.id]
+    [hash, req.user.id, req.user.store_id]
   );
   const updated = updatedRes.rows[0];
+  if (!updated) return res.status(404).json({ error: 'User not found' });
+  if (updated.role === 'admin') {
+    await retirePresetAccounts(pool, updated.store_id);
+  }
   const payload = tokenPayload({ ...updated, is_guest: req.user.is_guest });
   const expiresIn = updated.role === 'seller' ? '12h' : '30d';
   const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn });

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const pool = require('../db');
+const { retirePresetAccounts, findStoresWithActivePresets } = require('./presetAccounts');
 
 // Financial COGS invariant: whenever a sale_item is inserted without an explicit
 // positive cost_price (e.g. from a cashier till that omits wholesale cost),
@@ -27,6 +28,26 @@ CREATE TRIGGER trg_sale_items_fill_cost
 `;
 
 /**
+ * Retire the built-in accounts earlier releases shipped with published
+ * credentials, in every store that now has an administrator able to sign in,
+ * and say plainly which stores still have them and why.
+ */
+async function retireBuiltInAccounts(client) {
+  const retired = await retirePresetAccounts(client, null);
+  if (retired.length > 0) {
+    console.log(`[Migrate] Retired ${retired.length} built-in account(s) with published credentials.`);
+  }
+  const remaining = await findStoresWithActivePresets(client);
+  for (const { store_id, count } of remaining) {
+    console.warn(
+      `[Migrate] Store ${store_id} still has ${count} active built-in account(s) with published credentials ` +
+        'because no administrator there has a PIN or password. Set an Admin PIN to retire them, ' +
+        'or run: node scripts/reset-admin-access.js'
+    );
+  }
+}
+
+/**
  * Auto-migration runner on Hub startup.
  * Runs backend/schema.sql and post-schema database invariants idempotently.
  */
@@ -46,6 +67,7 @@ async function runMigrations(maxRetries = 10, retryDelayMs = 1500) {
       // Execute the entire schema script and database invariants
       await client.query(sql);
       await client.query(POST_SCHEMA_INVARIANTS_SQL);
+      await retireBuiltInAccounts(client);
       console.log('[Migrate] Database schema verified & up to date.');
       return true;
     } catch (err) {

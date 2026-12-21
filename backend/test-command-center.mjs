@@ -141,6 +141,17 @@ async function runTests() {
   assert.strictEqual(prodUnconfigured.ok, false);
   assert.strictEqual(prodUnconfigured.status, 503, 'Production without credentials must fail closed with 503');
   process.env.NODE_ENV = prevNodeEnv;
+
+  // A LAN Hub started without NODE_ENV used to accept a built-in password
+  // published in this repository. With nothing configured it must be off.
+  delete process.env.NODE_ENV;
+  const lanUnconfigured = await superAdmin.verifySuperAdminCredentials({
+    email: 'owner@magida.app',
+    password: 'magida-owner-2026',
+  });
+  assert.strictEqual(lanUnconfigured.ok, false, 'The old built-in password must not work');
+  assert.strictEqual(lanUnconfigured.status, 503, 'An unconfigured Command Center is disabled, not open');
+  process.env.NODE_ENV = prevNodeEnv;
   process.env.SUPER_ADMIN_PASSWORD = prevPass;
   process.env.SUPER_ADMIN_KEY = prevKey;
   console.log('  [PASS] superAdmin credential & fail-closed security checks');
@@ -203,7 +214,11 @@ async function runTests() {
       const ov = await ovRes.json();
       assert(ov.stores.total_stores >= 1);
 
-      // Create new store
+      // Create new store. The owner email is unique per run so the suite can be
+      // re-run against the same database.
+      const runTag = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const aliceEmail = `alice_${runTag}@testshop.cm`;
+      const installId = `inst_test_mobile_${runTag}`;
       const createStoreRes = await fetch(`${baseUrl}/api/command-center/stores`, {
         method: 'POST',
         headers: authHeaders,
@@ -211,7 +226,7 @@ async function runTests() {
           name: 'Command Center Test Shop',
           currency: 'XAF',
           plan: 'pro',
-          owner: { name: 'Alice Owner', email: 'alice@testshop.cm', password: 'password123', pin: '4321' },
+          owner: { name: 'Alice Owner', email: aliceEmail, password: 'password123', pin: '4826' },
         }),
       });
       assert.strictEqual(createStoreRes.status, 201);
@@ -223,7 +238,7 @@ async function runTests() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          install_id: 'inst_test_mobile_1',
+          install_id: installId,
           store_id: newStoreId,
           user_id: created.owner.id,
           user_name: 'Alice Owner',
@@ -240,7 +255,7 @@ async function runTests() {
       assert.strictEqual(hb.control.store_suspended, false);
 
       // Block that mobile client and verify heartbeat reflects it
-      const blkRes = await fetch(`${baseUrl}/api/command-center/clients/inst_test_mobile_1`, {
+      const blkRes = await fetch(`${baseUrl}/api/command-center/clients/${installId}`, {
         method: 'PATCH',
         headers: authHeaders,
         body: JSON.stringify({ blocked: true, blocked_reason: 'Lost phone' }),
@@ -250,7 +265,7 @@ async function runTests() {
       const hbAfterBlock = await fetch(`${baseUrl}/api/telemetry/heartbeat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ install_id: 'inst_test_mobile_1', platform: 'android_native' }),
+        body: JSON.stringify({ install_id: installId, platform: 'android_native' }),
       }).then((r) => r.json());
       assert.strictEqual(hbAfterBlock.control.blocked, true);
       assert.strictEqual(hbAfterBlock.control.blocked_reason, 'Lost phone');
@@ -267,7 +282,7 @@ async function runTests() {
         id: created.owner.id,
         store_id: newStoreId,
         role: 'admin',
-        email: 'alice@testshop.cm',
+        email: aliceEmail,
       });
       const meRes = await fetch(`${baseUrl}/api/auth/me`, {
         headers: { Authorization: `Bearer ${ownerToken}` },
@@ -288,6 +303,23 @@ async function runTests() {
 
       const cfgRes = await fetch(`${baseUrl}/api/telemetry/config?platform=desktop_web`).then((r) => r.json());
       assert(cfgRes.broadcasts.some((b) => b.title === 'System Upgrade'));
+
+      // A broadcast button may open a web page or an app screen, never a script.
+      for (const [ctaUrl, expected] of [
+        ['javascript:alert(document.cookie)', 400],
+        ['  JavaScript:alert(1)', 400],
+        ['data:text/html,<script>alert(1)</script>', 400],
+        ['//evil.example/phish', 400],
+        ['https://example.com/offer', 201],
+        ['/admin/settings', 201],
+      ]) {
+        const linkRes = await fetch(`${baseUrl}/api/command-center/broadcasts`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ title: 'Link check', message: 'Link check', cta_label: 'Open', cta_url: ctaUrl }),
+        });
+        assert.strictEqual(linkRes.status, expected, `cta_url ${JSON.stringify(ctaUrl)} must give ${expected}`);
+      }
 
       // Store Data Explorer & Export
       const storeUsersRes = await fetch(

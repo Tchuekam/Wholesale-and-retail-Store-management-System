@@ -4,6 +4,8 @@ import { CLOUD_TELEMETRY_DISABLED, SUPABASE_URL, SUPABASE_ANON_KEY, fetchCloud }
 import { getApiBase } from './serverUrl';
 import { getIdentityContext } from './identity';
 
+export { broadcastTarget, isDefaultBroadcastBadge, type BroadcastTarget } from './broadcastLinks';
+
 /**
  * Apply broadcasts delivered natively by the Hub backend (via heartbeat or /telemetry/config).
  */

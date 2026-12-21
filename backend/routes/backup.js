@@ -2,10 +2,9 @@ const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
 const { requireAuth, requireAdmin, timingSafeHexEquals } = require('../middleware/auth');
-const { wrapRouter, isSafeImageUrl } = require('../middleware/asyncHandler');
+const { wrapRouter, isSafeImageUrl, isValidIsoDate } = require('../middleware/asyncHandler');
 
-const RAW_TZ = process.env.REPORT_TZ || 'Africa/Douala';
-const TZ = /^[A-Za-z0-9_+\-/]{1,64}$/.test(RAW_TZ) ? RAW_TZ : 'UTC';
+const { STORE_TZ: TZ } = require('../lib/storeTime');
 
 function localBackupDate() {
   try {
@@ -18,6 +17,17 @@ function localBackupDate() {
   } catch {
     return new Date().toISOString().slice(0, 10);
   }
+}
+
+const DUE_STATUSES = new Set(['unpaid', 'partial', 'paid', 'cancelled']);
+const DUE_PAYMENT_METHODS = new Set(['cash', 'momo', 'om', 'card', 'other']);
+const MAX_MONEY = 999999999.99;
+
+/** A money amount from a backup file: a number, never negative, two decimals. */
+function backupMoney(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(Math.round(n * 100) / 100, MAX_MONEY));
 }
 
 function safeIsoTimestamp(value) {
@@ -62,12 +72,28 @@ router.get('/status', requireAuth, requireAdmin, async (req, res) => {
   }
 });
 
+/** Store columns that never leave the server in a backup file. */
+const STORE_FIELDS_NOT_EXPORTED = ['vision_gemini_key', 'vision_groq_key', 'notes', 'suspended_reason'];
+
 // GET /api/backup/export — Download 1-click full JSON backup
 router.get('/export', requireAuth, requireAdmin, async (req, res) => {
   try {
     const storeId = req.user.store_id;
 
-    const [storeRes, categoriesRes, productsRes, stockRes, salesRes, saleItemsRes, usersRes, suppliersRes, customersRes, expensesRes] =
+    const [
+      storeRes,
+      categoriesRes,
+      productsRes,
+      stockRes,
+      salesRes,
+      saleItemsRes,
+      usersRes,
+      suppliersRes,
+      customersRes,
+      expensesRes,
+      duesRes,
+      duePaymentsRes,
+    ] =
       await Promise.all([
         pool.query('SELECT * FROM stores WHERE id = $1', [storeId]),
         pool.query('SELECT * FROM categories WHERE store_id = $1 ORDER BY id ASC', [storeId]),
@@ -86,15 +112,29 @@ router.get('/export', requireAuth, requireAdmin, async (req, res) => {
         pool.query('SELECT * FROM suppliers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
         pool.query('SELECT * FROM customers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
         pool.query('SELECT * FROM expenses WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+        // What the store owes its suppliers and what customers owe it, with
+        // every payment made against each.
+        pool.query('SELECT * FROM dues WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+        pool.query('SELECT * FROM due_payments WHERE store_id = $1 ORDER BY id ASC', [storeId]),
       ]);
 
+    // A backup is a file the owner downloads, emails and leaves on USB sticks.
+    // Third-party API keys and the platform operator's own notes about the
+    // store do not belong in it.
+    const storeRow = storeRes.rows[0] ? { ...storeRes.rows[0] } : null;
+    if (storeRow) {
+      for (const field of STORE_FIELDS_NOT_EXPORTED) delete storeRow[field];
+    }
+
     const backupData = {
-      store: storeRes.rows[0],
+      store: storeRow,
       categories: categoriesRes.rows,
       products: productsRes.rows,
       suppliers: suppliersRes.rows,
       customers: customersRes.rows,
       expenses: expensesRes.rows,
+      dues: duesRes.rows,
+      due_payments: duePaymentsRes.rows,
       stock_movements: stockRes.rows,
       sales: salesRes.rows,
       sale_items: saleItemsRes.rows,
@@ -150,6 +190,8 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
     sales = [],
     sale_items = [],
     stock_movements = [],
+    dues = [],
+    due_payments = [],
   } = snapshot.data;
 
   if (
@@ -160,7 +202,9 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
     !Array.isArray(expenses) ||
     !Array.isArray(sales) ||
     !Array.isArray(sale_items) ||
-    !Array.isArray(stock_movements)
+    !Array.isArray(stock_movements) ||
+    !Array.isArray(dues) ||
+    !Array.isArray(due_payments)
   ) {
     return res.status(400).json({ error: 'Malformed backup data collections' });
   }
@@ -321,6 +365,22 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
         ]);
         if (bySku.rows[0]) existingProd = bySku.rows[0];
       }
+      if (!existingProd && prod.barcode) {
+        const byBarcode = await client.query('SELECT id FROM products WHERE store_id = $1 AND barcode = $2 LIMIT 1', [
+          storeId,
+          String(prod.barcode),
+        ]);
+        if (byBarcode.rows[0]) existingProd = byBarcode.rows[0];
+      }
+      // Files from before every product had an id: recognise the product by
+      // its name rather than add a copy of it on each restore.
+      if (!existingProd && !prod.local_id && prod.name) {
+        const byName = await client.query(
+          'SELECT id FROM products WHERE store_id = $1 AND lower(name) = lower($2) ORDER BY id LIMIT 1',
+          [storeId, prod.name]
+        );
+        if (byName.rows[0]) existingProd = byName.rows[0];
+      }
 
       if (existingProd) {
         await client.query(
@@ -349,7 +409,7 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
             prod.cost || 0,
             prod.stock_quantity || 0,
             prod.unit || 'pcs',
-            prod.low_stock_threshold || 5,
+            prod.low_stock_threshold ?? 5,
             prod.supplier || null,
             prod.active !== false,
             existingProd.id,
@@ -381,7 +441,7 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
             prod.cost || 0,
             prod.stock_quantity || 0,
             prod.unit || 'pcs',
-            prod.low_stock_threshold || 5,
+            prod.low_stock_threshold ?? 5,
             prod.supplier || null,
             prod.active !== false,
           ]
@@ -441,7 +501,38 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
       restoredMovementsCount++;
     }
 
-    // Sales and Sale Items
+    // Sales and Sale Items.
+    //
+    // Credit each restored sale to the person who made it when they exist in
+    // this store, matched by id and then by the email in the backup's staff
+    // list; only sales whose seller cannot be found fall back to the admin
+    // running the restore.
+    const backupStaff = Array.isArray(snapshot.data.staff) ? snapshot.data.staff : [];
+    const backupStaffEmail = new Map(
+      backupStaff.filter((u) => u && u.id && u.email).map((u) => [Number(u.id), String(u.email).toLowerCase()])
+    );
+    const localStaff = await client.query('SELECT id, lower(email) AS email FROM users WHERE store_id = $1', [storeId]);
+    const localStaffIds = new Set(localStaff.rows.map((u) => u.id));
+    const localStaffByEmail = new Map(localStaff.rows.map((u) => [u.email, u.id]));
+    const resolveRestoredSeller = (sellerId) => {
+      const id = Number(sellerId);
+      if (!Number.isInteger(id) || id <= 0) return req.user.id;
+      const email = backupStaffEmail.get(id);
+      if (email && localStaffByEmail.has(email)) return localStaffByEmail.get(email);
+      if (!email && localStaffIds.has(id)) return id;
+      return req.user.id;
+    };
+
+    // One pass to index the lines by sale, instead of scanning every line for
+    // every sale: a year of trading is tens of thousands of each.
+    const itemsBySale = new Map();
+    for (const item of sale_items) {
+      if (!item || item.sale_id === undefined || item.sale_id === null) continue;
+      const key = String(item.sale_id);
+      if (!itemsBySale.has(key)) itemsBySale.set(key, []);
+      itemsBySale.get(key).push(item);
+    }
+
     let restoredSalesCount = 0;
     for (const sale of sales) {
       if (!sale.local_id) continue;
@@ -459,13 +550,13 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
 
       const insertedSale = await client.query(
         `INSERT INTO sales
-           (local_id, store_id, seller_id, customer_id, subtotal, discount, total, payment_method, amount_paid, payment_reference, payment_verified, status, created_at, receipt_number, device_id, customer_name, customer_phone, synced_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, now())
+           (local_id, store_id, seller_id, customer_id, subtotal, discount, total, payment_method, amount_paid, payment_reference, payment_verified, status, created_at, receipt_number, device_id, customer_name, customer_phone, synced_at, discount_over_limit)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, now(), $18)
          RETURNING id`,
         [
           targetSaleLocalId,
           storeId,
-          req.user.id,
+          resolveRestoredSeller(sale.seller_id),
           mappedCustId,
           sale.subtotal ?? sale.total,
           sale.discount || 0,
@@ -480,13 +571,14 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
           sale.device_id || null,
           sale.customer_name || null,
           sale.customer_phone || null,
+          sale.discount_over_limit === true,
         ]
       );
       const newSaleId = insertedSale.rows[0].id;
       restoredSalesCount++;
 
       // Insert matching sale items
-      const items = sale_items.filter((i) => i.sale_id === sale.id);
+      const items = itemsBySale.get(String(sale.id)) || [];
       for (const item of items) {
         const newProductId = item.product_id ? (productMap.get(item.product_id) ?? null) : null;
         await client.query(
@@ -537,6 +629,108 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
       restoredExpensesCount++;
     }
 
+    // Credit ledger. A due this store already holds (same local id) is left
+    // as it is, payments included, so restoring the same file twice changes
+    // nothing. Amounts and status are taken from the backup, and so are the
+    // payments that explain them.
+    const paymentsByDue = new Map();
+    for (const payment of due_payments) {
+      if (!payment || payment.due_id === undefined || payment.due_id === null) continue;
+      const key = String(payment.due_id);
+      if (!paymentsByDue.has(key)) paymentsByDue.set(key, []);
+      paymentsByDue.get(key).push(payment);
+    }
+
+    let restoredDuesCount = 0;
+    let restoredDuePaymentsCount = 0;
+    for (const due of dues) {
+      const partyName = typeof due?.party_name === 'string' ? due.party_name.trim().slice(0, 120) : '';
+      if (!partyName) continue;
+
+      const dueType = due.due_type === 'receivable' ? 'receivable' : 'payable';
+      const createdAt = safeIsoTimestamp(due.created_at);
+      const totalAmount = backupMoney(due.total_amount);
+      let dueLocalId = due.local_id ? String(due.local_id) : null;
+
+      if (dueLocalId) {
+        const existing = await client.query('SELECT id, store_id FROM dues WHERE local_id = $1', [dueLocalId]);
+        if (existing.rows[0]) {
+          if (existing.rows[0].store_id === storeId) continue;
+          dueLocalId = crypto.randomUUID(); // the same file restored into another store
+        }
+      } else {
+        const existing = await client.query(
+          `SELECT id FROM dues
+           WHERE store_id = $1 AND due_type = $2 AND party_name = $3 AND total_amount = $4
+             AND date_trunc('milliseconds', created_at) = date_trunc('milliseconds', $5::timestamptz)
+           LIMIT 1`,
+          [storeId, dueType, partyName, totalAmount, createdAt]
+        );
+        if (existing.rows[0]) continue;
+        dueLocalId = crypto.randomUUID();
+      }
+
+      const amountPaid = Math.min(backupMoney(due.amount_paid), totalAmount);
+      const balanceDue = backupMoney(due.balance_due ?? totalAmount - amountPaid);
+      const status = DUE_STATUSES.has(due.status)
+        ? due.status
+        : balanceDue <= 0
+          ? 'paid'
+          : amountPaid > 0
+            ? 'partial'
+            : 'unpaid';
+
+      const insertedDue = await client.query(
+        `INSERT INTO dues
+           (local_id, store_id, due_type, party_name, party_phone, supplier_id, customer_id,
+            reference, total_amount, amount_paid, balance_due, status, due_date, note,
+            created_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+         RETURNING id`,
+        [
+          dueLocalId,
+          storeId,
+          dueType,
+          partyName,
+          due.party_phone ? String(due.party_phone).slice(0, 40) : null,
+          due.supplier_id ? (supplierMap.get(due.supplier_id) ?? null) : null,
+          due.customer_id ? (customerMap.get(due.customer_id) ?? null) : null,
+          due.reference ? String(due.reference).slice(0, 80) : null,
+          totalAmount,
+          amountPaid,
+          balanceDue,
+          status,
+          isValidIsoDate(due.due_date) ? due.due_date.trim() : null,
+          due.note ? String(due.note).slice(0, 300) : null,
+          resolveRestoredSeller(due.created_by),
+          createdAt,
+          safeIsoTimestamp(due.updated_at || due.created_at),
+        ]
+      );
+      const newDueId = insertedDue.rows[0].id;
+      restoredDuesCount++;
+
+      for (const payment of paymentsByDue.get(String(due.id)) || []) {
+        const amount = backupMoney(payment.amount);
+        if (amount <= 0) continue;
+        await client.query(
+          `INSERT INTO due_payments (store_id, due_id, amount, payment_method, reference, note, paid_at, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [
+            storeId,
+            newDueId,
+            amount,
+            DUE_PAYMENT_METHODS.has(payment.payment_method) ? payment.payment_method : 'cash',
+            payment.reference ? String(payment.reference).slice(0, 80) : null,
+            payment.note ? String(payment.note).slice(0, 240) : null,
+            safeIsoTimestamp(payment.paid_at),
+            resolveRestoredSeller(payment.created_by),
+          ]
+        );
+        restoredDuePaymentsCount++;
+      }
+    }
+
     await client.query('COMMIT');
 
     res.json({
@@ -550,6 +744,8 @@ router.post('/import', requireAuth, requireAdmin, async (req, res) => {
         stock_movements_count: processedMovementsCount,
         stock_movements_inserted: restoredMovementsCount,
         sales_count: restoredSalesCount,
+        dues_count: restoredDuesCount,
+        due_payments_count: restoredDuePaymentsCount,
       },
     });
   } catch (err) {

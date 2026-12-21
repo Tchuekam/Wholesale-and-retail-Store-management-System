@@ -13,7 +13,7 @@
 const express = require('express');
 const pool = require('../db');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
-const { telemetryRateLimiter } = require('../middleware/rateLimit');
+const { telemetryRateLimiter, clientIp } = require('../middleware/rateLimit');
 const { wrapRouter, parsePositiveInt } = require('../middleware/asyncHandler');
 
 const router = express.Router();
@@ -64,13 +64,7 @@ function getPlatformBucket(platform) {
 }
 
 function getClientIp(req) {
-  return (
-    req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
-    req.headers['x-real-ip'] ||
-    req.ip ||
-    req.socket?.remoteAddress ||
-    null
-  );
+  return clientIp(req);
 }
 
 async function loadPlatformControls({ storeId = null, platform = 'desktop_web' } = {}) {

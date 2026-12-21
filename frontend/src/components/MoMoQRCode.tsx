@@ -32,7 +32,7 @@ export function MoMoQRCode({
 }: MoMoQRCodeProps) {
   const t = useT();
   const [copyState, setCopyState] = useState<CopyState>('idle');
-  const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [exportStatus, setExportStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [paymentRef, setPaymentRef] = useState('');
   const [confirmedSms, setConfirmedSms] = useState(false);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -60,45 +60,43 @@ export function MoMoQRCode({
   async function handleDownloadPng() {
     if (!svgRef.current || !qrResult.ok) return;
     const ok = await downloadQrPng(svgRef.current, `magida-${provider}-${qrResult.roundedAmount}.png`);
-    setExportStatus(ok ? 'PNG saved' : 'Export failed');
+    setExportStatus({ ok, text: ok ? t('qr.pngSaved') : t('qr.exportFailed') });
     setTimeout(() => setExportStatus(null), 2000);
   }
 
   function handleDownloadSvg() {
     if (!svgRef.current || !qrResult.ok) return;
     const ok = downloadQrSvg(svgRef.current, `magida-${provider}-${qrResult.roundedAmount}.svg`);
-    setExportStatus(ok ? 'SVG saved' : 'Export failed');
+    setExportStatus({ ok, text: ok ? t('qr.svgSaved') : t('qr.exportFailed') });
     setTimeout(() => setExportStatus(null), 2000);
   }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
-      <div className="card max-w-md w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl rounded-3xl border border-white/20 bg-white">
+      <div className="card max-w-md w-full max-h-[92dvh] flex flex-col overflow-hidden shadow-float">
         {/* Header Branding - Fixed at top */}
         <div
-          className={`shrink-0 p-4 sm:p-4 text-white flex items-center justify-between relative ${
-            isMTN
-              ? 'bg-gradient-to-r from-amber-500 via-yellow-500 to-amber-600'
-              : 'bg-gradient-to-r from-orange-600 via-amber-600 to-orange-700'
+          className={`shrink-0 p-4 text-ink-900 flex items-center justify-between ${
+            isMTN ? 'bg-amber-400' : 'bg-orange-500'
           }`}
         >
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-white/20 backdrop-blur border border-white/30 flex items-center justify-center shrink-0">
-              <Smartphone size={20} className="text-white" />
+            <div className="w-9 h-9 rounded-xl bg-white/35 flex items-center justify-center shrink-0">
+              <Smartphone size={20} />
             </div>
             <div className="min-w-0">
-              <h3 className="font-display font-extrabold text-base sm:text-lg text-white leading-tight truncate">
+              <h3 className="font-display font-extrabold text-base sm:text-lg leading-tight truncate">
                 {providerName}
               </h3>
               {storeName && (
-                <p className="text-[11px] text-white/80 font-medium truncate">{storeName}</p>
+                <p className="text-[11px] text-ink-900/75 font-medium truncate">{storeName}</p>
               )}
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-full bg-black/20 hover:bg-black/40 text-white flex items-center justify-center transition active:scale-95 shrink-0"
+            className="w-8 h-8 rounded-full bg-black/10 hover:bg-black/20 flex items-center justify-center transition active:scale-95 shrink-0"
             aria-label={t('common.close')}
           >
             <X size={16} />
@@ -115,25 +113,25 @@ export function MoMoQRCode({
                 <AlertTriangle size={28} className="text-amber-600" />
               </div>
               <div className="space-y-1">
-                <h4 className="font-display font-bold text-base text-slate-900 leading-snug">
+                <h4 className="font-display font-bold text-base text-ink-900 leading-snug">
                   {qrResult.reason === 'invalid-amount'
-                    ? 'Invalid Payment Amount'
+                    ? t('momo.invalidAmountTitle')
                     : qrResult.reason === 'invalid-phone'
-                      ? `Invalid ${providerName} Number`
+                      ? t('momo.invalidPhoneTitle', { provider: providerName })
                       : t('momo.notConfiguredTitle', { provider: providerName })}
                 </h4>
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-stone-600 leading-relaxed">
                   {qrResult.reason === 'invalid-amount'
-                    ? 'A valid positive sale total is required to generate a payment QR code.'
+                    ? t('momo.invalidAmountBody')
                     : qrResult.reason === 'invalid-phone'
-                      ? `Check the ${providerName} merchant number configured in Admin → Settings (digits only).`
+                      ? t('momo.invalidPhoneBody', { provider: providerName })
                       : t('momo.notConfiguredBody', { provider: providerName })}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={onClose}
-                className="w-full mt-1 py-3 px-4 rounded-xl font-display font-bold text-white text-xs sm:text-sm shadow-md transition active:scale-[0.98] bg-slate-800 hover:bg-slate-900 shadow-slate-500/20"
+                className="btn-primary w-full mt-1"
               >
                 {t('common.close')}
               </button>
@@ -141,18 +139,18 @@ export function MoMoQRCode({
           ) : (
             <>
               {/* Amount + the merchant number itself, which works with or without QR/USSD */}
-              <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-2.5 inline-block w-full">
-                <span className="text-[11px] uppercase font-bold tracking-wider text-slate-500 block mb-0.5">
+              <div className="bg-stone-50 border border-stone-200/80 rounded-2xl p-2.5 inline-block w-full">
+                <span className="text-[11px] uppercase font-bold tracking-wider text-stone-500 block mb-0.5">
                   {t('momo.amountToPay')}
                 </span>
-                <span className="font-display font-black text-xl sm:text-2xl text-slate-900 tabular-nums">
+                <span className="font-display font-black text-xl sm:text-2xl text-ink-900 tabular-nums">
                   {formatMoney(qrResult.roundedAmount)}
                 </span>
-                <div className="mt-2 pt-2 border-t border-slate-200/70">
-                  <span className="text-[10px] uppercase font-bold tracking-wider text-slate-500 block mb-0.5">
+                <div className="mt-2 pt-2 border-t border-stone-200/70">
+                  <span className="text-[10px] uppercase font-bold tracking-wider text-stone-500 block mb-0.5">
                     {t('momo.payTo')}
                   </span>
-                  <span className="font-mono font-bold text-sm text-slate-900 tracking-wide tabular-nums select-all">
+                  <span className="font-mono font-bold text-sm text-ink-900 tracking-wide tabular-nums select-all">
                     {(merchantNumber ?? '').trim()}
                   </span>
                 </div>
@@ -160,7 +158,7 @@ export function MoMoQRCode({
 
               {/* High-contrast QR Code Container (21:1 contrast, never covered by hover overlay) */}
               <div className="flex flex-col items-center justify-center">
-                <div className="p-2 bg-white rounded-2xl border-2 border-slate-200 shadow-md inline-flex items-center justify-center">
+                <div className="p-2 bg-white rounded-2xl border-2 border-stone-200 shadow-md inline-flex items-center justify-center">
                   <QRCodeSVG
                     ref={svgRef}
                     value={qrResult.qrPayload}
@@ -170,39 +168,46 @@ export function MoMoQRCode({
                     marginSize={4}
                     bgColor={QR_BACKGROUND}
                     fgColor={QR_FOREGROUND}
-                    title={`${providerName} payment QR code`}
+                    title={t('momo.qrTitle', { provider: providerName })}
                   />
                 </div>
                 <div className="mt-2 flex items-center gap-2">
                   <button
                     type="button"
                     onClick={handleDownloadPng}
-                    className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 px-2.5 py-1 rounded-lg flex items-center gap-1 transition"
+                    aria-label={t('qr.downloadAs', { format: 'PNG' })}
+                    className="text-[11px] font-semibold text-stone-600 hover:text-ink-900 bg-stone-100 hover:bg-stone-200 px-2.5 py-1 rounded-lg flex items-center gap-1 transition"
                   >
                     <Download size={12} /> PNG
                   </button>
                   <button
                     type="button"
                     onClick={handleDownloadSvg}
-                    className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 px-2.5 py-1 rounded-lg flex items-center gap-1 transition"
+                    aria-label={t('qr.downloadAs', { format: 'SVG' })}
+                    className="text-[11px] font-semibold text-stone-600 hover:text-ink-900 bg-stone-100 hover:bg-stone-200 px-2.5 py-1 rounded-lg flex items-center gap-1 transition"
                   >
                     <Download size={12} /> SVG
                   </button>
                 </div>
                 {exportStatus && (
-                  <span className="text-[11px] font-semibold text-emerald-600 mt-1">{exportStatus}</span>
+                  <span
+                    role="status"
+                    className={`text-[11px] font-semibold mt-1 ${exportStatus.ok ? 'text-success' : 'text-danger'}`}
+                  >
+                    {exportStatus.text}
+                  </span>
                 )}
-                <p className="mt-1.5 text-[11px] text-slate-500 font-medium flex items-center gap-1">
-                  <QrCode size={13} className="text-slate-500" />
+                <p className="mt-1.5 text-[11px] text-stone-500 font-medium flex items-center gap-1">
+                  <QrCode size={13} className="text-stone-500" />
                   {t('momo.scanHint')}
                 </p>
               </div>
 
               {/* USSD Dial Code Option */}
-              <div className="bg-slate-50 rounded-xl p-3 border border-slate-200/60 text-left">
+              <div className="bg-stone-50 rounded-xl p-3 border border-stone-200/60 text-left">
                 <div className="flex items-center justify-between mb-1">
-                  <span className="text-[11px] font-semibold text-slate-600 flex items-center gap-1">
-                    <Phone size={12} className="text-slate-500" />
+                  <span className="text-[11px] font-semibold text-stone-600 flex items-center gap-1">
+                    <Phone size={12} className="text-stone-500" />
                     {t('momo.ussdLabel')}
                   </span>
                   <button
@@ -228,7 +233,7 @@ export function MoMoQRCode({
                         : t('momo.copy')}
                   </button>
                 </div>
-                <div className="font-mono text-xs sm:text-sm font-bold bg-white px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-900 tracking-wide select-all text-center">
+                <div className="font-mono text-xs sm:text-sm font-bold bg-white px-2.5 py-1.5 rounded-lg border border-stone-200 text-ink-900 tracking-wide select-all text-center">
                   {qrResult.ussdCode}
                 </div>
               </div>
@@ -247,7 +252,8 @@ export function MoMoQRCode({
                     type="text"
                     value={paymentRef}
                     onChange={(e) => setPaymentRef(e.target.value)}
-                    placeholder="Transaction / SMS ID (optional)"
+                    placeholder={t('momo.referencePlaceholder')}
+                    aria-label={t('momo.referencePlaceholder')}
                     maxLength={80}
                     className="input !py-2 !min-h-[38px] text-xs font-mono"
                   />
@@ -258,10 +264,10 @@ export function MoMoQRCode({
                     type="checkbox"
                     checked={confirmedSms}
                     onChange={(e) => setConfirmedSms(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-royal-600 focus:ring-royal-500"
+                    className="mt-0.5 h-4 w-4 rounded border-stone-300 text-royal-600 focus:ring-royal-500"
                   />
-                  <span className="text-[11px] font-semibold text-slate-700 leading-snug">
-                    I verified the {providerName} confirmation SMS on the store phone
+                  <span className="text-[11px] font-semibold text-stone-700 leading-snug">
+                    {t('momo.smsVerified', { provider: providerName })}
                   </span>
                 </label>
 
@@ -269,11 +275,7 @@ export function MoMoQRCode({
                   type="button"
                   disabled={!confirmedSms}
                   onClick={() => onConfirmPayment(paymentRef.trim() || undefined)}
-                  className={`w-full py-3 px-4 rounded-xl font-display font-bold text-white text-xs sm:text-sm shadow-md transition active:scale-[0.98] disabled:opacity-40 disabled:pointer-events-none flex items-center justify-center gap-2 ${
-                    isMTN
-                      ? 'bg-amber-600 hover:bg-amber-700 shadow-amber-500/20'
-                      : 'bg-orange-600 hover:bg-orange-700 shadow-orange-500/20'
-                  }`}
+                  className="btn-primary w-full"
                 >
                   <Check size={16} />
                   {t('momo.confirmPayment')}
@@ -281,7 +283,7 @@ export function MoMoQRCode({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="w-full py-1.5 text-xs font-semibold text-slate-500 hover:text-slate-700 transition"
+                  className="w-full py-1.5 text-xs font-semibold text-stone-500 hover:text-stone-700 transition"
                 >
                   {t('common.cancel')}
                 </button>

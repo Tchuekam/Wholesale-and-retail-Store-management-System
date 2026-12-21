@@ -13,8 +13,7 @@ const pool = require('../db');
 const forecast = require('./forecast');
 const { buildInsights } = require('./insights');
 
-const RAW_TZ = process.env.REPORT_TZ || 'Africa/Douala';
-const TZ = /^[A-Za-z0-9_+\-/]{1,64}$/.test(RAW_TZ) ? RAW_TZ : 'UTC';
+const { STORE_TZ: TZ } = require('./storeTime');
 const localDate = (col) => `(${col} AT TIME ZONE '${TZ}')::date`;
 const today = () => `(now() AT TIME ZONE '${TZ}')::date`;
 

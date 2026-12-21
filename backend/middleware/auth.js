@@ -200,7 +200,11 @@ async function verifyAccessToken(token, db = pool) {
       return { ok: false, status: 401, error: 'Account is no longer active' };
     }
 
-    if (payload.tv !== undefined && Number(payload.tv) !== Number(dbUser.token_version)) {
+    // Every token this server issues carries `tv`. One without it predates
+    // token versioning and is treated as version 1, so a logout-all, password
+    // change or store claim revokes it like any other session instead of
+    // leaving it valid until it expires.
+    if (Number(payload.tv ?? 1) !== Number(dbUser.token_version)) {
       return { ok: false, status: 401, error: 'Session has been revoked. Please sign in again.' };
     }
 

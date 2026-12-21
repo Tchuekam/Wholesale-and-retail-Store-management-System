@@ -50,10 +50,9 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_pin_attempts INT NOT NULL DEFA
 ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_locked_until TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_passwordless BOOLEAN NOT NULL DEFAULT false;
 
--- Marks the eight built-in emergency accounts listed by the Emergency Login
--- Credentials screen. It exists so the seed below can *restore* a preset that
--- was deleted, deactivated or had its hash changed, without ever touching a
--- real account that happens to occupy the same email address.
+-- Marks the built-in accounts earlier releases seeded with published
+-- credentials. Used only to find and retire them (backend/lib/presetAccounts.js);
+-- an account stops being a preset as soon as anyone gives it a real credential.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_preset BOOLEAN NOT NULL DEFAULT false;
 
 -- Seller entry model. A cashier opens the till by picking their profile; the
@@ -500,11 +499,14 @@ INSERT INTO stores (id, name, currency) VALUES (1, 'My Supermarket', 'XAF')
 -- Keep the SERIAL in step with the explicit id above.
 SELECT setval('stores_id_seq', GREATEST((SELECT MAX(id) FROM stores), 1));
 
--- Backfill `is_preset` for databases that already had these rows before the
--- column existed. A row is only claimed if it still carries the published hash,
--- which is what makes the claim safe: a shop whose owner registered as one of
--- these addresses has overwritten that hash with their own, so their row does
--- not match, is not marked, and is never overwritten by the seed below.
+-- Built-in accounts from earlier releases.
+--
+-- Earlier versions seeded eight accounts here (admin@store.com, manager1-2@,
+-- vender1-5@store.com) whose passwords and PINs were printed on every
+-- installation's sign-in screen, and restored them on every boot. They are no
+-- longer created. Rows that still carry the published password are marked
+-- `is_preset` so backend/lib/presetAccounts.js can retire them once the store
+-- has an administrator who can sign in (see runMigrations).
 UPDATE users u SET is_preset = true
 FROM (VALUES
   ('admin@store.com',    '$2a$10$K/gAFa46jrhI0bQV5iwwU.HYeUBhct/5FRl5AfLThDJ0Q5/K.497y'),
@@ -519,49 +521,6 @@ FROM (VALUES
 WHERE lower(u.email) = preset.email
   AND u.password_hash = preset.password_hash
   AND NOT u.is_preset;
-
--- Default preset accounts: 1 Admin, 2 Managers, 5 Sellers.
---
--- These are the credentials the Emergency Login Credentials screen prints, so
--- the screen is only honest if the rows actually exist and actually carry these
--- hashes. This block therefore self-heals on every Hub boot: a preset that was
--- deleted is re-inserted, and one that was deactivated or re-hashed is restored.
---
--- The ON CONFLICT guard is `users.is_preset` — only a row this seed created is
--- ever overwritten. An owner who signs up as admin@store.com keeps their own
--- password; they are not a preset and the update skips them.
---
--- Keep in step with backend/lib/presetAccounts.js (used by the setup route) and
--- PRESET_STAFF_ACCOUNTS in frontend/src/lib/offlineAuth.ts (used offline).
-INSERT INTO users (store_id, name, email, password_hash, pin_hash, role, max_discount_percent, is_preset)
-VALUES
-  (1, 'Admin Store', 'admin@store.com', '$2a$10$K/gAFa46jrhI0bQV5iwwU.HYeUBhct/5FRl5AfLThDJ0Q5/K.497y', '$2a$10$W9VhgbWsYMfboqbxvZz.9.0wLfyA4jJ4TFNAv0M.IukWA9dhEqaS6', 'admin', 100, true),
-  (1, 'Manager 1', 'manager1@store.com', '$2a$10$VmycC9mrsVyRbDxE6JEAx.Qud.WCOSLPNP0Ndoxyyv48zoXH4PYvy', '$2a$10$r2c7kiRZTT1oW0A9eS08T.qvrLtwiMVQgUh6w6DaPdaQ2jMyj6QNm', 'manager', 20, true),
-  (1, 'Manager 2', 'manager2@store.com', '$2a$10$VmycC9mrsVyRbDxE6JEAx.Qud.WCOSLPNP0Ndoxyyv48zoXH4PYvy', '$2a$10$LHzRw9PqFoYbKm3LAw6cf.ZB83oyMSYRPAIJgB64yMxifh6wGwzs6', 'manager', 20, true),
-  (1, 'Vendeur 1', 'vender1@store.com', '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG', '$2a$10$8Ld0WpedJW4SuMYv6d2tRuFp9NzbjQIy5r2o56MC1bVerKLA8lcNC', 'seller', 10, true),
-  (1, 'Vendeur 2', 'vender2@store.com', '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG', '$2a$10$P/enpvlqhsWF1Q2HKX2TeusJMSEqscmjMucKZMutmWrbUEGEzU8Ii', 'seller', 10, true),
-  (1, 'Vendeur 3', 'vender3@store.com', '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG', '$2a$10$.74vOUfwNnfNtSkuG8czu.KwhFEveAfgIh8WHmL7j4twM5M8oNj.K', 'seller', 10, true),
-  (1, 'Vendeur 4', 'vender4@store.com', '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG', '$2a$10$NglrMMG2EJ9q/FpvpVwC5ejnd3gklVixdY5xjpjt7JblFnYD20eEq', 'seller', 10, true),
-  (1, 'Vendeur 5', 'vender5@store.com', '$2a$10$APKsi.EgUZe2T9CuvSlK..CJSi5NOQ/Uk.vpUkU.OhVPH7QqJRgXG', '$2a$10$HM.Qv1kTLUiEP51fEvzwTeLj0VYeDHMfNqaY.sHeZwM4Dmdbgqv76', 'seller', 10, true)
-ON CONFLICT (email) DO UPDATE SET
-  store_id = EXCLUDED.store_id,
-  name = EXCLUDED.name,
-  password_hash = EXCLUDED.password_hash,
-  pin_hash = EXCLUDED.pin_hash,
-  role = EXCLUDED.role,
-  max_discount_percent = EXCLUDED.max_discount_percent,
-  active = true,
-  is_passwordless = false,
-  failed_pin_attempts = 0,
-  pin_locked_until = NULL
-WHERE users.is_preset;
-
--- The seed writes store_id 1 because that is the store it also seeds, but a Hub
--- whose store row carries a different id would leave the presets pointing at a
--- store that is not the one the till talks to — and /devices/staff-list, the
--- token's store_id and every store-scoped query would disagree about them.
-UPDATE users SET store_id = (SELECT id FROM stores ORDER BY id ASC LIMIT 1)
-WHERE is_preset AND store_id IS DISTINCT FROM (SELECT id FROM stores ORDER BY id ASC LIMIT 1);
 
 -- Admins are always allowed to discount, whatever the column defaulted to.
 UPDATE users SET max_discount_percent = 100 WHERE role = 'admin' AND max_discount_percent = 0;
@@ -641,6 +600,9 @@ ALTER TABLE customers ADD COLUMN IF NOT EXISTS local_id TEXT;
 ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS local_id TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_products_store_local_id
   ON products(store_id, local_id) WHERE local_id IS NOT NULL;
+-- Every product carries a stable id, so a backup restored twice, or onto a new
+-- hub, recognises its products instead of adding a second copy of each.
+UPDATE products SET local_id = gen_random_uuid()::text WHERE local_id IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_store_local_id
   ON customers(store_id, local_id) WHERE local_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_movements_store_local_id
@@ -649,6 +611,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_movements_store_local_id
 -- Mobile money / manual payment verification metadata on sales
 ALTER TABLE sales ADD COLUMN IF NOT EXISTS payment_reference TEXT;
 ALTER TABLE sales ADD COLUMN IF NOT EXISTS payment_verified BOOLEAN NOT NULL DEFAULT true;
+
+-- Discounts above the seller's limit. The till records what the customer
+-- actually paid; the server used to quietly lower such a discount to the limit,
+-- which made the books claim money that was never collected and hid the
+-- over-limit discount from the owner. The sale is now recorded as it happened
+-- and flagged here for review.
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS discount_over_limit BOOLEAN NOT NULL DEFAULT false;
+-- Who pushed the sale to the server, when that is not the seller it is
+-- attributed to (a shared till syncing an earlier shift's queue).
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS synced_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_sales_discount_over_limit ON sales(store_id, created_at DESC) WHERE discount_over_limit;
 
 -- =============================================================================
 -- PLATFORM COMMAND CENTER & FLEET OBSERVABILITY

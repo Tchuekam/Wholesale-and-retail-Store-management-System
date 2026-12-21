@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react';
+import { useT } from '../../lib/i18n';
 
 type ToastTone = 'success' | 'error' | 'info';
 
@@ -26,11 +27,12 @@ const TONES: Record<ToastTone, { icon: typeof CheckCircle2; className: string }>
 const DURATION = 3200;
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
+  const t = useT();
   const [toasts, setToasts] = useState<Toast[]>([]);
   const nextId = useRef(1);
 
   const dismiss = useCallback((id: number) => {
-    setToasts((current) => current.filter((t) => t.id !== id));
+    setToasts((current) => current.filter((item) => item.id !== id));
   }, []);
 
   const push = useCallback(
@@ -74,7 +76,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               <button
                 onClick={() => dismiss(toast.id)}
                 className="shrink-0 p-1.5 opacity-70 hover:opacity-100"
-                aria-label="Dismiss"
+                aria-label={t('common.dismiss')}
               >
                 <X size={16} />
               </button>

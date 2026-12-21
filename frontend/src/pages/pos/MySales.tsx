@@ -203,8 +203,9 @@ export default function MySales() {
                             {sale.receipt_number || sale.local_id.slice(0, 8).toUpperCase()}
                           </div>
                           <div className="text-xs text-ink-400 truncate mt-0.5">
-                            {formatTime(sale.created_at)} · {sale.items.length} item
-                            {sale.items.length !== 1 ? 's' : ''} · {paymentLabel(sale.payment_method, t)}
+                            {formatTime(sale.created_at)} ·{' '}
+                            {t(sale.items.length === 1 ? 'common.itemsOne' : 'common.itemsMany', { count: sale.items.length })} ·{' '}
+                            {paymentLabel(sale.payment_method, t)}
                           </div>
                         </div>
                         <div className="flex flex-col items-end gap-1.5 shrink-0">
@@ -225,7 +226,7 @@ export default function MySales() {
       </div>
 
       {selected && (
-        <ReceiptModal receipt={toReceipt(selected)} onClose={() => setSelected(null)} closeLabel="Close" />
+        <ReceiptModal receipt={toReceipt(selected)} onClose={() => setSelected(null)} closeLabel={t('common.close')} />
       )}
     </div>
   );
@@ -254,10 +255,11 @@ function LoadingRows() {
 }
 
 function SyncBadge({ sale }: { sale: QueuedSale }) {
+  const t = useT();
   if (sale.status === 'synced') {
     return (
       <span className="badge-success">
-        <CheckCircle2 size={12} /> Synced
+        <CheckCircle2 size={12} /> {t('mySales.synced')}
       </span>
     );
   }
@@ -266,13 +268,13 @@ function SyncBadge({ sale }: { sale: QueuedSale }) {
   if ((sale.attempts ?? 0) > 2) {
     return (
       <span className="badge-danger" title={sale.last_error ?? ''}>
-        <AlertCircle size={12} /> Retrying
+        <AlertCircle size={12} /> {t('mySales.retrying')}
       </span>
     );
   }
   return (
     <span className="badge-warning">
-      <Clock size={12} /> Pending
+      <Clock size={12} /> {t('mySales.pending')}
     </span>
   );
 }

@@ -19,6 +19,7 @@ const { requireAuth, requireAdmin, requireManager } = require('../middleware/aut
 const { applyStockMovement } = require('../lib/stock');
 const { aiPool } = require('../lib/aiFallbackPool');
 const { wrapRouter, parsePositiveInt, isSafeImageUrl, isValidIsoDate } = require('../middleware/asyncHandler');
+const { storeToday } = require('../lib/storeTime');
 
 const router = express.Router();
 
@@ -1364,7 +1365,7 @@ router.post('/receipt/scan', requireAuth, requireManager, async (req, res) => {
     }
   }
 
-  const receiptDate = isValidIsoDate(raw.receipt_date) ? String(raw.receipt_date).trim() : new Date().toISOString().slice(0, 10);
+  const receiptDate = isValidIsoDate(raw.receipt_date) ? String(raw.receipt_date).trim() : storeToday();
   const dueDate = isValidIsoDate(raw.due_date) ? String(raw.due_date).trim() : null;
   const receiptNumber = cleanStr(raw.receipt_number, 80);
 
@@ -1442,7 +1443,7 @@ router.post('/receipt/commit', requireAuth, requireManager, async (req, res) => 
   const vendorPhone = cleanStr(body.vendor_phone, 40);
   const vendorAddress = cleanStr(body.vendor_address, 200);
   const receiptNumber = cleanStr(body.receipt_number, 80);
-  const receiptDate = isValidIsoDate(body.receipt_date) ? String(body.receipt_date).trim() : new Date().toISOString().slice(0, 10);
+  const receiptDate = isValidIsoDate(body.receipt_date) ? String(body.receipt_date).trim() : storeToday();
   const dueDate = isValidIsoDate(body.due_date) ? String(body.due_date).trim() : null;
   const paymentMethod = ['cash', 'momo', 'om', 'card', 'credit', 'other'].includes(body.payment_method)
     ? body.payment_method

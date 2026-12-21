@@ -50,7 +50,7 @@ export function LanguageToggle({
   align?: 'left' | 'right';
   compact?: boolean;
 }) {
-  const { language, setLanguage } = useI18n();
+  const { language, setLanguage, t } = useI18n();
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -76,7 +76,7 @@ export function LanguageToggle({
         type="button"
         onClick={() => setIsOpen(!isOpen)}
         aria-expanded={isOpen}
-        aria-label="Change language"
+        aria-label={t('language.change')}
         className={`flex items-center gap-1.5 ${compact ? 'px-2.5 sm:px-3' : 'px-3'} py-1.5 rounded-full bg-white dark:bg-stone-900 hover:bg-stone-50 text-stone-700 dark:text-stone-200 text-xs font-semibold border border-stone-200/80 dark:border-stone-800 shadow-xs transition active:scale-95`}
       >
         <Globe size={13} className="text-stone-500 shrink-0" />
@@ -96,7 +96,7 @@ export function LanguageToggle({
 
       {isOpen && (
         <div
-          className={`absolute ${align === 'left' ? 'left-0' : 'right-0'} top-full mt-2 w-52 max-w-[calc(100vw-2rem)] rounded-2xl bg-white dark:bg-stone-900 border border-stone-200/80 dark:border-stone-800 shadow-float-pill p-1.5 z-50 animate-scale-in`}
+          className={`absolute ${align === 'left' ? 'left-0' : 'right-0'} top-full mt-2 w-52 max-w-[calc(100vw-2rem)] rounded-2xl bg-white dark:bg-stone-900 border border-stone-200/80 dark:border-stone-800 shadow-float-pill p-1.5 z-50 animate-pop-in`}
         >
           <div className="px-3 py-1.5 text-[10px] font-bold text-stone-400 uppercase tracking-wider">
             Language / Langue

@@ -16,11 +16,13 @@
 
 import crypto from 'crypto';
 
-const API_BASE = 'http://localhost:4000/api';
-const SUPABASE_URL = 'https://fzoiiusuqvjhwivstbyb.supabase.co';
+const API_BASE = process.env.MAGIDA_API_BASE || 'http://localhost:4000/api';
 
-const SUPABASE_KEY_1 = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6b2lpdXN1cXZqaHdpdnN0YnliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQyNDgxNjUsImV4cCI6MjA5OTgyNDE2NX0.CH6Z7CxPaRxND2fivpcGu42RFmo8uxyBeeoeTuGEPCI';
-const SUPABASE_KEY_2 = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ6b2lpdXN1cXZqaHdpdnN0YnliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDUxOTA0OTgsImV4cCI6MjA2MDc2NjQ5OH0.Xg6qzJPFfgENTBfnMi1K9wJOTHvCKcP88KMq5rfH6sQ';
+// Cloud credentials come from the environment, never from this file. The
+// Supabase section is skipped when they are not provided.
+const SUPABASE_URL = process.env.SUPABASE_URL || '';
+const SUPABASE_KEY_1 = process.env.SUPABASE_ANON_KEY || '';
+const SUPABASE_KEY_2 = process.env.SUPABASE_ANON_KEY_2 || SUPABASE_KEY_1;
 
 const results = {
   passed: [],
@@ -326,6 +328,10 @@ async function testBackendTelemetryRoutes() {
 
 async function testSupabaseLiveAudit() {
   console.log('\n--- 5. Testing Supabase Live Cloud Connectivity & Table Schemas ---');
+  if (!SUPABASE_URL || !SUPABASE_KEY_1) {
+    console.log('  [SKIP] SUPABASE_URL / SUPABASE_ANON_KEY not set.');
+    return;
+  }
 
   // Test Key 1
   try {

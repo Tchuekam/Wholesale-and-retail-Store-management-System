@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Printer, Share2, X, CheckCircle2, Clock } from 'lucide-react';
 import { formatMoney, formatFullDateTime, formatDate, paymentLabel } from '../lib/format';
 import { printReceipt, shareReceipt, type ReceiptData } from '../lib/receipt';
@@ -7,7 +7,7 @@ import { useT } from '../lib/i18n';
 
 /**
  * The printable receipt itself. Rendered on screen as a ticket and, when the
- * user prints, as the only thing on the page (see the print rules in index.css).
+ * user prints, copied onto an otherwise empty page (lib/print.ts, index.css).
  */
 export function ReceiptSheet({ receipt }: { receipt: ReceiptData }) {
   const { store } = useAuth();
@@ -19,7 +19,7 @@ export function ReceiptSheet({ receipt }: { receipt: ReceiptData }) {
         {store?.logo_url && (
           <img
             src={store.logo_url}
-            alt="Logo"
+            alt={store?.name ?? ''}
             className="w-16 h-16 object-contain mx-auto mb-2 print:w-14 print:h-14"
           />
         )}
@@ -36,7 +36,7 @@ export function ReceiptSheet({ receipt }: { receipt: ReceiptData }) {
         )}
         <div className="font-display font-extrabold text-base tracking-wide uppercase">{store?.name}</div>
         {store?.address && <div className="text-[11px] text-ink/60">{store.address}</div>}
-        {store?.phone && <div className="text-[11px] text-ink/60">Tel: {store.phone}</div>}
+        {store?.phone && <div className="text-[11px] text-ink/60">{t('receipt.storePhone')} {store.phone}</div>}
         {store?.email && <div className="text-[11px] text-ink/60">{store.email}</div>}
       </div>
 
@@ -152,7 +152,7 @@ function Row({ label, value }: { label: string; value: string }) {
 export function ReceiptModal({
   receipt,
   onClose,
-  closeLabel = 'Done',
+  closeLabel,
 }: {
   receipt: ReceiptData;
   onClose: () => void;
@@ -161,9 +161,11 @@ export function ReceiptModal({
   const { store } = useAuth();
   const t = useT();
   const [toast, setToast] = useState<string | null>(null);
+  const sheetRef = useRef<HTMLDivElement>(null);
 
   async function handleShare() {
-    const message = await shareReceipt(receipt, store!);
+    if (!store) return;
+    const message = await shareReceipt(receipt, store, t);
     if (message) {
       setToast(message);
       setTimeout(() => setToast(null), 2500);
@@ -171,23 +173,23 @@ export function ReceiptModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-ink/50 flex items-end sm:items-center justify-center sm:p-4 print:static print:bg-white">
-      <div className="bg-white w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl flex flex-col max-h-[92dvh] print:max-h-none print:rounded-none">
+    <div className="fixed inset-0 z-50 bg-ink/50 flex items-end sm:items-center justify-center sm:p-4">
+      <div className="bg-white w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl flex flex-col max-h-[92dvh]">
         <div className="print-hide flex items-center justify-between px-5 pt-4 pb-2 shrink-0">
           <div className="font-display font-bold text-royal-600">
             {receipt.is_proforma ? t('receipt.proformaTitle') : t('receipt.saleComplete')}
           </div>
-          <button onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label="Close">
+          <button type="button" onClick={onClose} className="p-1.5 -mr-1.5 text-ink/40" aria-label={t('common.close')}>
             <X size={20} />
           </button>
         </div>
 
-        <div className="overflow-y-auto px-5 pb-2 print:overflow-visible print:p-0">
+        <div ref={sheetRef} className="overflow-y-auto px-5 pb-2">
           <ReceiptSheet receipt={receipt} />
         </div>
 
         <div className="print-hide shrink-0 p-4 pb-safe grid grid-cols-2 gap-2 border-t border-black/5">
-          <button onClick={printReceipt} className="btn-ghost !py-3">
+          <button onClick={() => printReceipt(sheetRef.current?.querySelector('.print-area'))} className="btn-ghost !py-3">
             <Printer size={16} /> {t('receipt.print')}
           </button>
           <button onClick={handleShare} className="btn-ghost !py-3">
@@ -195,7 +197,7 @@ export function ReceiptModal({
           </button>
           <button onClick={onClose} className="btn-primary col-span-2 !py-3.5 text-base">
             {/* The cart is untouched behind a quote, so say so rather than "Done". */}
-            {receipt.is_proforma ? t('receipt.backToCart') : closeLabel === 'Done' ? t('common.done') : closeLabel}
+            {receipt.is_proforma ? t('receipt.backToCart') : closeLabel ?? t('common.done')}
           </button>
         </div>
 

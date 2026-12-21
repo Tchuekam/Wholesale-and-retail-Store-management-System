@@ -440,6 +440,11 @@ async function runSuite() {
   // ---------------------------------------------------------------------------
   console.log('\n[STAGE 7/8] Multi-Device Concurrent Pairing Handshake...');
 
+  // The schema is idempotent; create it here rather than relying on another
+  // suite having run first against the same database.
+  const { runMigrations } = await import('./lib/migrate.js');
+  if (!(await runMigrations())) throw new Error('Could not prepare the database schema');
+
   // Setup a test store
   let testStoreId = 1;
   const storeCheck = await pool.query('SELECT id FROM stores ORDER BY id ASC LIMIT 1');
