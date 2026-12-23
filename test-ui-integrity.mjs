@@ -133,9 +133,10 @@ test('Tailwind generates CSS for every class name in the frontend', () => {
     const content = path.join(work, 'content.html');
     const output = path.join(work, 'out.css');
     fs.writeFileSync(content, `<div class="${tokens.join(' ')}"></div>\n`);
+    const tailwindCli = requireFromFrontend.resolve('tailwindcss/lib/cli.js');
     execFileSync(
-      path.join(FRONTEND, 'node_modules', '.bin', process.platform === 'win32' ? 'tailwindcss.cmd' : 'tailwindcss'),
-      ['-c', path.join(FRONTEND, 'tailwind.config.js'), '-i', path.join(SRC, 'index.css'), '--content', content, '-o', output],
+      process.execPath,
+      [tailwindCli, '-c', path.join(FRONTEND, 'tailwind.config.js'), '-i', path.join(SRC, 'index.css'), '--content', content, '-o', output],
       { cwd: FRONTEND, stdio: 'pipe' }
     );
     const css = fs.readFileSync(output, 'utf8');

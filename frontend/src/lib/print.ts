@@ -26,16 +26,24 @@ export function printElement(element: Element | null | undefined): void {
   const html = document.documentElement;
   html.classList.add('print-isolated');
   let cleaned = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
+    if (fallbackTimer) clearTimeout(fallbackTimer);
     window.removeEventListener('afterprint', cleanup);
+    window.removeEventListener('focus', onFocusCleanup);
     html.classList.remove('print-isolated');
     holder.remove();
   };
-  // Some mobile browsers never fire afterprint; the holder is hidden on screen
-  // and replaced by the next print, so leaving it behind is harmless.
+  const onFocusCleanup = () => {
+    setTimeout(cleanup, 300);
+  };
+  // Clean up on afterprint, when window regains focus after print dialog closes,
+  // or after a 60s safety fallback for mobile WebViews that skip afterprint.
   window.addEventListener('afterprint', cleanup);
+  window.addEventListener('focus', onFocusCleanup, { once: true });
+  fallbackTimer = setTimeout(cleanup, 60_000);
   window.print();
 }
 

@@ -1,17 +1,28 @@
 const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
-const { requireAuth, requireAdmin, requireManager } = require('../middleware/auth');
+const { requireAuth, requireUserSession, requireAdmin, requireManager } = require('../middleware/auth');
 const { applyStockMovement } = require('../lib/stock');
 const { wrapRouter, parsePositiveInt, isSafeImageUrl } = require('../middleware/asyncHandler');
 
 const router = express.Router();
 
 const MAX_MONEY = 999999999.99;
+const MAX_QUANTITY = 999999;
 
 const PRODUCT_COLUMNS = `p.id, p.local_id, p.store_id, p.name, p.sku, p.barcode, p.category_id,
   p.price, p.min_price, p.cost, p.stock_quantity, p.unit, p.low_stock_threshold, p.supplier, p.image_url,
   p.active, p.updated_at, p.created_at, c.name AS category_name`;
+
+function isManagerRole(user) {
+  return user?.role === 'admin' || user?.role === 'manager';
+}
+
+function stripWholesaleCost(row) {
+  if (!row) return row;
+  const { cost: _omit, ...rest } = row;
+  return rest;
+}
 
 function cleanText(value) {
   if (value === undefined) return undefined;
@@ -27,9 +38,10 @@ function clampMoney(value, fallback = 0) {
 }
 
 // GET /api/products — catalog for this store.
-// ?include_inactive=1 gives admins the full list; sellers always get active only.
+// ?include_inactive=1 gives admins/managers the full list; sellers & devices get active only without wholesale cost.
 router.get('/', requireAuth, async (req, res) => {
-  const includeInactive = req.query.include_inactive === '1' && req.user.role !== 'seller';
+  const canSeeManagerFields = isManagerRole(req.user);
+  const includeInactive = req.query.include_inactive === '1' && canSeeManagerFields;
   const { rows } = await pool.query(
     `SELECT ${PRODUCT_COLUMNS}
      FROM products p LEFT JOIN categories c ON c.id = p.category_id
@@ -37,7 +49,7 @@ router.get('/', requireAuth, async (req, res) => {
      ORDER BY p.name ASC`,
     [req.user.store_id]
   );
-  res.json(rows);
+  res.json(canSeeManagerFields ? rows : rows.map(stripWholesaleCost));
 });
 
 // ---- Categories (declared before /:id to prevent route collision) ----
@@ -200,8 +212,13 @@ router.post('/bulk-import', requireAuth, requireManager, async (req, res) => {
       const minPrice = raw.min_price !== undefined && raw.min_price !== '' && raw.min_price !== null
         ? Math.min(clampMoney(raw.min_price, price), price)
         : price;
-      const stock = Math.max(0, Math.min(Number(raw.stock_quantity) || 0, 999999));
-      const threshold = Math.max(0, Math.min(Number(raw.low_stock_threshold) || 5, 999999));
+      const stockProvided = raw.stock_quantity !== undefined && raw.stock_quantity !== '' && raw.stock_quantity !== null;
+      const stock = stockProvided ? Math.max(0, Math.min(Number(raw.stock_quantity) || 0, MAX_QUANTITY)) : 0;
+      const thresholdProvided =
+        raw.low_stock_threshold !== undefined && raw.low_stock_threshold !== '' && raw.low_stock_threshold !== null;
+      const threshold = thresholdProvided
+        ? Math.max(0, Math.min(Number(raw.low_stock_threshold) || 0, MAX_QUANTITY))
+        : 5;
       const unit = cleanText(raw.unit) || 'pcs';
       const sku = cleanText(raw.sku);
       const barcode = cleanText(raw.barcode);
@@ -219,41 +236,84 @@ router.post('/bulk-import', requireAuth, requireManager, async (req, res) => {
           skipped++;
           continue;
         }
-        await client.query(
-          `UPDATE products
-           SET name = $1, price = $2, min_price = $3, cost = $4, unit = $5,
-               low_stock_threshold = $6, category_id = COALESCE($7, category_id),
-               supplier = COALESCE($8, supplier), barcode = COALESCE($9, barcode),
-               active = true, updated_at = now()
-           WHERE id = $10 AND store_id = $11`,
-          [name, price, minPrice, cost, unit, threshold, categoryId, supplier, barcode, matchId, storeId]
-        );
-        updated++;
+        await client.query('SAVEPOINT bulk_row');
+        try {
+          const curRes = await client.query(
+            'SELECT stock_quantity, sku FROM products WHERE id = $1 AND store_id = $2 FOR UPDATE',
+            [matchId, storeId]
+          );
+          const curRow = curRes.rows[0];
+          await client.query(
+            `UPDATE products
+             SET name = $1, price = $2, min_price = $3, cost = $4, unit = $5,
+                 low_stock_threshold = $6, category_id = COALESCE($7, category_id),
+                 supplier = COALESCE($8, supplier), barcode = COALESCE($9, barcode),
+                 sku = COALESCE($10, sku), active = true, updated_at = now()
+             WHERE id = $11 AND store_id = $12`,
+            [name, price, minPrice, cost, unit, threshold, categoryId, supplier, barcode, sku, matchId, storeId]
+          );
+          if (stockProvided && curRow) {
+            const delta = stock - Number(curRow.stock_quantity || 0);
+            if (delta !== 0) {
+              await applyStockMovement(client, {
+                productId: matchId,
+                storeId,
+                type: 'adjustment',
+                quantity: delta,
+                note: 'CSV bulk import update',
+                userId,
+              });
+            }
+          }
+          await client.query('RELEASE SAVEPOINT bulk_row');
+          if (sku) bySku.set(sku.toLowerCase(), matchId);
+          if (barcode) byBarcode.set(barcode.toLowerCase(), matchId);
+          byName.set(name.toLowerCase(), matchId);
+          updated++;
+        } catch (rowErr) {
+          await client.query('ROLLBACK TO SAVEPOINT bulk_row');
+          errors.push({
+            row: i + 1,
+            error: rowErr.code === '23505' ? 'Duplicate SKU conflict on update' : 'Failed to update row',
+          });
+          skipped++;
+        }
         continue;
       }
 
       const localId = crypto.randomUUID();
-      const ins = await client.query(
-        `INSERT INTO products (local_id, store_id, name, sku, barcode, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, $11, $12)
-         RETURNING id`,
-        [localId, storeId, name, sku, barcode, categoryId, price, minPrice, cost, unit, threshold, supplier]
-      );
-      const newId = Number(ins.rows[0].id);
-      if (stock > 0) {
-        await applyStockMovement(client, {
-          productId: newId,
-          storeId,
-          type: 'initial',
-          quantity: stock,
-          note: 'CSV bulk import',
-          userId,
+      await client.query('SAVEPOINT bulk_row');
+      try {
+        const ins = await client.query(
+          `INSERT INTO products (local_id, store_id, name, sku, barcode, category_id, price, min_price, cost, stock_quantity, unit, low_stock_threshold, supplier)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, $11, $12)
+           RETURNING id`,
+          [localId, storeId, name, sku, barcode, categoryId, price, minPrice, cost, unit, threshold, supplier]
+        );
+        const newId = Number(ins.rows[0].id);
+        if (stock > 0) {
+          await applyStockMovement(client, {
+            productId: newId,
+            storeId,
+            type: 'initial',
+            quantity: stock,
+            note: 'CSV bulk import',
+            userId,
+          });
+        }
+        await client.query('RELEASE SAVEPOINT bulk_row');
+        if (sku) bySku.set(sku.toLowerCase(), newId);
+        if (barcode) byBarcode.set(barcode.toLowerCase(), newId);
+        byName.set(name.toLowerCase(), newId);
+        created++;
+      } catch (rowErr) {
+        await client.query('ROLLBACK TO SAVEPOINT bulk_row');
+        errors.push({
+          row: i + 1,
+          error: rowErr.code === '23505' ? 'Duplicate SKU conflict' : 'Failed to insert row',
         });
+        skipped++;
       }
-      if (sku) bySku.set(sku.toLowerCase(), newId);
-      if (barcode) byBarcode.set(barcode.toLowerCase(), newId);
-      byName.set(name.toLowerCase(), newId);
-      created++;
     }
 
     await client.query(
@@ -276,14 +336,15 @@ router.post('/bulk-import', requireAuth, requireManager, async (req, res) => {
 router.get('/:id', requireAuth, async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) return res.status(400).json({ error: 'Invalid product ID' });
+  const canSeeManagerFields = isManagerRole(req.user);
   const { rows } = await pool.query(
     `SELECT ${PRODUCT_COLUMNS}
      FROM products p LEFT JOIN categories c ON c.id = p.category_id
-     WHERE p.id = $1 AND p.store_id = $2`,
+     WHERE p.id = $1 AND p.store_id = $2 ${canSeeManagerFields ? '' : 'AND p.active = true'}`,
     [id, req.user.store_id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'Product not found' });
-  res.json(rows[0]);
+  res.json(canSeeManagerFields ? rows[0] : stripWholesaleCost(rows[0]));
 });
 
 // POST /api/products
@@ -318,9 +379,13 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
       cleanText(req.headers['x-idempotency-key']) ||
       null;
 
-    const openingStock = Math.max(0, Number(stock_quantity) || 0);
+    const openingStock = Math.max(0, Math.min(Number(stock_quantity) || 0, MAX_QUANTITY));
     const sellPrice = clampMoney(price, 0);
     const floor = min_price == null || min_price === '' ? sellPrice : Math.min(clampMoney(min_price, sellPrice), sellPrice);
+    const parsedThreshold =
+      low_stock_threshold !== undefined && low_stock_threshold !== null && low_stock_threshold !== ''
+        ? Math.max(0, Math.min(Number(low_stock_threshold) || 0, MAX_QUANTITY))
+        : 5;
 
     await client.query('BEGIN');
 
@@ -336,14 +401,33 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
       }
     }
 
-    // Tenant isolation: verify category belongs to this store
+    // Tenant isolation: verify category belongs to this store.
+    // Fallback: if category_id was an offline negative ID or missing while category_name
+    // was supplied (e.g. offline product synced with a locally-created category),
+    // resolve or create the category by name so the product never loses its category.
     let verifiedCategoryId = null;
-    if (category_id) {
+    if (category_id && Number(category_id) > 0) {
       const catCheck = await client.query('SELECT id FROM categories WHERE id = $1 AND store_id = $2', [
         Number(category_id),
         req.user.store_id,
       ]);
       if (catCheck.rows[0]) verifiedCategoryId = catCheck.rows[0].id;
+    }
+    const fallbackCatName = cleanText(req.body?.category_name);
+    if (!verifiedCategoryId && fallbackCatName) {
+      const existingCat = await client.query(
+        'SELECT id FROM categories WHERE store_id = $1 AND lower(name) = lower($2) LIMIT 1',
+        [req.user.store_id, fallbackCatName.slice(0, 60)]
+      );
+      if (existingCat.rows[0]) {
+        verifiedCategoryId = existingCat.rows[0].id;
+      } else {
+        const createdCat = await client.query(
+          'INSERT INTO categories (store_id, name) VALUES ($1, $2) RETURNING id',
+          [req.user.store_id, fallbackCatName.slice(0, 60)]
+        );
+        verifiedCategoryId = createdCat.rows[0]?.id ?? null;
+      }
     }
 
     const { rows } = await client.query(
@@ -364,7 +448,7 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
         clampMoney(cost, 0),
         openingStock,
         cleanText(unit) || 'pcs',
-        low_stock_threshold ?? 5,
+        parsedThreshold,
         cleanText(supplier) || null,
         cleanText(image_url) || null,
       ]
@@ -392,6 +476,9 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
         );
         if (existing.rows[0]) return res.status(200).json(existing.rows[0]);
       }
+      if (err.constraint && !String(err.constraint).includes('sku')) {
+        return res.status(409).json({ error: 'A duplicate product record already exists' });
+      }
       return res.status(409).json({ error: 'That SKU is already used by another product' });
     }
     console.error('Create product error:', err);
@@ -402,14 +489,14 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
 });
 
 // PATCH /api/products/:id/image — sellers and managers add/edit product image
-router.patch('/:id/image', requireAuth, async (req, res) => {
+router.patch('/:id/image', requireAuth, requireUserSession, async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) return res.status(400).json({ error: 'Invalid product ID' });
   const { image_url } = req.body;
   if (!isSafeImageUrl(image_url)) {
     return res.status(400).json({ error: 'Invalid product image format or size' });
   }
-  const isSeller = req.user.role === 'seller';
+  const canOverwriteImage = isManagerRole(req.user);
 
   const { rows: current } = await pool.query(
     'SELECT id, image_url FROM products WHERE id = $1 AND store_id = $2',
@@ -417,7 +504,7 @@ router.patch('/:id/image', requireAuth, async (req, res) => {
   );
   if (!current[0]) return res.status(404).json({ error: 'Product not found' });
 
-  if (isSeller) {
+  if (!canOverwriteImage) {
     if (current[0].image_url) {
       return res.status(403).json({ error: 'Only admins can change or delete an existing product image.' });
     }
@@ -430,7 +517,7 @@ router.patch('/:id/image', requireAuth, async (req, res) => {
     `UPDATE products SET image_url = $1, updated_at = now() WHERE id = $2 AND store_id = $3 RETURNING *`,
     [image_url || null, id, req.user.store_id]
   );
-  res.json(rows[0]);
+  res.json(canOverwriteImage ? rows[0] : stripWholesaleCost(rows[0]));
 });
 
 // PUT /api/products/:id — Manager and Admin full catalog editing
@@ -468,12 +555,27 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
     
     let newCatId = currentProd.category_id;
     if (category_id !== undefined) {
-      if (category_id) {
+      if (category_id && Number(category_id) > 0) {
         const catCheck = await client.query('SELECT id FROM categories WHERE id = $1 AND store_id = $2', [
           Number(category_id),
           req.user.store_id,
         ]);
         newCatId = catCheck.rows[0] ? catCheck.rows[0].id : null;
+      } else if (category_id && Number(category_id) < 0 && cleanText(req.body?.category_name)) {
+        const fallbackCatName = cleanText(req.body.category_name).slice(0, 60);
+        const existingCat = await client.query(
+          'SELECT id FROM categories WHERE store_id = $1 AND lower(name) = lower($2) LIMIT 1',
+          [req.user.store_id, fallbackCatName]
+        );
+        if (existingCat.rows[0]) {
+          newCatId = existingCat.rows[0].id;
+        } else {
+          const createdCat = await client.query(
+            'INSERT INTO categories (store_id, name) VALUES ($1, $2) RETURNING id',
+            [req.user.store_id, fallbackCatName]
+          );
+          newCatId = createdCat.rows[0]?.id ?? null;
+        }
       } else {
         newCatId = null;
       }
@@ -531,7 +633,12 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
 
     let product = rows[0];
     if (stock_quantity !== undefined && stock_quantity !== '' && stock_quantity !== null) {
-      const targetStock = Math.max(0, Number(stock_quantity) || 0);
+      const parsedStock = Number(stock_quantity);
+      if (!Number.isFinite(parsedStock) || parsedStock < 0 || parsedStock > MAX_QUANTITY) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'Invalid stock quantity' });
+      }
+      const targetStock = Math.round(parsedStock * 100) / 100;
       const delta = targetStock - Number(currentProd.stock_quantity);
       if (delta !== 0) {
         product = await applyStockMovement(client, {
@@ -574,8 +681,11 @@ router.post('/:id/restock', requireAuth, requireManager, async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) return res.status(400).json({ error: 'Invalid product ID' });
   const { quantity, note } = req.body;
-  const qty = Math.abs(Number(quantity) || 0);
-  if (!qty) return res.status(400).json({ error: 'Quantity required' });
+  const rawQty = Number(quantity);
+  if (!Number.isFinite(rawQty) || rawQty <= 0 || rawQty > MAX_QUANTITY) {
+    return res.status(400).json({ error: 'Restock quantity must be a positive number' });
+  }
+  const qty = Math.round(rawQty * 100) / 100;
 
   const client = await pool.connect();
   try {

@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { X, Upload, Download, FileSpreadsheet, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../lib/api';
-import { saveOfflineProduct } from '../lib/offlineData';
+import { getOfflineProducts, saveOfflineProduct } from '../lib/offlineData';
 import { downloadCsv } from '../lib/offlinePredictions';
 import { useToast } from './ui/Toast';
 import { useT } from '../lib/i18n';
@@ -200,9 +200,52 @@ export function ProductCsvModal({
         toast.success(t('csv.importSuccess', { created: res.created, updated: res.updated, skipped: res.skipped }));
       } catch (err) {
         if (!shouldFallBackOffline(err)) throw err;
+        const existingLocal = await getOfflineProducts({ includeInactive: true });
+        const bySku = new Map<string, (typeof existingLocal)[number]>();
+        const byBarcode = new Map<string, (typeof existingLocal)[number]>();
+        const byName = new Map<string, (typeof existingLocal)[number]>();
+        for (const p of existingLocal) {
+          if (p.sku) bySku.set(p.sku.trim().toLowerCase(), p);
+          if (p.barcode) byBarcode.set(p.barcode.trim().toLowerCase(), p);
+          byName.set(p.name.trim().toLowerCase(), p);
+        }
+
         let created = 0;
+        let updated = 0;
+        let skipped = 0;
         for (const r of rows) {
-          await saveOfflineProduct({
+          const match =
+            (r.sku && bySku.get(r.sku.trim().toLowerCase())) ||
+            (r.barcode && byBarcode.get(r.barcode.trim().toLowerCase())) ||
+            byName.get(r.name.trim().toLowerCase()) ||
+            null;
+
+          if (match) {
+            if (onDuplicate === 'skip') {
+              skipped++;
+              continue;
+            }
+            const upd = await saveOfflineProduct({
+              id: match.id,
+              local_id: match.local_id,
+              name: r.name,
+              category_name: r.category || match.category_name || null,
+              price: r.price,
+              min_price: r.price,
+              cost: r.cost,
+              unit: r.unit || match.unit || 'pcs',
+              barcode: r.barcode || match.barcode || null,
+              sku: r.sku || match.sku || null,
+              low_stock_threshold: r.low_stock_threshold || match.low_stock_threshold || 5,
+              supplier: r.supplier || match.supplier || null,
+              active: true,
+            });
+            byName.set(upd.name.trim().toLowerCase(), upd);
+            updated++;
+            continue;
+          }
+
+          const saved = await saveOfflineProduct({
             name: r.name,
             category_name: r.category || null,
             price: r.price,
@@ -215,9 +258,12 @@ export function ProductCsvModal({
             low_stock_threshold: r.low_stock_threshold || 5,
             supplier: r.supplier || null,
           });
+          if (saved.sku) bySku.set(saved.sku.trim().toLowerCase(), saved);
+          if (saved.barcode) byBarcode.set(saved.barcode.trim().toLowerCase(), saved);
+          byName.set(saved.name.trim().toLowerCase(), saved);
           created++;
         }
-        toast.success(t('csv.importSuccess', { created, updated: 0, skipped: 0 }));
+        toast.success(t('csv.importSuccess', { created, updated, skipped }));
       }
       onImported();
       onClose();

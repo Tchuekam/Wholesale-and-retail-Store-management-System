@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { X, Plus, Minus, Trash2, Save, Loader2, PackagePlus, AlertCircle } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, shouldFallBackOffline } from '../lib/api';
+import { getOfflineProducts, saveOfflineProforma, getOfflineProformaDetail } from '../lib/offlineData';
+import { useAuth } from '../lib/auth';
 import { formatMoney, paymentLabel } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { useToast } from './ui/Toast';
@@ -64,9 +66,11 @@ export function ReceiptEditorModal({
 }) {
   const t = useT();
   const toast = useToast();
+  const { user } = useAuth();
 
   const [catalog, setCatalog] = useState<CatalogOption[]>([]);
-  const [selectedProdId, setSelectedProdId] = useState('');
+  const [catalogQuery, setCatalogQuery] = useState('');
+  const [catalogOpen, setCatalogOpen] = useState(false);
   const [lines, setLines] = useState<EditableLine[]>(() =>
     (initial.items || []).map((it, idx) => ({
       uid: `line-${idx}-${Date.now()}`,
@@ -99,9 +103,16 @@ export function ReceiptEditorModal({
 
   useEffect(() => {
     api
-      .get<CatalogOption[]>('/products', { timeout: 6000, noRetry: true })
+      .get<CatalogOption[]>('/products', { timeout: 4000, noRetry: true })
       .then((res) => setCatalog(Array.isArray(res) ? res : []))
-      .catch(() => setCatalog([]));
+      .catch(async () => {
+        try {
+          const local = await getOfflineProducts();
+          setCatalog(local as any);
+        } catch {
+          setCatalog([]);
+        }
+      });
   }, []);
 
   const previousTotal = useMemo(() => {
@@ -119,8 +130,20 @@ export function ReceiptEditorModal({
   const discount = Math.min(Math.max(0, Number(discountInput) || 0), subtotal);
   const total = Math.max(0, Math.round((subtotal - discount) * 100) / 100);
 
+  const filteredCatalog = useMemo(() => {
+    const q = catalogQuery.trim().toLowerCase();
+    const out: CatalogOption[] = [];
+    for (const p of catalog) {
+      if (q && !p.name.toLowerCase().includes(q)) continue;
+      out.push(p);
+      if (out.length >= 50) break;
+    }
+    return out;
+  }, [catalog, catalogQuery]);
+
   function addCatalogProduct(prodIdStr: string) {
-    setSelectedProdId('');
+    setCatalogQuery('');
+    setCatalogOpen(false);
     const prod = catalog.find((p) => String(p.id) === prodIdStr);
     if (!prod) return;
     setLines((prev) => {
@@ -205,32 +228,59 @@ export function ReceiptEditorModal({
         );
         toast.success(t('sales.savedSuccess'));
       } else if (isNew || !initial.id) {
-        updated = await api.post(
-          '/proformas',
-          {
-            items: validLines,
-            discount,
-            customer_name: customerName.trim() || null,
-            customer_phone: customerPhone.trim() || null,
-            valid_until: validUntil ? `${validUntil}T23:59:59.000Z` : undefined,
-            note: note.trim() || null,
-          },
-          { timeout: 15_000, noRetry: true }
-        );
+        const proformaPayload = {
+          items: validLines.map((l) => ({
+            ...l,
+            subtotal: Math.round(l.quantity * l.unit_price * 100) / 100,
+          })),
+          discount,
+          customer_name: customerName.trim() || null,
+          customer_phone: customerPhone.trim() || null,
+          valid_until: validUntil ? `${validUntil}T23:59:59.000Z` : undefined,
+          note: note.trim() || null,
+        };
+        try {
+          updated = await api.post('/proformas', proformaPayload, { timeout: 8_000, noRetry: true });
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          const saved = await saveOfflineProforma({
+            ...proformaPayload,
+            seller_id: user?.id ?? 0,
+            seller_name: user?.name || 'Staff',
+          });
+          updated = (await getOfflineProformaDetail(saved.id)) || saved;
+        }
         toast.success(t('proforma.savedSuccess'));
       } else {
-        updated = await api.put(
-          `/proformas/${initial.id}`,
-          {
-            items: validLines,
-            discount,
-            customer_name: customerName.trim() || null,
-            customer_phone: customerPhone.trim() || null,
-            valid_until: validUntil ? `${validUntil}T23:59:59.000Z` : undefined,
-            note: note.trim() || null,
-          },
-          { timeout: 15_000, noRetry: true }
-        );
+        const proformaPayload = {
+          items: validLines.map((l) => ({
+            ...l,
+            subtotal: Math.round(l.quantity * l.unit_price * 100) / 100,
+          })),
+          discount,
+          customer_name: customerName.trim() || null,
+          customer_phone: customerPhone.trim() || null,
+          valid_until: validUntil ? `${validUntil}T23:59:59.000Z` : undefined,
+          note: note.trim() || null,
+        };
+        if (initial.id < 0) {
+          const saved = await saveOfflineProforma({
+            id: initial.id,
+            ...proformaPayload,
+          });
+          updated = (await getOfflineProformaDetail(saved.id)) || saved;
+        } else {
+          try {
+            updated = await api.put(`/proformas/${initial.id}`, proformaPayload, { timeout: 8_000, noRetry: true });
+          } catch (err) {
+            if (!shouldFallBackOffline(err)) throw err;
+            const saved = await saveOfflineProforma({
+              id: initial.id,
+              ...proformaPayload,
+            });
+            updated = (await getOfflineProformaDetail(saved.id)) || saved;
+          }
+        }
         toast.success(t('proforma.savedSuccess'));
       }
       onSaved(updated);
@@ -337,21 +387,44 @@ export function ReceiptEditorModal({
               </button>
             </div>
             {catalog.length > 0 && (
-              <div className="flex items-center gap-2">
-                <PackagePlus size={15} className="text-stone-400 shrink-0" />
-                <select
-                  value={selectedProdId}
-                  onChange={(e) => addCatalogProduct(e.target.value)}
-                  aria-label={t('sales.addCatalogItem')}
-                  className="input !py-2 text-xs flex-1"
-                >
-                  <option value="">{t('sales.pickProduct')}</option>
-                  {catalog.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} — {formatMoney(p.price)} ({p.stock_quantity ?? 0} {p.unit || 'pcs'})
-                    </option>
-                  ))}
-                </select>
+              <div className="relative">
+                <div className="flex items-center gap-2">
+                  <PackagePlus size={15} className="text-stone-400 shrink-0" />
+                  <input
+                    type="text"
+                    value={catalogQuery}
+                    onFocus={() => setCatalogOpen(true)}
+                    onBlur={() => setTimeout(() => setCatalogOpen(false), 150)}
+                    onChange={(e) => {
+                      setCatalogQuery(e.target.value);
+                      setCatalogOpen(true);
+                    }}
+                    placeholder={t('sales.pickProduct')}
+                    aria-label={t('sales.addCatalogItem')}
+                    className="input !py-2 text-xs flex-1"
+                    autoComplete="off"
+                  />
+                </div>
+                {catalogOpen && filteredCatalog.length > 0 && (
+                  <div className="absolute left-6 right-0 mt-1 max-h-48 overflow-y-auto rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 shadow-lg z-20 divide-y divide-stone-100 dark:divide-stone-800">
+                    {filteredCatalog.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          addCatalogProduct(String(p.id));
+                        }}
+                        className="w-full text-left px-3 py-2 text-xs hover:bg-royal-50 dark:hover:bg-stone-800 flex items-center justify-between gap-2"
+                      >
+                        <span className="font-medium truncate">{p.name}</span>
+                        <span className="text-stone-500 shrink-0 tabular-nums">
+                          {formatMoney(p.price)} · {p.stock_quantity ?? 0} {p.unit || 'pcs'}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

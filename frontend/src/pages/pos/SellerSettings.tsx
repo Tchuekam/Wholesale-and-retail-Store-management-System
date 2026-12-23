@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { User, KeyRound, Loader2, Save, Image as ImageIcon, CheckCircle2, Lock, LogOut, type LucideIcon } from 'lucide-react';
-import { api, setToken } from '../../lib/api';
+import { api, setToken, shouldFallBackOffline } from '../../lib/api';
 import { readSession, writeSession } from '../../lib/session';
 import { rememberCredential } from '../../lib/offlineAuth';
+import { saveOfflineProductImage } from '../../lib/offlineData';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/ui/Toast';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
@@ -45,10 +46,18 @@ export default function SellerSettings() {
     setAvatarUrl(newUrl);
     setSavingAvatar(true);
     try {
-      await api.post('/auth/avatar', { avatar_url: newUrl });
+      await api.post('/auth/avatar', { avatar_url: newUrl }, { timeout: 4000 });
       await refreshStore();
       toast.success(t('sellerSettings.photoSaved'));
     } catch (err: any) {
+      if (shouldFallBackOffline(err) && user) {
+        const currentSession = readSession();
+        if (currentSession) {
+          writeSession({ ...currentSession, user: { ...currentSession.user, avatar_url: newUrl } });
+        }
+        toast.success(t('sellerSettings.photoSaved'));
+        return;
+      }
       setAvatarUrl(previousAvatar);
       toast.error(err.message || t('sellerSettings.photoFailed'));
     } finally {
@@ -89,23 +98,8 @@ export default function SellerSettings() {
       setNewPassword('');
       setRepeatPassword('');
     } catch (err: any) {
-      const unreachable = err?.name === 'ApiError' && (err?.offline || !err?.status);
-      if (unreachable && user?.email) {
-        try {
-          const token = localStorage.getItem('auth_token') || `offline_jwt_${btoa(JSON.stringify({ id: user.id, role: user.role, email: user.email, offline: true }))}`;
-          const updatedUser = { ...user, has_password: true };
-          await rememberCredential(user.email, newPassword, token, updatedUser, false);
-          const currentSession = readSession();
-          if (currentSession) {
-            writeSession({ ...currentSession, user: updatedUser });
-          }
-          toast.success(t('settings.passwordChanged'));
-          setCurrentPassword('');
-          setNewPassword('');
-          setRepeatPassword('');
-          return;
-        } catch {}
-      }
+      // Never mutate credentials locally offline — doing so would skip current-password
+      // verification and create split-brain credentials that diverge from the Store Hub.
       toast.error(err.message || t('sellerSettings.passwordFailed'));
     } finally {
       setChangingPassword(false);
@@ -116,9 +110,18 @@ export default function SellerSettings() {
     if (!dataUrl) return;
     setUploadingProductId(product.id);
     try {
-      // Persist to server first so a 403/400/offline failure never leaves Dexie out of sync
-      await api.patch(`/products/${product.id}/image`, { image_url: dataUrl });
-      await db.products.update(product.id, { image_url: dataUrl });
+      if (product.id < 0) {
+        await saveOfflineProductImage(product.id, dataUrl);
+      } else {
+        try {
+          // Persist to server first so a 403/400 failure never leaves Dexie out of sync
+          await api.patch(`/products/${product.id}/image`, { image_url: dataUrl }, { timeout: 5000 });
+          await db.products.update(product.id, { image_url: dataUrl });
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await saveOfflineProductImage(product.id, dataUrl);
+        }
+      }
       toast.success(t('sellerSettings.productPhotoAdded', { name: product.name }));
     } catch (err: any) {
       toast.error(err.message || t('sellerSettings.productPhotoFailed'));

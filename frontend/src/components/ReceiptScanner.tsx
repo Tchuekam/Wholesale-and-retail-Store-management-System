@@ -24,8 +24,16 @@ import {
   Building2,
   ArrowRight,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, shouldFallBackOffline } from '../lib/api';
 import { runSync } from '../lib/sync';
+import {
+  getOfflineProducts,
+  getOfflineCategories,
+  saveOfflineProduct,
+  adjustOfflineStock,
+  recordOfflineExpense,
+  saveOfflineDue,
+} from '../lib/offlineData';
 import { captureFrameAsJpeg, cropThumbnail, type VisualCatalogProduct, type VisualCategory } from '../lib/visualCounter';
 import { useToast } from './ui/Toast';
 import { useI18n, useT } from '../lib/i18n';
@@ -106,6 +114,8 @@ export function ReceiptScanner({ embedded = false, onClose, onCommitted }: Recei
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
+  const cameraReqIdRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [products, setProducts] = useState<VisualCatalogProduct[]>([]);
@@ -126,9 +136,13 @@ export function ReceiptScanner({ embedded = false, onClose, onCommitted }: Recei
 
   useEffect(() => {
     Promise.all([
-      api.get<VisualCatalogProduct[]>('/products', { timeout: 6000 }).catch(() => []),
-      api.get<VisualCategory[]>('/products/categories/all', { timeout: 6000 }).catch(() => []),
-      api.get<{ cloud_ai_ready: boolean }>('/vision/capabilities', { timeout: 5000 }).catch(() => ({ cloud_ai_ready: false })),
+      api
+        .get<VisualCatalogProduct[]>('/products', { timeout: 5000 })
+        .catch(() => getOfflineProducts().then((rows) => rows as any)),
+      api
+        .get<VisualCategory[]>('/products/categories/all', { timeout: 5000 })
+        .catch(() => getOfflineCategories()),
+      api.get<{ cloud_ai_ready: boolean }>('/vision/capabilities', { timeout: 4000 }).catch(() => ({ cloud_ai_ready: false })),
     ]).then(([p, c, cap]) => {
       setProducts(Array.isArray(p) ? p : []);
       setCategories(Array.isArray(c) ? c : []);
@@ -136,7 +150,16 @@ export function ReceiptScanner({ embedded = false, onClose, onCommitted }: Recei
     });
   }, []);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cameraReqIdRef.current += 1;
+    };
+  }, []);
+
   const stopCamera = useCallback(() => {
+    cameraReqIdRef.current += 1;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((tr) => tr.stop());
       streamRef.current = null;
@@ -147,6 +170,7 @@ export function ReceiptScanner({ embedded = false, onClose, onCommitted }: Recei
 
   const startCamera = useCallback(async () => {
     stopCamera();
+    const reqId = ++cameraReqIdRef.current;
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraState('unavailable');
       return;
@@ -161,6 +185,10 @@ export function ReceiptScanner({ embedded = false, onClose, onCommitted }: Recei
         },
         audio: false,
       });
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
       const caps = (track?.getCapabilities?.() as any) || {};
@@ -169,8 +197,14 @@ export function ReceiptScanner({ embedded = false, onClose, onCommitted }: Recei
         videoRef.current.srcObject = stream;
         await videoRef.current.play().catch(() => {});
       }
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        if (streamRef.current === stream) streamRef.current = null;
+        return;
+      }
       setCameraState('live');
     } catch (err: any) {
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current) return;
       setCameraState(err?.name === 'NotAllowedError' ? 'denied' : 'unavailable');
     }
   }, [facingMode, stopCamera]);
@@ -483,35 +517,114 @@ export function ReceiptScanner({ embedded = false, onClose, onCommitted }: Recei
 
     setCommitting(true);
     try {
-      const res = await api.post<any>(
-        '/vision/receipt/commit',
-        {
-          document_type: draft.document_type,
-          vendor_name: draft.vendor_name.trim() || 'Supplier',
-          vendor_phone: draft.vendor_phone.trim() || null,
-          vendor_address: draft.vendor_address.trim() || null,
-          matched_supplier_id: draft.matched_supplier_id,
-          matched_customer_id: draft.matched_customer_id,
-          receipt_number: draft.receipt_number.trim() || null,
-          receipt_date: draft.receipt_date || todayIso(),
-          due_date: draft.due_date || null,
-          currency: draft.currency || 'XAF',
-          subtotal: draft.subtotal,
-          tax: draft.tax,
-          discount: draft.discount,
-          total_amount: draft.total_amount,
-          amount_paid: draft.amount_paid,
-          balance_due: draft.balance_due,
-          payment_status: draft.payment_status,
-          payment_method: draft.payment_method,
-          cost_strategy: draft.cost_strategy,
-          record_stock_as_expense: draft.record_stock_as_expense,
-          note: draft.note.trim() || null,
-          image_thumbnail: draft.image_thumbnail,
-          lines: draft.lines,
-        },
-        { timeout: 18000 }
-      );
+      let res: any;
+      try {
+        res = await api.post<any>(
+          '/vision/receipt/commit',
+          {
+            document_type: draft.document_type,
+            vendor_name: draft.vendor_name.trim() || 'Supplier',
+            vendor_phone: draft.vendor_phone.trim() || null,
+            vendor_address: draft.vendor_address.trim() || null,
+            matched_supplier_id: draft.matched_supplier_id,
+            matched_customer_id: draft.matched_customer_id,
+            receipt_number: draft.receipt_number.trim() || null,
+            receipt_date: draft.receipt_date || todayIso(),
+            due_date: draft.due_date || null,
+            currency: draft.currency || 'XAF',
+            subtotal: draft.subtotal,
+            tax: draft.tax,
+            discount: draft.discount,
+            total_amount: draft.total_amount,
+            amount_paid: draft.amount_paid,
+            balance_due: draft.balance_due,
+            payment_status: draft.payment_status,
+            payment_method: draft.payment_method,
+            cost_strategy: draft.cost_strategy,
+            record_stock_as_expense: draft.record_stock_as_expense,
+            note: draft.note.trim() || null,
+            image_thumbnail: draft.image_thumbnail,
+            lines: draft.lines,
+          },
+          { timeout: 12000 }
+        );
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
+        // Offline receipt commit: apply stock restocks, new products, expenses, and dues locally into Dexie + outbox
+        let productsRestocked = 0;
+        let productsCreated = 0;
+        let expensesLogged = 0;
+        let dueCreated = false;
+
+        for (const l of draft.lines || []) {
+          const qty = Math.max(0, Number(l.quantity) || 0);
+          if (l.route_to === 'stock' && draft.document_type !== 'customer_credit') {
+            if (l.matched_product_id && qty > 0) {
+              await adjustOfflineStock(
+                l.matched_product_id,
+                qty,
+                `Receipt ${draft.receipt_number || draft.vendor_name || ''}`.trim(),
+                'restock'
+              );
+              productsRestocked++;
+            } else if (!l.matched_product_id && l.create_if_new && (l.product_name || l.raw_description)?.trim()) {
+              await saveOfflineProduct({
+                name: (l.product_name || l.raw_description).trim(),
+                price: Number(l.suggested_retail_price || l.unit_cost || 0),
+                cost: Number(l.unit_cost || 0),
+                stock_quantity: qty,
+                unit: l.unit || 'pcs',
+                category_id: l.category_id ?? null,
+                category_name: l.category_name || null,
+                supplier: draft.vendor_name.trim() || null,
+              });
+              productsCreated++;
+            }
+          } else if (l.route_to === 'expense' && Number(l.line_total) > 0) {
+            await recordOfflineExpense({
+              category: l.category_name || 'General',
+              amount: Number(l.line_total),
+              description: `${draft.vendor_name || 'Receipt'}: ${l.product_name || l.raw_description || ''}`.trim(),
+            });
+            expensesLogged++;
+          }
+        }
+
+        if (draft.document_type === 'operational_expense' && expensesLogged === 0 && draft.total_amount > 0) {
+          await recordOfflineExpense({
+            category: 'General',
+            amount: draft.total_amount,
+            description: `${draft.vendor_name || 'Receipt'} ${draft.receipt_number || ''}`.trim(),
+          });
+          expensesLogged++;
+        }
+
+        if (draft.balance_due > 0 && draft.payment_status !== 'paid') {
+          await saveOfflineDue({
+            due_type: draft.document_type === 'customer_credit' ? 'receivable' : 'payable',
+            party_name: draft.vendor_name.trim() || 'Supplier',
+            party_phone: draft.vendor_phone.trim() || null,
+            reference: draft.receipt_number.trim() || null,
+            total_amount: draft.total_amount,
+            amount_paid: draft.amount_paid,
+            due_date: draft.due_date || null,
+            note: draft.note.trim() || 'Auto-logged from scanned receipt',
+            payment_method: draft.payment_method,
+          });
+          dueCreated = true;
+        }
+
+        res = {
+          ok: true,
+          offline: true,
+          summary: {
+            products_restocked: productsRestocked,
+            products_created: productsCreated,
+            expenses_logged: expensesLogged,
+            due_created: dueCreated,
+          },
+        };
+      }
 
       setCommitResult(res);
       setPhase('success');

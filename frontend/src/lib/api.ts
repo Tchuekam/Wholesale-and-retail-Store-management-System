@@ -22,6 +22,15 @@ export function hasRealAuthToken(): boolean {
   return Boolean(token && !isOfflineToken(token));
 }
 
+export function isOfflineSession(): boolean {
+  try {
+    const token = localStorage.getItem('auth_token');
+    return isOfflineToken(token) && !getDeviceToken();
+  } catch {
+    return false;
+  }
+}
+
 function getToken(): string | null {
   const userToken = localStorage.getItem('auth_token');
   if (userToken && !isOfflineToken(userToken)) return userToken;
@@ -112,12 +121,14 @@ interface RequestOptions extends RequestInit {
 function isCredentialCheckFailure(path: string, errorMessage?: string): boolean {
   const clean = path.split('?')[0].replace(/\/+$/, '');
   if (clean === '/auth/login' || clean === '/auth/pin-login') return true;
-  if (clean === '/auth/password') {
+  if (clean === '/auth/password' || clean === '/auth/pin' || clean === '/auth/google/link') {
     const msg = String(errorMessage || '').toLowerCase();
     const isSessionRejection =
       msg.includes('token') ||
       msg.includes('session') ||
+      msg.includes('account is no longer active') ||
       msg.includes('account disabled') ||
+      msg.includes('device has been revoked') ||
       msg.includes('device revoked');
     return !isSessionRejection;
   }
@@ -256,7 +267,12 @@ export const api = {
  */
 export function shouldFallBackOffline(err: unknown): boolean {
   if (!(err instanceof ApiError)) return false;
-  return err.offline || err.status === 404 || err.status === 405 || err.status === 501;
+  if (err.offline || err.status === 404 || err.status === 405 || err.status === 501) return true;
+  // When running in a local offline session (synthetic offline_jwt_* token with
+  // no paired device token), a reachable hub rejecting unauthenticated requests
+  // with 401 must route cleanly to the device's local Dexie data.
+  if (err.status === 401 && isOfflineSession()) return true;
+  return false;
 }
 
 /**

@@ -1,9 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ShoppingCart, Truck, PackageX, Plus, Check, Loader2, RefreshCw,
-  ChevronRight, X, PackageCheck, Building2, Camera,
+  ChevronRight, X, PackageCheck, Building2, Camera, WifiOff,
 } from 'lucide-react';
-import { api } from '../../lib/api';
+import { api, shouldFallBackOffline } from '../../lib/api';
+import {
+  getOfflinePurchasingSuggestions,
+  getOfflineSuppliers,
+  saveOfflineSupplier,
+  cacheOnlineSuppliers,
+} from '../../lib/offlineData';
 import { formatMoney, formatNumber, formatDate } from '../../lib/format';
 import { PageHeader, EmptyState } from '../../components/ui/Surface';
 import { SkeletonList } from '../../components/ui/Skeleton';
@@ -114,6 +120,7 @@ export default function Purchasing() {
   const [suppliers, setSuppliers] = useState<Supplier[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
   const [busy, setBusy] = useState(false);
   const [openOrder, setOpenOrder] = useState<OrderDetail | null>(null);
   const [receiptScanOpen, setReceiptScanOpen] = useState(false);
@@ -126,14 +133,30 @@ export default function Purchasing() {
     setLoadError(null);
     try {
       const [s, o, sup] = await Promise.all([
-        api.get<Suggestions>('/purchasing/suggestions'),
-        api.get<Order[]>('/purchasing/orders'),
-        api.get<Supplier[]>('/purchasing/suppliers'),
+        api.get<Suggestions>('/purchasing/suggestions', { timeout: 5000 }),
+        api.get<Order[]>('/purchasing/orders', { timeout: 5000 }),
+        api.get<Supplier[]>('/purchasing/suppliers', { timeout: 5000 }),
       ]);
+      const supList = Array.isArray(sup) ? sup : [];
+      await cacheOnlineSuppliers(supList).catch(() => {});
       setSuggestions(s || null);
       setOrders(Array.isArray(o) ? o : []);
-      setSuppliers(Array.isArray(sup) ? sup : []);
+      setSuppliers(supList);
+      setOffline(false);
     } catch (err: any) {
+      if (shouldFallBackOffline(err)) {
+        try {
+          const [localSugg, localSups] = await Promise.all([
+            getOfflinePurchasingSuggestions(),
+            getOfflineSuppliers(),
+          ]);
+          setSuggestions(localSugg as any);
+          setOrders([]);
+          setSuppliers(localSups as any);
+          setOffline(true);
+          return;
+        } catch {}
+      }
       setLoadError(err?.message || t('purchasing.loadFailed'));
       toast.error(err?.message || t('purchasing.loadFailed'));
     } finally {
@@ -197,6 +220,15 @@ export default function Purchasing() {
       />
 
       {/* Tabs */}
+      {offline && (
+        <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
+          <WifiOff size={14} className="shrink-0 text-amber-600" />
+          <span className="flex-1">{t('dash.offlineNotice')}</span>
+          <button onClick={load} className="shrink-0 font-bold underline">
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
       <div className="flex gap-1 border-b border-black/5 overflow-x-auto scrollbar-none -mx-3 px-3 sm:mx-0 sm:px-0">
         {(
           [
@@ -405,7 +437,12 @@ function SupplierTab({ suppliers, onChanged }: { suppliers: Supplier[] | null; o
     if (!form.name.trim()) return;
     setBusy(true);
     try {
-      await api.post('/purchasing/suppliers', form);
+      try {
+        await api.post('/purchasing/suppliers', form, { timeout: 5000 });
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
+        await saveOfflineSupplier(form);
+      }
       toast.success(t('purchasing.supplierAdded'));
       setForm({ name: '', phone: '', lead_time_days: 3 });
       setAdding(false);

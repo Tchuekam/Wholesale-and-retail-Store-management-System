@@ -16,9 +16,10 @@
 const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
-const { requireAuth, requireManager } = require('../middleware/auth');
+const { requireAuth, requireUserSession, requireManager } = require('../middleware/auth');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const { applyStockMovement } = require('../lib/stock');
+const { linkCustomer } = require('./sync');
 const { wrapRouter, parsePositiveInt } = require('../middleware/asyncHandler');
 
 const router = express.Router();
@@ -65,8 +66,10 @@ function sanitizeItems(rawItems) {
   const out = [];
   for (const raw of rawItems.slice(0, 200)) {
     const name = cleanStr(raw?.product_name, 200);
-    const qty = Math.min(Math.abs(Number(raw?.quantity) || 0), MAX_QUANTITY);
-    if (!name || qty <= 0) continue;
+    const rawQty = Number(raw?.quantity);
+    if (!name || !Number.isFinite(rawQty) || rawQty <= 0) continue;
+    const qty = Math.round(Math.min(rawQty, MAX_QUANTITY) * 100) / 100;
+    if (qty <= 0) continue;
     const unitPrice = clampMoney(raw?.unit_price, 0);
     const subtotal = clampMoney(Math.round(unitPrice * qty * 100) / 100, 0);
     const pid = Number.isInteger(Number(raw?.product_id)) && Number(raw?.product_id) > 0 ? Number(raw.product_id) : null;
@@ -74,7 +77,7 @@ function sanitizeItems(rawItems) {
       product_id: pid,
       product_name: name,
       category_name: cleanStr(raw?.category_name, 100),
-      quantity: Math.round(qty * 100) / 100,
+      quantity: qty,
       unit_price: unitPrice,
       subtotal,
     });
@@ -95,7 +98,7 @@ async function resolveValidProductIds(client, storeId, items) {
 }
 
 // GET /api/proformas?status=open|converted|cancelled|all&q=&limit=&offset=
-router.get('/', requireAuth, async (req, res) => {
+router.get('/', requireAuth, requireUserSession, async (req, res) => {
   const storeId = req.user.store_id;
   const status = String(req.query.status || 'all').toLowerCase();
   const q = cleanStr(String(req.query.q || ''), 80);
@@ -158,7 +161,7 @@ router.get('/', requireAuth, async (req, res) => {
 });
 
 // GET /api/proformas/:id
-router.get('/:id', requireAuth, async (req, res) => {
+router.get('/:id', requireAuth, requireUserSession, async (req, res) => {
   const proformaId = parsePositiveInt(req.params.id);
   if (!proformaId) return res.status(400).json({ error: 'Invalid proforma ID' });
 
@@ -185,7 +188,7 @@ router.get('/:id', requireAuth, async (req, res) => {
 });
 
 // POST /api/proformas — Save a new proforma quote
-router.post('/', requireAuth, proformaWriteLimiter, async (req, res) => {
+router.post('/', requireAuth, requireUserSession, proformaWriteLimiter, async (req, res) => {
   const storeId = req.user.store_id;
   const userId = req.user.id;
   const body = req.body || {};
@@ -276,7 +279,7 @@ router.post('/', requireAuth, proformaWriteLimiter, async (req, res) => {
 });
 
 // PUT /api/proformas/:id — Edit an existing saved proforma
-router.put('/:id', requireAuth, proformaWriteLimiter, async (req, res) => {
+router.put('/:id', requireAuth, requireUserSession, proformaWriteLimiter, async (req, res) => {
   const proformaId = parsePositiveInt(req.params.id);
   if (!proformaId) return res.status(400).json({ error: 'Invalid proforma ID' });
 
@@ -400,12 +403,13 @@ router.put('/:id', requireAuth, proformaWriteLimiter, async (req, res) => {
 });
 
 // POST /api/proformas/:id/convert — Convert open proforma into a completed sale + receipt
-router.post('/:id/convert', requireAuth, proformaWriteLimiter, async (req, res) => {
+router.post('/:id/convert', requireAuth, requireUserSession, proformaWriteLimiter, async (req, res) => {
   const proformaId = parsePositiveInt(req.params.id);
   if (!proformaId) return res.status(400).json({ error: 'Invalid proforma ID' });
 
   const storeId = req.user.store_id;
   const userId = req.user.id;
+  const isManagerOrAdmin = req.user.role === 'admin' || req.user.role === 'manager';
   const body = req.body || {};
   const paymentMethod = VALID_PAYMENT_METHODS.includes(body.payment_method) ? body.payment_method : 'cash';
   const paymentReference = cleanStr(body.payment_reference, 120);
@@ -423,6 +427,10 @@ router.post('/:id/convert', requireAuth, proformaWriteLimiter, async (req, res) 
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Proforma not found' });
     }
+    if (!isManagerOrAdmin && Number(proforma.seller_id) !== Number(userId)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'You can only convert your own proformas' });
+    }
     if (proforma.status === 'converted') {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Proforma has already been converted to a sale' });
@@ -430,6 +438,10 @@ router.post('/:id/convert', requireAuth, proformaWriteLimiter, async (req, res) 
     if (proforma.status === 'cancelled') {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Cancelled proformas cannot be converted' });
+    }
+    if (proforma.valid_until && new Date(proforma.valid_until).getTime() < Date.now() && !isManagerOrAdmin) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'This proforma quote has expired. Ask a manager to convert or extend it.' });
     }
 
     const itemsRes = await client.query(
@@ -443,23 +455,39 @@ router.post('/:id/convert', requireAuth, proformaWriteLimiter, async (req, res) 
     }
 
     const prodMap = await resolveValidProductIds(client, storeId, itemsRes.rows);
-    const total = Number(proforma.total);
-    const amountPaid = body.amount_paid !== undefined ? clampMoney(body.amount_paid, total) : total;
+    const subtotal = clampMoney(proforma.subtotal, 0);
+    const discount = Math.min(clampMoney(proforma.discount, 0), subtotal);
+    const total = clampMoney(Math.max(0, subtotal - discount), 0);
+    const amountPaid =
+      body.amount_paid === undefined || body.amount_paid === null || body.amount_paid === ''
+        ? total
+        : clampMoney(body.amount_paid, total);
+
+    const maxAllowedDiscountPct = isManagerOrAdmin ? 100 : Number(req.user.max_discount_percent ?? 0);
+    const maxAuthorizedDiscount = Math.round(((subtotal * maxAllowedDiscountPct) / 100) * 100) / 100;
+    const discountOverLimit = discount > maxAuthorizedDiscount + 0.005;
+    if (discountOverLimit && !isManagerOrAdmin) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        error: `This proforma's discount exceeds your maximum allowed limit (${maxAllowedDiscountPct}%). Ask a manager to convert it.`,
+      });
+    }
+
     const receiptNumber = `PRO-SALE-${proforma.id}-${Date.now().toString(36).toUpperCase().slice(-4)}`;
 
     const saleIns = await client.query(
       `INSERT INTO sales
          (local_id, store_id, seller_id, subtotal, discount, total, payment_method,
           amount_paid, payment_reference, payment_verified, status, receipt_number,
-          customer_name, customer_phone, synced_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true,'completed',$10,$11,$12,now())
+          customer_name, customer_phone, discount_over_limit, synced_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true,'completed',$10,$11,$12,$13,now())
        RETURNING *`,
       [
         crypto.randomUUID(),
         storeId,
         userId,
-        proforma.subtotal,
-        proforma.discount,
+        subtotal,
+        discount,
         total,
         paymentMethod,
         amountPaid,
@@ -467,11 +495,17 @@ router.post('/:id/convert', requireAuth, proformaWriteLimiter, async (req, res) 
         receiptNumber,
         proforma.customer_name,
         proforma.customer_phone,
+        discountOverLimit,
       ]
     );
     const sale = saleIns.rows[0];
 
-    for (const item of itemsRes.rows) {
+    // Sort lines by product_id before acquiring stock row locks to prevent deadlocks
+    const sortedItems = [...itemsRes.rows].sort(
+      (a, b) => (Number(a.product_id) || 0) - (Number(b.product_id) || 0)
+    );
+
+    for (const item of sortedItems) {
       const prod = item.product_id ? prodMap.get(Number(item.product_id)) : null;
       const qty = Number(item.quantity);
       const unitPrice = Number(item.unit_price);
@@ -479,7 +513,7 @@ router.post('/:id/convert', requireAuth, proformaWriteLimiter, async (req, res) 
       const belowFloor = floor != null && unitPrice < floor - 0.001;
       const costPrice = prod?.cost != null ? Number(prod.cost) : 0;
 
-      if (prod) {
+      if (prod && qty > 0) {
         await applyStockMovement(client, {
           productId: prod.id,
           storeId,
@@ -511,6 +545,21 @@ router.post('/:id/convert', requireAuth, proformaWriteLimiter, async (req, res) 
       );
     }
 
+    // Link customer profile & award loyalty points identically to POS sales
+    const storeRow = await client.query(
+      'SELECT loyalty_enabled, loyalty_points_per_currency FROM stores WHERE id = $1',
+      [storeId]
+    );
+    await linkCustomer(client, {
+      storeId,
+      saleId: sale.id,
+      name: proforma.customer_name,
+      phone: proforma.customer_phone,
+      total,
+      store: storeRow.rows[0] || null,
+      saleCreatedAt: sale.created_at,
+    });
+
     await client.query(
       `UPDATE proformas SET status = 'converted', converted_sale_id = $1, updated_at = now(), edited_by = $2
        WHERE id = $3`,
@@ -532,15 +581,67 @@ router.post('/:id/convert', requireAuth, proformaWriteLimiter, async (req, res) 
   }
 });
 
-// DELETE /api/proformas/:id — Remove a proforma (manager/admin)
+// POST /api/proformas/:id/mark-converted — Idempotently mark a proforma converted after an offline sale syncs
+router.post('/:id/mark-converted', requireAuth, requireUserSession, proformaWriteLimiter, async (req, res) => {
+  const proformaId = parsePositiveInt(req.params.id);
+  if (!proformaId) return res.status(400).json({ error: 'Invalid proforma ID' });
+
+  const storeId = req.user.store_id;
+  const userId = req.user.id;
+  const isManagerOrAdmin = req.user.role === 'admin' || req.user.role === 'manager';
+  const saleLocalId = cleanStr(req.body?.sale_local_id, 128);
+
+  const curRes = await pool.query(
+    'SELECT * FROM proformas WHERE id = $1 AND store_id = $2',
+    [proformaId, storeId]
+  );
+  const proforma = curRes.rows[0];
+  if (!proforma) return res.status(404).json({ error: 'Proforma not found' });
+  if (!isManagerOrAdmin && Number(proforma.seller_id) !== Number(userId)) {
+    return res.status(403).json({ error: 'You can only update your own proformas' });
+  }
+
+  let saleId = proforma.converted_sale_id || null;
+  if (!saleId && saleLocalId) {
+    const saleRes = await pool.query(
+      'SELECT id FROM sales WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+      [storeId, saleLocalId]
+    );
+    saleId = saleRes.rows[0]?.id ?? null;
+  }
+
+  const upd = await pool.query(
+    `UPDATE proformas
+     SET status = 'converted',
+         converted_sale_id = COALESCE($1, converted_sale_id),
+         updated_at = now(),
+         edited_by = $2
+     WHERE id = $3 AND store_id = $4
+     RETURNING *`,
+    [saleId, userId, proformaId, storeId]
+  );
+  res.json({ ok: true, proforma: upd.rows[0] });
+});
+
+// DELETE /api/proformas/:id — Remove an unconverted proforma (manager/admin)
 router.delete('/:id', requireAuth, requireManager, async (req, res) => {
   const proformaId = parsePositiveInt(req.params.id);
   if (!proformaId) return res.status(400).json({ error: 'Invalid proforma ID' });
-  const r = await pool.query(
-    `DELETE FROM proformas WHERE id = $1 AND store_id = $2 RETURNING id, proforma_number`,
+  const existing = await pool.query(
+    `SELECT id, proforma_number, status FROM proformas WHERE id = $1 AND store_id = $2`,
     [proformaId, req.user.store_id]
   );
-  if (!r.rows[0]) return res.status(404).json({ error: 'Proforma not found' });
+  if (!existing.rows[0]) return res.status(404).json({ error: 'Proforma not found' });
+  if (existing.rows[0].status === 'converted') {
+    return res.status(409).json({ error: 'Converted proformas cannot be deleted because they are linked to a completed sale.' });
+  }
+  await pool.query(`DELETE FROM proformas WHERE id = $1 AND store_id = $2`, [proformaId, req.user.store_id]);
+  pool
+    .query(
+      `INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, 'proforma_deleted', $3)`,
+      [req.user.store_id, req.user.id, JSON.stringify({ proforma_id: proformaId, proforma_number: existing.rows[0].proforma_number })]
+    )
+    .catch(() => {});
   res.json({ ok: true, deleted_id: proformaId });
 });
 

@@ -63,13 +63,36 @@ function isPrivateIp(ip) {
 }
 
 function isBlockedHostname(hostname) {
-  const h = String(hostname || '').toLowerCase().trim();
+  const h = String(hostname || '').toLowerCase().trim().replace(/^\[|\]$/g, '');
   if (!h) return true;
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.home.arpa')) {
     return true;
   }
   if (net.isIP(h)) return isPrivateIp(h);
   return false;
+}
+
+async function readBoundedText(res, maxBytes = 256 * 1024) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    return (await res.text()).slice(0, maxBytes);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let total = 0;
+  let out = '';
+  try {
+    while (total < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = value.byteLength + total > maxBytes ? value.subarray(0, maxBytes - total) : value;
+      total += chunk.byteLength;
+      out += decoder.decode(chunk, { stream: true });
+    }
+    out += decoder.decode();
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return out;
 }
 
 async function assertPublicHttpsUrl(rawUrl) {
@@ -284,7 +307,11 @@ async function fetchWebPage(rawUrl) {
           signal: AbortSignal.timeout(10_000),
         });
         if (!res2.ok) return { ok: false, error: `HTTP ${res2.status}` };
-        const raw2 = (await res2.text()).slice(0, 250_000);
+        const ct2 = String(res2.headers.get('content-type') || '').toLowerCase();
+        if (!/(text\/|json|xml|html)/.test(ct2)) {
+          return { ok: false, error: `Unsupported content type: ${ct2 || 'binary'}` };
+        }
+        const raw2 = await readBoundedText(res2, 250_000);
         const titleMatch2 = raw2.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
         return {
           ok: true,
@@ -299,7 +326,7 @@ async function fetchWebPage(rawUrl) {
     if (!/(text\/|json|xml|html)/.test(ct)) {
       return { ok: false, error: `Unsupported content type: ${ct || 'binary'}` };
     }
-    const raw = (await res.text()).slice(0, 250_000);
+    const raw = await readBoundedText(res, 250_000);
     const titleMatch = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     return {
       ok: true,

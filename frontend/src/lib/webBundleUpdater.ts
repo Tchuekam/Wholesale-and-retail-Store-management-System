@@ -70,7 +70,8 @@ export async function checkForWebBundleUpdate(): Promise<WebBundleManifest | nul
 
   try {
     const channel = getReleaseChannel();
-    const manifestUrl = `${WEB_BUNDLE_BASE}/${channel}/web-bundle-manifest.json?t=${Date.now()}`;
+    const channelPath = channel === 'production' ? '' : `/${channel}`;
+    const manifestUrl = `${WEB_BUNDLE_BASE}${channelPath}/web-bundle-manifest.json?t=${Date.now()}`;
 
     const res = await fetch(manifestUrl, {
       signal: AbortSignal.timeout(10000),
@@ -138,11 +139,14 @@ export async function applyWebBundleUpdate(
       throw new Error('Capacitor Filesystem plugin is not available');
     }
 
-    // Convert ArrayBuffer to base64
+    // Convert ArrayBuffer to base64 in 32 KB chunks to avoid O(n^2) string concatenation on mobile WebView
     const uint8 = new Uint8Array(buffer);
-    let binary = '';
-    for (let i = 0; i < uint8.byteLength; i++) binary += String.fromCharCode(uint8[i]);
-    const base64 = btoa(binary);
+    const chunks: string[] = [];
+    const CHUNK = 0x8000;
+    for (let i = 0; i < uint8.byteLength; i += CHUNK) {
+      chunks.push(String.fromCharCode(...uint8.subarray(i, Math.min(i + CHUNK, uint8.byteLength))));
+    }
+    const base64 = btoa(chunks.join(''));
 
     // Write zip to temp location
     const zipPath = 'magida_bundle_update.zip';

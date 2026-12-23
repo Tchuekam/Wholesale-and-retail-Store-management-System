@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../lib/api';
 import { db } from '../db/dexie';
-import { queueOutboxAction } from '../lib/offlineData';
+import { recordOfflineExpense, deleteOfflineExpense, cacheOnlineExpenses } from '../lib/offlineData';
 import { formatMoney, formatDateTime, localIsoDate, paymentLabel } from '../lib/format';
 import { useAuth } from '../lib/auth';
 import { useToast } from './ui/Toast';
@@ -77,13 +77,61 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
     setLoading(true);
     try {
       const [dash, exp] = await Promise.all([
-        api.get<DashboardZData>('/reports/dashboard', { timeout: 6000 }),
+        api.get<DashboardZData>('/reports/dashboard', { timeout: 5000 }),
         api.get<{ expenses: ExpenseRow[]; total_amount: number }>(`/expenses?from=${todayIso}&to=${todayIso}&limit=100`, {
-          timeout: 6000,
+          timeout: 5000,
         }),
       ]);
-      setTodayData(dash);
-      setExpenses(Array.isArray(exp?.expenses) ? exp.expenses : []);
+      const serverExp = Array.isArray(exp?.expenses) ? exp.expenses : [];
+      await cacheOnlineExpenses(serverExp).catch(() => {});
+      const [localNegExp, unsyncedSales] = await Promise.all([
+        db.expenses.filter((e) => e.id < 0).toArray().catch(() => []),
+        db.salesQueue.where('status').anyOf(['pending', 'error']).toArray().catch(() => []),
+      ]);
+      const localNegToday = localNegExp.filter((e) => localIsoDate(new Date(e.created_at)) === todayIso);
+      const unsyncedToday = unsyncedSales.filter((s) => localIsoDate(new Date(s.created_at)) === todayIso);
+
+      // Merge today's unsynced local till sales into the server Z-Report snapshot
+      // so cash-in-drawer reconciliation never undercounts queued transactions.
+      let mergedDash = dash;
+      if (unsyncedToday.length > 0 && dash) {
+        const payMap = new Map<string, { sales_count: number; revenue: number }>();
+        for (const row of dash.payment_methods_today || []) {
+          payMap.set(row.payment_method, {
+            sales_count: Number(row.sales_count) || 0,
+            revenue: Number(row.revenue) || 0,
+          });
+        }
+        let extraRev = 0;
+        let extraDisc = 0;
+        let extraUnits = 0;
+        for (const s of unsyncedToday) {
+          const amt = Number(s.total) || 0;
+          extraRev += amt;
+          extraDisc += Number(s.discount) || 0;
+          extraUnits += (s.items || []).reduce((acc, it) => acc + (Number(it.quantity) || 0), 0);
+          const pm = s.payment_method || 'cash';
+          const cur = payMap.get(pm) || { sales_count: 0, revenue: 0 };
+          cur.sales_count += 1;
+          cur.revenue += amt;
+          payMap.set(pm, cur);
+        }
+        mergedDash = {
+          ...dash,
+          today_revenue: (Number(dash.today_revenue) || 0) + extraRev,
+          today_sales_count: (Number(dash.today_sales_count) || 0) + unsyncedToday.length,
+          today_discount: (Number(dash.today_discount) || 0) + extraDisc,
+          today_units_sold: (Number(dash.today_units_sold) || 0) + extraUnits,
+          payment_methods_today: [...payMap.entries()].map(([pm, v]) => ({
+            payment_method: pm,
+            sales_count: String(v.sales_count),
+            revenue: String(v.revenue),
+          })),
+        };
+      }
+
+      setTodayData(mergedDash);
+      setExpenses([...localNegToday, ...serverExp]);
     } catch {
       // Offline fallback from Dexie
       const [localExp, localSales] = await Promise.all([
@@ -161,11 +209,23 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
     };
     try {
       try {
-        await api.post('/expenses', payload, { timeout: 6000 });
+        const created = await api.post<any>('/expenses', payload, { timeout: 5000 });
+        if (created?.id) {
+          await db.expenses
+            .put({
+              id: Number(created.id),
+              local_id: created.local_id || localId,
+              category: created.category || category,
+              amount: Number(created.amount ?? numAmt),
+              description: created.description ?? payload.description,
+              seller_id: Number(created.seller_id ?? user?.id ?? 0),
+              created_at: created.created_at || payload.created_at,
+            })
+            .catch(() => {});
+        }
       } catch (err) {
         if (!shouldFallBackOffline(err)) throw err;
-        await db.expenses.add({
-          id: -Date.now(),
+        await recordOfflineExpense({
           local_id: localId,
           category,
           amount: numAmt,
@@ -173,7 +233,6 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
           seller_id: user?.id || 0,
           created_at: payload.created_at,
         });
-        await queueOutboxAction('expense', 'create', payload);
       }
       setAmount('');
       setDescription('');
@@ -190,9 +249,15 @@ export function ZReportExpenses({ onExpensesChanged }: { onExpensesChanged?: () 
   async function handleDeleteExpense(exp: ExpenseRow) {
     try {
       if (typeof exp.id === 'number' && exp.id > 0) {
-        await api.del(`/expenses/${exp.id}`, { timeout: 5000 });
+        try {
+          await api.del(`/expenses/${exp.id}`, { timeout: 5000 });
+          await db.expenses.delete(exp.id).catch(() => {});
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await deleteOfflineExpense(exp);
+        }
       } else {
-        await db.expenses.where('local_id').equals(String(exp.local_id || '')).delete();
+        await deleteOfflineExpense(exp);
       }
       toast.success(t('zreport.expenseDeleted'));
       await load();

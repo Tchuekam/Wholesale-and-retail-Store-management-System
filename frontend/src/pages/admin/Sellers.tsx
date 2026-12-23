@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, X, Power, KeyRound, Loader2, Users, Percent, ShieldCheck, Copy, Check, Activity, ChevronRight } from 'lucide-react';
-import { api } from '../../lib/api';
+import { Plus, X, Power, KeyRound, Loader2, Users, Percent, ShieldCheck, Copy, Check, Activity, ChevronRight, WifiOff } from 'lucide-react';
+import { api, shouldFallBackOffline } from '../../lib/api';
+import { db } from '../../db/dexie';
+import { getCachedStaffList } from '../../lib/offlineAuth';
+import { getOfflineSalesList, getOfflineSaleDetail } from '../../lib/offlineData';
 import { formatMoney, formatDate, formatDateTime, paymentLabel } from '../../lib/format';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { useToast } from '../../components/ui/Toast';
@@ -47,6 +50,7 @@ export default function Sellers() {
   const [staff, setStaff] = useState<Staff[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Staff | null>(null);
   const [resetting, setResetting] = useState<Staff | null>(null);
@@ -59,9 +63,48 @@ export default function Sellers() {
     if (!quiet) setLoading(true);
     setError(null);
     try {
-      const data = await api.get<Staff[]>('/auth/sellers');
+      const data = await api.get<Staff[]>('/auth/sellers', { timeout: 4000 });
       setStaff(Array.isArray(data) ? data : []);
+      setOffline(false);
     } catch (err: any) {
+      if (shouldFallBackOffline(err)) {
+        try {
+          const cached = getCachedStaffList().filter((u) => u.role === 'seller' || u.role === 'manager');
+          const cutoff30 = Date.now() - 30 * 86400000;
+          const allSales = await db.salesQueue.toArray();
+          const statsBySeller = new Map<number, { count: number; rev: number; lastAt: string | null }>();
+          for (const s of allSales) {
+            const ts = new Date(s.created_at).getTime();
+            const cur = statsBySeller.get(s.seller_id) || { count: 0, rev: 0, lastAt: null };
+            if (ts >= cutoff30) {
+              cur.count += 1;
+              cur.rev += Number(s.total) || 0;
+            }
+            if (!cur.lastAt || s.created_at > cur.lastAt) cur.lastAt = s.created_at;
+            statsBySeller.set(s.seller_id, cur);
+          }
+          setStaff(
+            cached.map((u) => {
+              const st = statsBySeller.get(u.id);
+              return {
+                id: u.id,
+                name: u.name,
+                email: u.email,
+                role: u.role === 'manager' ? 'manager' : 'seller',
+                active: true,
+                created_at: new Date().toISOString(),
+                max_discount_percent: String(u.max_discount_percent ?? 0),
+                last_login_at: null,
+                sales_count_30d: String(st?.count ?? 0),
+                revenue_30d: String(st?.rev ?? 0),
+                last_sale_at: st?.lastAt ?? null,
+              };
+            })
+          );
+          setOffline(true);
+          return;
+        } catch {}
+      }
       if (!quiet) setError(err?.message || t('staff.loadFailed'));
     } finally {
       if (!quiet) setLoading(false);
@@ -114,6 +157,16 @@ export default function Sellers() {
           <Plus size={16} /> {t('staff.add')}
         </button>
       </div>
+
+      {offline && (
+        <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
+          <WifiOff size={14} className="shrink-0 text-amber-600" />
+          <span className="flex-1">{t('dash.offlineNotice')}</span>
+          <button onClick={() => load()} className="shrink-0 font-bold underline">
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
 
       {error && (
         <div role="alert" className="text-sm text-danger bg-danger/10 rounded-xl px-3 py-2.5 flex items-center justify-between gap-3">
@@ -767,10 +820,20 @@ function SellerActivityModal({
     async (quiet = false) => {
       if (!quiet) setLoading(true);
       try {
-        const res = await api.get<{ sales: SellerSaleItem[] }>(`/reports/sales/list?seller_id=${seller.id}&limit=50`);
+        const res = await api.get<{ sales: SellerSaleItem[] }>(`/reports/sales/list?seller_id=${seller.id}&limit=50`, {
+          timeout: 4000,
+        });
         setSales(Array.isArray(res?.sales) ? res.sales : []);
         setSalesError(null);
       } catch (err: any) {
+        if (shouldFallBackOffline(err)) {
+          try {
+            const local = await getOfflineSalesList({ sellerId: String(seller.id), limit: 50, offset: 0 });
+            setSales(local.sales as any);
+            setSalesError(null);
+            return;
+          } catch {}
+        }
         if (!quiet) setSalesError(err?.message || t('staff.salesLoadFailed'));
       } finally {
         setLoading(false);
@@ -792,7 +855,19 @@ function SellerActivityModal({
     if (loadingReceipt) return;
     setLoadingReceipt(true);
     try {
-      const detail = await api.get<any>(`/reports/sales/${saleId}`);
+      const matchedRow: any = sales.find((s) => s.id === saleId);
+      let detail: any;
+      if (saleId <= 0 && matchedRow?.local_id) {
+        detail = await getOfflineSaleDetail(matchedRow.local_id);
+      } else {
+        try {
+          detail = await api.get<any>(`/reports/sales/${saleId}`, { timeout: 4000 });
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          detail = await getOfflineSaleDetail(matchedRow?.local_id || saleId);
+        }
+      }
+      if (!detail) throw new Error(t('staff.receiptLoadFailed'));
       setSelectedReceipt({
         receipt_number: detail.receipt_number || `#${detail.id}`,
         created_at: detail.created_at,
@@ -811,7 +886,7 @@ function SellerActivityModal({
         payment_method: detail.payment_method,
         amount_paid: Number(detail.amount_paid ?? detail.total),
         change: Math.max(0, Number(detail.amount_paid ?? detail.total) - Number(detail.total)),
-        synced: true,
+        synced: detail.status === 'completed',
       });
     } catch (err: any) {
       toast.error(err?.message || t('staff.receiptLoadFailed'));

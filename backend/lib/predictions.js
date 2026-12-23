@@ -209,13 +209,16 @@ function computeBusinessPredictions(input, options = {}) {
   const historyDays = grid.length;
   const activeSalesDays = grid.filter((d) => d.sales_count > 0 || d.revenue > 0).length;
 
-  const revSeries = grid.map((d) => d.revenue);
-  const orderSeries = grid.map((d) => d.sales_count);
-  const expSeries = grid.map((d) => d.expenses);
+  // Exclude today's incomplete partial day from trend/seasonality fitting when
+  // sufficient closed historical days exist so morning visits don't skew forecasts down.
+  const fitGrid = grid.length >= 4 && grid[grid.length - 1]?.date === todayIso ? grid.slice(0, -1) : grid;
+  const revSeries = fitGrid.map((d) => d.revenue);
+  const orderSeries = fitGrid.map((d) => d.sales_count);
+  const expSeries = fitGrid.map((d) => d.expenses);
 
   const revModel = fitWeightedTrend(revSeries);
   const orderModel = fitWeightedTrend(orderSeries);
-  const dowFactors = computeDowSeasonality(grid);
+  const dowFactors = computeDowSeasonality(fitGrid);
 
   // Gross margin ratio from historical totals (fallback to catalog average margin if no sales yet)
   const histRevenue = grid.reduce((s, d) => s + d.revenue, 0);
@@ -239,7 +242,8 @@ function computeBusinessPredictions(input, options = {}) {
     if (sumPrice > 0) catalogMarginRatio = clamp(sumMargin / sumPrice, 0.05, 0.85);
   }
 
-  const grossMarginRatio = histRevenue > 0 ? clamp(histGrossProfit / histRevenue, 0.02, 0.95) : catalogMarginRatio;
+  // Preserve genuine negative/zero margins rather than clamping up to +2%.
+  const grossMarginRatio = histRevenue > 0 ? clamp(histGrossProfit / histRevenue, -0.5, 0.95) : catalogMarginRatio;
 
   // Daily expense burn rate (weighted average over last 30d vs full history)
   const recent30 = grid.slice(-30);

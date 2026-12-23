@@ -1,5 +1,7 @@
 const path = require('path');
-require('dotenv').config({ path: path.join(__dirname, '.env') });
+if (process.env.NODE_ENV !== 'test') {
+  require('dotenv').config({ path: path.join(__dirname, '.env') });
+}
 const fs = require('fs');
 const express = require('express');
 const cors = require('cors');
@@ -35,6 +37,7 @@ const { getCommitSha, getAppVersion, getVersionCode, BUILD_TIME } = require('./l
 
 const app = express();
 app.disable('x-powered-by');
+let isShuttingDown = false;
 
 // Which reverse proxy may report the client's address (see lib/trustProxy.js)
 app.set('trust proxy', resolveTrustProxy());
@@ -50,8 +53,11 @@ app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
-  if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+  if (req.secure) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  if (isShuttingDown) {
+    res.setHeader('Connection', 'close');
   }
   if (req.path.startsWith('/api/') && !req.path.startsWith('/api/downloads/')) {
     res.setHeader('Cache-Control', 'no-store, max-age=0');
@@ -120,6 +126,15 @@ app.use('/api/backup/import', express.json({ limit: process.env.BACKUP_IMPORT_LI
 app.use(express.json({ limit: '20mb' }));
 
 app.get('/api/health', async (req, res) => {
+  if (isShuttingDown) {
+    return res.status(503).json({
+      ok: false,
+      shutting_down: true,
+      time: new Date().toISOString(),
+      version: getAppVersion(),
+      commit: getCommitSha(),
+    });
+  }
   let dbStatus = 'disconnected';
   let latencyMs = 0;
   try {
@@ -346,12 +361,22 @@ async function startServer() {
   });
 
   const shutdown = (signal) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
     console.log(`[server] Received ${signal}, shutting down gracefully...`);
     stopHubDiscovery();
     httpServer.close(() => {
       pool.end().catch(() => {}).finally(() => process.exit(0));
     });
-    setTimeout(() => process.exit(1), 10_000).unref();
+    if (typeof httpServer.closeIdleConnections === 'function') {
+      httpServer.closeIdleConnections();
+    }
+    setTimeout(() => {
+      if (typeof httpServer.closeAllConnections === 'function') {
+        httpServer.closeAllConnections();
+      }
+      pool.end().catch(() => {}).finally(() => process.exit(1));
+    }, 10_000).unref();
   };
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   process.once('SIGINT', () => shutdown('SIGINT'));

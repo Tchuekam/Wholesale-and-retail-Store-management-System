@@ -4,7 +4,9 @@ import type { Translate } from './i18n';
 import { printElement } from './print';
 
 export interface ReceiptLine {
+  product_id?: number | null;
   product_name: string;
+  category_name?: string | null;
   quantity: number;
   unit_price: number;
   subtotal: number;

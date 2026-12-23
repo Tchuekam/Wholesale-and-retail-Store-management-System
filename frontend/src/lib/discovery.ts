@@ -84,10 +84,13 @@ export async function probeHub(rawUrl: string, timeoutMs = 1200): Promise<Discov
 
 /**
  * Scan candidate IP addresses on the local subnet to locate Magida Hubs.
+ * When `quickOnly` is true (background auto-heal), probes priority candidates
+ * and common gateway/host IPs on the saved subnet only instead of sweeping 11 subnets.
  */
-export async function discoverLocalHubs(): Promise<DiscoveredHub[]> {
+export async function discoverLocalHubs(opts?: { quickOnly?: boolean }): Promise<DiscoveredHub[]> {
   if (isScanning) return [];
   isScanning = true;
+  const quickOnly = Boolean(opts?.quickOnly);
 
   const candidates: string[] = [];
   const current = getSavedServerUrl();
@@ -108,96 +111,101 @@ export async function discoverLocalHubs(): Promise<DiscoveredHub[]> {
 
   // If we have a past IP, sweep that subnet first
   const knownSubnets = new Set<string>();
-  if (current) {
-    const match = current.match(/https?:\/\/(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}/);
-    if (match) knownSubnets.add(match[1]);
+  const savedSubnetMatch = current?.match(/https?:\/\/(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}/);
+  if (savedSubnetMatch) knownSubnets.add(savedSubnetMatch[1]);
+
+  if (!quickOnly || knownSubnets.size === 0) {
+    // Standard local hotspot, Wi-Fi, and fiber router subnets
+    knownSubnets.add('192.168.1');   // Common router default
+    knownSubnets.add('192.168.0');   // Common router default
+    if (!quickOnly) {
+      knownSubnets.add('192.168.8');   // Huawei / ZTE 4G routers & mobile modems
+      knownSubnets.add('192.168.100'); // Orange / MTN / Fiber ONTs
+      knownSubnets.add('192.168.137'); // Windows Mobile Hotspot
+      knownSubnets.add('192.168.43');  // Android Hotspot
+      knownSubnets.add('172.20.10');   // iOS Hotspot
+      knownSubnets.add('192.168.2');
+      knownSubnets.add('192.168.4');
+      knownSubnets.add('10.0.0');
+      knownSubnets.add('10.0.1');
+    }
   }
-  // Standard local hotspot, Wi-Fi, and fiber router subnets
-  knownSubnets.add('192.168.1');   // Common router default
-  knownSubnets.add('192.168.0');   // Common router default
-  knownSubnets.add('192.168.8');   // Huawei / ZTE 4G routers & mobile modems
-  knownSubnets.add('192.168.100'); // Orange / MTN / Fiber ONTs
-  knownSubnets.add('192.168.137'); // Windows Mobile Hotspot
-  knownSubnets.add('192.168.43');  // Android Hotspot
-  knownSubnets.add('172.20.10');   // iOS Hotspot
-  knownSubnets.add('192.168.2');
-  knownSubnets.add('192.168.4');
-  knownSubnets.add('10.0.0');
-  knownSubnets.add('10.0.1');
 
   const foundMap = new Map<string, DiscoveredHub>();
 
-  // 1. Check priority candidates first
-  const priorityResults = await Promise.all(candidates.map((c) => probeHub(c, 1000)));
-  for (const res of priorityResults) {
-    if (res && !foundMap.has(res.url)) {
-      foundMap.set(res.url, res);
-    }
-  }
-
-  // If already found on current/local, or running on an HTTPS web origin where
-  // raw http://192.168.x.x requests are blocked as Mixed Content, stop cleanly.
-  if (foundMap.size > 0 || isHttpsBrowser) {
-    isScanning = false;
-    return Array.from(foundMap.values());
-  }
-
-  // 2. Fast check common gateway/server host numbers across all subnets first (.1, .50, .100, .101, .150, .200)
-  const commonHostIps: string[] = [];
-  for (const subnet of knownSubnets) {
-    for (const hostNum of [1, 2, 50, 100, 101, 105, 110, 150, 200, 254]) {
-      commonHostIps.push(`http://${subnet}.${hostNum}:4000`);
-    }
-  }
-  const fastResults = await Promise.all(commonHostIps.map((u) => probeHub(u, 750)));
-  for (const res of fastResults) {
-    if (res && !foundMap.has(res.url)) {
-      foundMap.set(res.url, res);
-    }
-  }
-  if (foundMap.size > 0) {
-    isScanning = false;
-    return Array.from(foundMap.values());
-  }
-
-  // 3. Parallel sweep across likely subnets in batches
-  for (const subnet of knownSubnets) {
-    const batchSize = 25;
-    for (let start = 1; start <= 254; start += batchSize) {
-      const urls: string[] = [];
-      for (let i = start; i < start + batchSize && i <= 254; i++) {
-        urls.push(`http://${subnet}.${i}:4000`);
+  try {
+    // 1. Check priority candidates first
+    const priorityResults = await Promise.all(candidates.map((c) => probeHub(c, 1000)));
+    for (const res of priorityResults) {
+      if (res && !foundMap.has(res.url)) {
+        foundMap.set(res.url, res);
       }
+    }
 
-      const results = await Promise.all(urls.map((u) => probeHub(u, 600)));
-      for (const res of results) {
-        if (res && !foundMap.has(res.url)) {
-          foundMap.set(res.url, res);
+    // If already found on current/local, or running on an HTTPS web origin where
+    // raw http://192.168.x.x requests are blocked as Mixed Content, stop cleanly.
+    if (foundMap.size > 0 || isHttpsBrowser) {
+      return Array.from(foundMap.values());
+    }
+
+    // 2. Fast check common gateway/server host numbers across target subnets (.1, .50, .100, .101, .150, .200)
+    const commonHostIps: string[] = [];
+    for (const subnet of knownSubnets) {
+      for (const hostNum of [1, 2, 50, 100, 101, 105, 110, 150, 200, 254]) {
+        commonHostIps.push(`http://${subnet}.${hostNum}:4000`);
+      }
+    }
+    const fastResults = await Promise.all(commonHostIps.map((u) => probeHub(u, 750)));
+    for (const res of fastResults) {
+      if (res && !foundMap.has(res.url)) {
+        foundMap.set(res.url, res);
+      }
+    }
+    if (foundMap.size > 0 || quickOnly) {
+      return Array.from(foundMap.values());
+    }
+
+    // 3. Parallel sweep across likely subnets in batches (manual discovery only)
+    for (const subnet of knownSubnets) {
+      const batchSize = 25;
+      for (let start = 1; start <= 254; start += batchSize) {
+        const urls: string[] = [];
+        for (let i = start; i < start + batchSize && i <= 254; i++) {
+          urls.push(`http://${subnet}.${i}:4000`);
         }
-      }
 
-      // If we found a store, stop sweeping
+        const results = await Promise.all(urls.map((u) => probeHub(u, 600)));
+        for (const res of results) {
+          if (res && !foundMap.has(res.url)) {
+            foundMap.set(res.url, res);
+          }
+        }
+
+        // If we found a store, stop sweeping
+        if (foundMap.size > 0) break;
+      }
       if (foundMap.size > 0) break;
     }
-    if (foundMap.size > 0) break;
-  }
 
-  isScanning = false;
-  return Array.from(foundMap.values());
+    return Array.from(foundMap.values());
+  } finally {
+    isScanning = false;
+  }
 }
 
 /**
  * Automatically recover from DHCP / IP changes.
- * Scans the local network, finds the store hub, and seamlessly updates the address.
+ * Scans the local network, finds the paired store's hub, and updates the address.
+ * Never silently switches a paired device to a different store's hub.
  */
-export async function autoHealConnection(): Promise<boolean> {
+export async function autoHealConnection(opts?: { quickOnly?: boolean }): Promise<boolean> {
   const paired = getPairedStore();
-  const hubs = await discoverLocalHubs();
+  const hubs = await discoverLocalHubs(opts);
 
   if (hubs.length === 0) return false;
 
-  // Find matching store or take first available
-  const match = paired ? hubs.find((h) => h.store_id === paired.id) || hubs[0] : hubs[0];
+  // Paired devices must ONLY auto-heal to a hub matching their paired store_id
+  const match = paired ? hubs.find((h) => Number(h.store_id) === Number(paired.id)) : hubs[0];
   if (match) {
     setServerUrl(match.url);
     console.log(`[AutoHeal] Seamlessly reconnected to Magida Hub at ${match.url}`);

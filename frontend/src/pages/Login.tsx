@@ -148,6 +148,13 @@ export default function Login() {
    * Managers and owners still authenticate, by PIN or password depending on what
    * their account actually has.
    */
+  // Fallback when a store has explicitly disabled open seller entry (requires PIN)
+  const openSellerPinFallback = (member: OfflineUser, message: string) => {
+    setPinIdentity(member.id);
+    setMode('pin_entry');
+    setError(message);
+  };
+
   const handleStaffPick = async (member: OfflineUser) => {
     setSelectedStaff(member);
     setPinIdentity(member.id);
@@ -159,7 +166,11 @@ export default function Login() {
         await signInAsSeller(member);
         navigate('/pos', { replace: true });
       } catch (err: any) {
-        setError(err instanceof ApiError ? err.message : t('auth.sellerEntryFailed'));
+        if (err instanceof ApiError && err.status === 403 && /pin/i.test(err.message || '')) {
+          openSellerPinFallback(member, err.message);
+        } else {
+          setError(err instanceof ApiError ? err.message : t('auth.sellerEntryFailed'));
+        }
       } finally {
         setLoading(false);
       }

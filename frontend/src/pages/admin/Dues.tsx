@@ -18,8 +18,18 @@ import {
   Boxes,
   ChevronDown,
   ChevronUp,
+  WifiOff,
 } from 'lucide-react';
-import { api } from '../../lib/api';
+import { api, shouldFallBackOffline } from '../../lib/api';
+import { db } from '../../db/dexie';
+import {
+  getOfflineDues,
+  saveOfflineDue,
+  recordOfflineDuePayment,
+  deleteOfflineDue,
+  getOfflineDuePayments,
+  cacheOnlineDues,
+} from '../../lib/offlineData';
 import { formatMoney, formatDate, localIsoDate, paymentLabel } from '../../lib/format';
 import { PageHeader, EmptyState } from '../../components/ui/Surface';
 import { SkeletonList } from '../../components/ui/Skeleton';
@@ -141,6 +151,7 @@ export default function Dues() {
   const [summary, setSummary] = useState<DuesSummary>(EMPTY_SUMMARY);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
 
   const [receipts, setReceipts] = useState<ScannedReceiptRow[]>([]);
   const [receiptsLoading, setReceiptsLoading] = useState(true);
@@ -170,12 +181,31 @@ export default function Dues() {
       if (tab === 'payable' || tab === 'receivable') qs.set('type', tab);
       qs.set('status', statusFilter);
       if (searchTerm) qs.set('q', searchTerm);
-      const res = await api.get<{ dues: DueRow[]; summary: DuesSummary }>(`/dues?${qs.toString()}`, { timeout: 8000 });
+      const res = await api.get<{ dues: DueRow[]; summary: DuesSummary }>(`/dues?${qs.toString()}`, { timeout: 5000 });
       if (seq !== requestSeq.current) return; // a newer search has been sent since
-      setDues(Array.isArray(res?.dues) ? res.dues : []);
+      const serverDues = Array.isArray(res?.dues) ? res.dues : [];
+      if (!searchTerm) {
+        await cacheOnlineDues(serverDues).catch(() => {});
+      }
+      setDues(serverDues);
       setSummary(res?.summary ?? EMPTY_SUMMARY);
+      setOffline(false);
     } catch (err: any) {
       if (seq !== requestSeq.current) return;
+      if (shouldFallBackOffline(err)) {
+        try {
+          const local = await getOfflineDues({
+            type: tab === 'payable' || tab === 'receivable' ? tab : 'all',
+            status: statusFilter,
+            q: searchTerm,
+          });
+          if (seq !== requestSeq.current) return;
+          setDues(local.dues as any);
+          setSummary(local.summary);
+          setOffline(true);
+          return;
+        } catch {}
+      }
       setLoadError(err?.message || t('dues.loadFailed'));
     } finally {
       if (seq === requestSeq.current) setLoading(false);
@@ -186,9 +216,13 @@ export default function Dues() {
     setReceiptsLoading(true);
     setReceiptsError(null);
     try {
-      const res = await api.get<{ receipts: ScannedReceiptRow[] }>('/vision/receipts?limit=50', { timeout: 8000 });
+      const res = await api.get<{ receipts: ScannedReceiptRow[] }>('/vision/receipts?limit=50', { timeout: 5000 });
       setReceipts(Array.isArray(res?.receipts) ? res.receipts : []);
     } catch (err: any) {
+      if (shouldFallBackOffline(err)) {
+        setReceipts([]);
+        return;
+      }
       setReceiptsError(err?.message || t('dues.receiptsLoadFailed'));
     } finally {
       setReceiptsLoading(false);
@@ -212,8 +246,19 @@ export default function Dues() {
   async function loadHistory(dueId: number) {
     setHistoryState((prev) => ({ ...prev, [dueId]: 'loading' }));
     try {
-      const detail = await api.get<{ payments: DuePayment[] }>(`/dues/${dueId}`, { timeout: 6000 });
-      setPaymentsByDue((prev) => ({ ...prev, [dueId]: detail.payments || [] }));
+      if (dueId < 0) {
+        const localPays = await getOfflineDuePayments(dueId);
+        setPaymentsByDue((prev) => ({ ...prev, [dueId]: localPays as any }));
+      } else {
+        try {
+          const detail = await api.get<{ payments: DuePayment[] }>(`/dues/${dueId}`, { timeout: 5000 });
+          setPaymentsByDue((prev) => ({ ...prev, [dueId]: detail.payments || [] }));
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          const localPays = await getOfflineDuePayments(dueId);
+          setPaymentsByDue((prev) => ({ ...prev, [dueId]: localPays as any }));
+        }
+      }
       setHistoryState((prev) => {
         const next = { ...prev };
         delete next[dueId];
@@ -242,7 +287,17 @@ export default function Dues() {
     });
     if (!ok) return;
     try {
-      await api.del(`/dues/${due.id}`);
+      if (due.id < 0) {
+        await deleteOfflineDue(due.id);
+      } else {
+        try {
+          await api.del(`/dues/${due.id}`, { timeout: 5000 });
+          await db.dues.update(due.id, { status: 'cancelled' }).catch(() => {});
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await deleteOfflineDue(due.id);
+        }
+      }
       toast.success(t('dues.deletedSuccess'));
       loadDues();
     } catch (err: any) {
@@ -271,6 +326,16 @@ export default function Dues() {
           </>
         }
       />
+
+      {offline && (
+        <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
+          <WifiOff size={14} className="shrink-0 text-amber-600" />
+          <span className="flex-1">{t('dash.offlineNotice')}</span>
+          <button onClick={refreshAll} className="shrink-0 font-bold underline">
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
         <KpiCard
@@ -763,12 +828,22 @@ function PaymentDialog({
     setError(null);
     setSubmitting(true);
     try {
-      await api.post(`/dues/${due.id}/payments`, {
+      const payload = {
         amount: value,
         payment_method: method,
         reference: reference.trim() || null,
         note: note.trim() || null,
-      });
+      };
+      if (due.id < 0) {
+        await recordOfflineDuePayment(due.id, payload);
+      } else {
+        try {
+          await api.post(`/dues/${due.id}/payments`, payload, { timeout: 5000 });
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await recordOfflineDuePayment(due.id, payload);
+        }
+      }
       onRecorded(due.id);
     } catch (err: any) {
       setError(err?.message || t('dues.paymentFailed'));
@@ -944,7 +1019,7 @@ function AddDueDialog({
     setError(null);
     setSubmitting(true);
     try {
-      await api.post('/dues', {
+      const payload = {
         due_type: type,
         party_name: party.trim(),
         party_phone: phone.trim() || null,
@@ -953,7 +1028,13 @@ function AddDueDialog({
         amount_paid: paidValue,
         due_date: dueDate || null,
         note: note.trim() || null,
-      });
+      };
+      try {
+        await api.post('/dues', payload, { timeout: 5000 });
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
+        await saveOfflineDue(payload);
+      }
       onCreated();
     } catch (err: any) {
       setError(err?.message || t('dues.createFailed'));

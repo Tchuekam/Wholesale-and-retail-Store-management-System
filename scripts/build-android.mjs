@@ -30,7 +30,9 @@ const SDK_CANDIDATES = [
   'C:\\Users\\Rostand\\AppData\\Local\\Android\\Sdk',
 ];
 
-const javaHome = JDK_CANDIDATES.find((p) => p && fs.existsSync(path.join(p, 'bin', 'java.exe')));
+const isWin = process.platform === 'win32';
+const javaBin = isWin ? 'java.exe' : 'java';
+const javaHome = JDK_CANDIDATES.find((p) => p && fs.existsSync(path.join(p, 'bin', javaBin)));
 const androidHome = SDK_CANDIDATES.find((p) => p && fs.existsSync(p));
 
 if (!javaHome) {
@@ -52,7 +54,7 @@ const env = {
   ...process.env,
   JAVA_HOME: javaHome,
   ANDROID_HOME: androidHome,
-  PATH: `${path.join(javaHome, 'bin')};${process.env.PATH}`,
+  PATH: `${path.join(javaHome, 'bin')}${path.delimiter}${process.env.PATH || ''}`,
 };
 
 const pkg = JSON.parse(fs.readFileSync(path.join(frontendDir, 'package.json'), 'utf8'));
@@ -65,19 +67,15 @@ execSync(`node scripts/sync-version.mjs`, { cwd: frontendDir, stdio: 'inherit' }
 
 // 2. Build mobile web assets
 console.log('\n[2/5] Compiling mobile web bundle (Vite --mode mobile)...');
-execSync(`cmd.exe /c "npm run build:mobile"`, { cwd: frontendDir, stdio: 'inherit', env });
+execSync(isWin ? 'npm.cmd run build:mobile' : 'npm run build:mobile', { cwd: frontendDir, stdio: 'inherit', env });
 
 // 3. Sync with Capacitor
 console.log('\n[3/5] Syncing assets with Capacitor Android wrapper...');
-execSync(`cmd.exe /c "npx cap sync android"`, { cwd: frontendDir, stdio: 'inherit', env });
+execSync(isWin ? 'npx.cmd cap sync android' : 'npx cap sync android', { cwd: frontendDir, stdio: 'inherit', env });
 
 // 4. Assemble Release APK
 console.log('\n[4/5] Building signed release APK with Gradle...');
-// `gradlew.bat` alone is resolved against PATH, not the working directory, on a
-// machine where Windows has NoDefaultCurrentDirectoryInExePath set — the build
-// then dies with "not recognized as an internal or external command" after the
-// web bundle has already been rebuilt. Name the path explicitly.
-const gradlew = path.join(androidDir, 'gradlew.bat');
+const gradlew = path.join(androidDir, isWin ? 'gradlew.bat' : 'gradlew');
 execSync(`"${gradlew}" assembleRelease --no-daemon`, { cwd: androidDir, stdio: 'inherit', env });
 
 const apkSource = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
@@ -95,8 +93,8 @@ console.log(`  SHA-256: ${sha256}`);
 
 // 5. Stage to GIANTEMPIRE distribution folder
 console.log('\n[5/5] Staging release artifacts to website downloads folder...');
-if (!fs.existsSync(giantEmpireDir)) {
-  console.warn(`Warning: GIANTEMPIRE website checkout not found at ${giantEmpireDir}. Skipping website staging.`);
+if (!giantEmpireDir || !fs.existsSync(giantEmpireDir)) {
+  console.warn(`Warning: GIANTEMPIRE website checkout not found. Set GIANTEMPIRE_DIR to enable website staging.`);
 } else {
   const outDir = path.join(giantEmpireDir, 'static', 'downloads', 'magida');
   fs.mkdirSync(outDir, { recursive: true });

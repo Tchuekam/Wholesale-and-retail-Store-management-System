@@ -617,8 +617,8 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
           args: {},
           preview: groups.slice(0, 6).map((g) => ({
             supplier: g.supplier_name || 'Unassigned Supplier',
-            items: g.items.length,
-            estimated_cost: Math.round(g.estimated_cost || 0),
+            items: (g.lines || []).length,
+            estimated_cost: Math.round(g.estimated_total || 0),
           })),
         };
       }
@@ -631,11 +631,15 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
             supplier_id: g.supplier_id || undefined,
             supplier_name: g.supplier_name || 'General Restock',
             note: 'Auto-drafted by MAGIDA AI Agent from reorder forecast',
-            items: g.items.map((it) => ({
-              product_id: it.id,
+            items: (g.lines || []).map((it) => ({
+              product_id: it.product_id,
               product_name: it.name,
               quantity: it.suggested_quantity,
-              unit_cost: it.suggested_quantity ? Number(((it.estimated_cost || 0) / it.suggested_quantity).toFixed(2)) : 0,
+              unit_cost: it.unit_cost != null
+                ? Number(it.unit_cost)
+                : it.suggested_quantity
+                  ? Number(((it.estimated_cost || 0) / it.suggested_quantity).toFixed(2))
+                  : 0,
             })),
           },
           ctx
@@ -681,9 +685,30 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        // Re-read & lock the PO row inside the transaction to prevent concurrent
+        // double-receiving against stale pre-confirmation reads.
+        const lockedPoRes = await client.query(
+          'SELECT * FROM purchase_orders WHERE id = $1 AND store_id = $2 FOR UPDATE',
+          [poId, storeId]
+        );
+        const lockedPo = lockedPoRes.rows[0];
+        if (!lockedPo) {
+          await client.query('ROLLBACK');
+          return { error: 'Purchase order not found.' };
+        }
+        if (lockedPo.status === 'received' || lockedPo.status === 'cancelled') {
+          await client.query('ROLLBACK');
+          return { error: `Purchase order is already ${lockedPo.status}.` };
+        }
+
+        const freshItemsRes = await client.query(
+          'SELECT * FROM purchase_order_items WHERE purchase_order_id = $1 ORDER BY product_id ASC NULLS LAST, id ASC',
+          [poId]
+        );
+
         let restockedLines = 0;
-        for (const item of itemsRes.rows) {
-          const remaining = Math.max(0, Number(item.quantity_ordered) - Number(item.quantity_received));
+        for (const item of freshItemsRes.rows) {
+          const remaining = Math.round(Math.max(0, Number(item.quantity_ordered) - Number(item.quantity_received)) * 100) / 100;
           if (remaining <= 0) continue;
           if (item.product_id) {
             await applyStockMovement(client, {
@@ -691,7 +716,7 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
               storeId,
               type: 'restock',
               quantity: remaining,
-              note: `Received PO ${po.reference || `#${po.id}`} via AI Agent`,
+              note: `Received PO ${lockedPo.reference || `#${lockedPo.id}`} via AI Agent`,
               userId,
             });
           }
@@ -813,6 +838,7 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
     }
 
     case 'list_devices': {
+      if (role !== 'admin') return { error: 'Admin access required to view paired devices.' };
       const { rows } = await pool.query(
         'SELECT device_id, device_name, device_type, status, ip_address, app_version, last_seen_at FROM devices WHERE store_id = $1 ORDER BY last_seen_at DESC NULLS LAST LIMIT 30',
         [storeId]

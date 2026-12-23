@@ -48,10 +48,107 @@ export interface Expense {
   created_at: string;
 }
 
+export interface LocalStockMovement {
+  id: number;
+  local_id: string;
+  product_id: number;
+  product_name: string;
+  unit: string;
+  type: string;
+  quantity: number;
+  balance_after: number | null;
+  note: string | null;
+  created_by_name: string | null;
+  created_at: string;
+}
+
+export interface LocalProformaItem {
+  product_id?: number | null;
+  product_name: string;
+  category_name?: string | null;
+  quantity: number;
+  unit_price: number;
+  subtotal: number;
+}
+
+export interface LocalProforma {
+  id: number;
+  local_id: string;
+  proforma_number: string;
+  seller_id: number;
+  seller_name: string;
+  customer_name: string | null;
+  customer_phone: string | null;
+  subtotal: number;
+  discount: number;
+  total: number;
+  valid_until: string | null;
+  note: string | null;
+  status: 'open' | 'converted' | 'cancelled';
+  converted_sale_id?: number | null;
+  items: LocalProformaItem[];
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export interface LocalDue {
+  id: number;
+  local_id: string;
+  due_type: 'payable' | 'receivable';
+  party_name: string;
+  party_phone: string | null;
+  reference: string | null;
+  total_amount: number;
+  amount_paid: number;
+  balance_due: number;
+  status: 'unpaid' | 'partial' | 'paid' | 'cancelled';
+  due_date: string | null;
+  note: string | null;
+  payment_count: number;
+  last_paid_at: string | null;
+  created_at: string;
+}
+
+export interface LocalDuePayment {
+  id: number;
+  local_id: string;
+  due_id: number;
+  amount: number;
+  payment_method: string;
+  reference: string | null;
+  note: string | null;
+  paid_at: string;
+  recorded_by_name: string | null;
+}
+
+export interface LocalSupplier {
+  id: number;
+  local_id: string;
+  name: string;
+  phone: string | null;
+  email: string | null;
+  address?: string | null;
+  notes?: string | null;
+  lead_time_days: number;
+  product_count?: number;
+  order_count?: number;
+  created_at: string;
+}
+
 export interface OutboxItem {
   id: string; // uuid
-  entity_type: 'product' | 'inventory' | 'customer' | 'expense' | 'category' | 'store';
-  action: 'create' | 'update' | 'delete';
+  entity_type:
+    | 'product'
+    | 'inventory'
+    | 'customer'
+    | 'expense'
+    | 'category'
+    | 'store'
+    | 'proforma'
+    | 'due'
+    | 'due_payment'
+    | 'supplier';
+  action: 'create' | 'update' | 'delete' | 'convert';
   payload: Record<string, any>;
   status: 'pending' | 'synced' | 'error';
   created_at: string;
@@ -205,6 +302,11 @@ class MarketDB extends Dexie {
   errorEvents!: Table<LocalErrorEvent, string>;
   perfEvents!: Table<PerfEvent, string>;
   visualSignatures!: Table<LocalVisualSignature, string>;
+  stockMovements!: Table<LocalStockMovement, number>;
+  proformas!: Table<LocalProforma, number>;
+  dues!: Table<LocalDue, number>;
+  duePayments!: Table<LocalDuePayment, number>;
+  suppliers!: Table<LocalSupplier, number>;
 
   constructor() {
     super('SupermarketPOS');
@@ -303,6 +405,28 @@ class MarketDB extends Dexie {
       perfEvents: 'id, session_id, name, created_at',
       visualSignatures: 'id, product_id, created_at',
     });
+
+    // v7 adds full offline tables for stock movements, proformas, dues, due payments & suppliers
+    this.version(7).stores({
+      products: 'id, local_id, name, sku, barcode, category_id',
+      categories: 'id, name',
+      customers: 'id, local_id, name, phone, created_at',
+      expenses: 'id, local_id, category, amount, created_at, seller_id',
+      outboxQueue: 'id, entity_type, action, status, created_at',
+      salesQueue: 'local_id, status, created_at, seller_id',
+      meta: 'key',
+      telemetryEvents: 'id, event, status, created_at',
+      cachedBroadcasts: 'id, type, start_at, expires_at, dismissed',
+      sessions: 'id, install_id, started_at, ended_at',
+      errorEvents: 'id, session_id, fingerprint, created_at, synced',
+      perfEvents: 'id, session_id, name, created_at',
+      visualSignatures: 'id, product_id, created_at',
+      stockMovements: 'id, local_id, product_id, type, created_at',
+      proformas: 'id, local_id, proforma_number, status, created_at',
+      dues: 'id, local_id, due_type, status, due_date, created_at',
+      duePayments: 'id, local_id, due_id, paid_at',
+      suppliers: 'id, local_id, name',
+    });
   }
 }
 
@@ -367,9 +491,20 @@ export function generateUuid(): string {
 export async function getDeviceId(): Promise<string> {
   let id = await getMeta(META.deviceId);
   if (!id) {
-    id = Math.random().toString(36).slice(2, 6).toUpperCase();
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(4);
+      crypto.getRandomValues(bytes);
+      id = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+    } else {
+      id = (Math.random().toString(36).slice(2, 6) + Math.random().toString(36).slice(2, 6)).toUpperCase();
+    }
     await setMeta(META.deviceId, id);
   }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('dexie_device_id', id);
+    }
+  } catch {}
   return id;
 }
 
@@ -392,20 +527,21 @@ export async function nextProformaNumber(): Promise<string> {
 }
 
 /**
- * Count local sales and outbox edits waiting to sync for the current store.
+ * Count local sales and outbox edits waiting to sync (including parked 'error'
+ * entries that have not yet been acknowledged by the server) for the current store.
  */
 export async function getPendingSyncCount(): Promise<number> {
   const [sales, outbox] = await Promise.all([
-    db.salesQueue.where('status').equals('pending').count(),
-    db.outboxQueue.where('status').equals('pending').count(),
+    db.salesQueue.where('status').anyOf(['pending', 'error']).count(),
+    db.outboxQueue.where('status').anyOf(['pending', 'error']).count(),
   ]);
   return sales + outbox;
 }
 
 /**
- * Reset store-scoped cached tables before switching to a different store so
- * catalog, sales, and customer data never bleed across stores. Caller should
- * verify `getPendingSyncCount() === 0` first.
+ * Reset store-scoped cached tables and offline credentials before switching to
+ * a different store so catalog, sales, credentials, Admin PIN, and customer
+ * data never bleed across stores. Caller must verify `getPendingSyncCount() === 0` first.
  */
 export async function clearStoreCacheForSwitch(): Promise<void> {
   await Promise.all([
@@ -414,11 +550,23 @@ export async function clearStoreCacheForSwitch(): Promise<void> {
     db.customers.clear(),
     db.expenses.clear(),
     db.visualSignatures.clear(),
+    db.stockMovements.clear(),
+    db.proformas.clear(),
+    db.dues.clear(),
+    db.duePayments.clear(),
+    db.suppliers.clear(),
     db.salesQueue.clear(),
     db.outboxQueue.clear(),
     db.meta.bulkDelete([META.catalogVersion, META.lastCatalogPull, META.cart, META.permissions, META.storeProfile]),
   ]);
   try {
     localStorage.removeItem('magida_cached_staff');
+    localStorage.removeItem('magida_offline_users');
+    localStorage.removeItem('offline_credentials');
+    localStorage.removeItem('magida_admin_pin');
+    localStorage.removeItem('magida_admin_pin_lockout');
+  } catch {}
+  try {
+    sessionStorage.removeItem('magida_admin_pin_unlocked_until');
   } catch {}
 }

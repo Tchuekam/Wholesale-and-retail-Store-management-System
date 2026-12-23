@@ -2,10 +2,17 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Users, UserPlus, Search, X, Loader2, MessageCircle, Crown, Star,
-  Gift, RefreshCw, Check, TrendingDown,
+  Gift, RefreshCw, Check, TrendingDown, WifiOff,
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../../lib/api';
-import { getOfflineCustomers, saveOfflineCustomer } from '../../lib/offlineData';
+import { db } from '../../db/dexie';
+import {
+  getOfflineCustomers,
+  saveOfflineCustomer,
+  cacheOnlineCustomers,
+  getOfflineCustomerDetail,
+  redeemOfflineCustomerPoints,
+} from '../../lib/offlineData';
 import { formatMoney, formatNumber, formatDate } from '../../lib/format';
 import { PageHeader, EmptyState } from '../../components/ui/Surface';
 import { SkeletonList } from '../../components/ui/Skeleton';
@@ -86,6 +93,7 @@ export default function Customers() {
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [summary, setSummary] = useState<Summary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [offline, setOffline] = useState(false);
   const [campaign, setCampaign] = useState<Recipient[] | null>(null);
   const [adding, setAdding] = useState(false);
 
@@ -98,48 +106,79 @@ export default function Customers() {
         api.get<{ customers: Customer[]; counts: Record<string, number> }>(`/customers?${qs}`, { timeout: 4000 }),
         api.get<Summary>('/customers/summary', { timeout: 4000 }),
       ]);
-      setCustomers(Array.isArray(list?.customers) ? list.customers : []);
+      const serverCusts = Array.isArray(list?.customers) ? list.customers : [];
+      if (segment === 'all' && !query.trim()) {
+        await cacheOnlineCustomers(serverCusts).catch(() => {});
+      }
+      setCustomers(serverCusts);
       setCounts(list?.counts || {});
       setSummary(sum || null);
-    } catch {
+      setOffline(false);
+    } catch (apiErr: any) {
+      if (!shouldFallBackOffline(apiErr)) {
+        toast.error(apiErr?.message || t('common.retry'));
+        setCustomers([]);
+        setCounts({});
+        setSummary(null);
+        return;
+      }
       // Offline fallback
       try {
         const local = await getOfflineCustomers();
+        const allFormatted: Customer[] = (local || [])
+          .filter(Boolean)
+          .map((c) => {
+            const spent = Number(c.total_spent) || 0;
+            const visits = Number(c.visit_count) || 0;
+            const seg = visits >= 5 ? 'loyal' : visits === 1 ? 'new' : 'active';
+            return {
+              id: c.id,
+              name: c.name,
+              phone: c.phone,
+              email: c.email || null,
+              total_spent: spent,
+              visit_count: visits,
+              loyalty_points: String(c.loyalty_points || 0),
+              average_basket: visits ? Math.round(spent / visits) : 0,
+              days_since_last_purchase: null,
+              last_purchase_at: c.created_at,
+              segment: seg,
+              is_vip: spent > 50000,
+            };
+          });
+
         const q = query.trim().toLowerCase();
-        const filtered = (local || []).filter((c) => {
-          if (!c) return false;
-          if (!q) return true;
-          return (c.name || '').toLowerCase().includes(q) || (c.phone || '').includes(q);
-        });
+        const filtered = allFormatted
+          .filter((c) => {
+            if (segment === 'vip' && !c.is_vip) return false;
+            if (segment !== 'all' && segment !== 'vip' && c.segment !== segment) return false;
+            if (!q) return true;
+            return (c.name || '').toLowerCase().includes(q) || (c.phone || '').includes(q);
+          })
+          .sort((a, b) => b.total_spent - a.total_spent);
 
-        const formatted: Customer[] = filtered.map((c) => ({
-          id: c.id,
-          name: c.name,
-          phone: c.phone,
-          email: c.email || null,
-          total_spent: c.total_spent || 0,
-          visit_count: c.visit_count || 0,
-          loyalty_points: String(c.loyalty_points || 0),
-          average_basket: c.visit_count ? Math.round(c.total_spent / c.visit_count) : 0,
-          days_since_last_purchase: null,
-          last_purchase_at: c.created_at,
-          segment: 'active',
-          is_vip: (c.total_spent || 0) > 50000,
-        }));
+        const segCounts: Record<string, number> = { all: allFormatted.length, vip: 0 };
+        for (const c of allFormatted) {
+          segCounts[c.segment] = (segCounts[c.segment] || 0) + 1;
+          if (c.is_vip) segCounts.vip += 1;
+        }
 
-        setCustomers(formatted);
-        setCounts({ all: formatted.length, active: formatted.length, vip: formatted.filter((c) => c && c.is_vip).length });
+        const totalSpent = allFormatted.reduce((acc, c) => acc + c.total_spent, 0);
+        const totalVisits = allFormatted.reduce((acc, c) => acc + c.visit_count, 0);
+        setCustomers(filtered);
+        setCounts(segCounts);
         setSummary({
-          total: formatted.length,
-          active: formatted.length,
+          total: allFormatted.length,
+          active: allFormatted.length,
           at_risk: 0,
           lost: 0,
-          vip: formatted.filter((c) => c && c.is_vip).length,
+          vip: segCounts.vip,
           at_risk_vip: 0,
           at_risk_value: 0,
-          lifetime_value: formatted.reduce((acc, c) => acc + (c.total_spent || 0), 0),
-          average_basket: formatted.length ? Math.round(formatted.reduce((acc, c) => acc + (c.total_spent || 0), 0) / formatted.length) : 0,
+          lifetime_value: totalSpent,
+          average_basket: totalVisits > 0 ? Math.round(totalSpent / totalVisits) : 0,
         });
+        setOffline(true);
       } catch {
         setCustomers([]);
         setCounts({});
@@ -162,20 +201,48 @@ export default function Customers() {
     setParams(next, { replace: true });
   };
 
-  const startCampaign = async () => {
+  const startCampaign = async (targetSegment?: string) => {
+    const seg = targetSegment ?? segment;
+    const message = t('customers.defaultMessage');
     try {
-      const message = t('customers.defaultMessage');
-      const res = await api.post<{ recipients: Recipient[] }>('/customers/campaigns', {
-        name: t(`customers.seg${segment === 'at_risk' ? 'AtRisk' : 'All'}` as TranslationKey),
-        segment,
-        message,
-      });
+      const res = await api.post<{ recipients: Recipient[] }>(
+        '/customers/campaigns',
+        {
+          name: t(`customers.seg${seg === 'at_risk' ? 'AtRisk' : 'All'}` as TranslationKey),
+          segment: seg,
+          message,
+        },
+        { timeout: 4000 }
+      );
       if (res.recipients.length === 0) {
         toast.info(t('customers.noRecipients'));
         return;
       }
       setCampaign(res.recipients);
     } catch (err: any) {
+      if (shouldFallBackOffline(err)) {
+        const recipients: Recipient[] = (customers || [])
+          .filter((c) => Boolean(c.phone))
+          .map((c) => {
+            const body = message
+              .replace(/\{name\}/g, c.name || '')
+              .replace(/\{points\}/g, String(c.loyalty_points ?? 0));
+            return {
+              id: c.id,
+              name: c.name,
+              phone: c.phone!,
+              message: body,
+              wa_link: `https://wa.me/${String(c.phone).replace(/[^0-9]/g, '')}?text=${encodeURIComponent(body)}`,
+              is_vip: c.is_vip,
+            };
+          });
+        if (recipients.length === 0) {
+          toast.info(t('customers.noRecipients'));
+          return;
+        }
+        setCampaign(recipients);
+        return;
+      }
       toast.error(err?.message || t('customers.campaignFailed'));
     }
   };
@@ -198,6 +265,15 @@ export default function Customers() {
       />
 
       {/* Retention headline */}
+      {offline && (
+        <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
+          <WifiOff size={14} className="shrink-0 text-amber-600" />
+          <span className="flex-1">{t('dash.offlineNotice')}</span>
+          <button onClick={load} className="shrink-0 font-bold underline">
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
       {summary && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
           <Stat icon={Users} label={t('customers.statTotal')} value={String(summary.total)} />
@@ -225,7 +301,7 @@ export default function Customers() {
           <button
             onClick={() => {
               setSegment('at_risk');
-              startCampaign();
+              void startCampaign('at_risk');
             }}
             className="btn-primary !min-h-[38px] text-xs shrink-0"
           >
@@ -384,7 +460,29 @@ function CustomerDetail({ id, onClose, onChanged }: { id: number; onClose: () =>
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    api.get(`/customers/${id}`).then(setData).catch(() => setData(null));
+    let active = true;
+    const loadDetail = async () => {
+      if (id < 0) {
+        const local = await getOfflineCustomerDetail(id);
+        if (active) setData(local);
+        return;
+      }
+      try {
+        const res = await api.get(`/customers/${id}`, { timeout: 4000 });
+        if (active) setData(res);
+      } catch (err) {
+        if (shouldFallBackOffline(err)) {
+          const local = await getOfflineCustomerDetail(id);
+          if (active) setData(local);
+          return;
+        }
+        if (active) setData(null);
+      }
+    };
+    void loadDetail();
+    return () => {
+      active = false;
+    };
   }, [id]);
 
   const redeem = async () => {
@@ -392,10 +490,21 @@ function CustomerDetail({ id, onClose, onChanged }: { id: number; onClose: () =>
     if (!n || n <= 0) return;
     setBusy(true);
     try {
-      await api.post(`/customers/${id}/loyalty`, { type: 'redeem', points: n });
+      if (id < 0) {
+        await redeemOfflineCustomerPoints(id, n);
+        setData(await getOfflineCustomerDetail(id));
+      } else {
+        try {
+          await api.post(`/customers/${id}/loyalty`, { type: 'redeem', points: n }, { timeout: 4000 });
+          setData(await api.get(`/customers/${id}`, { timeout: 4000 }));
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await redeemOfflineCustomerPoints(id, n);
+          setData(await getOfflineCustomerDetail(id));
+        }
+      }
       toast.success(t('customers.pointsRedeemed', { points: n }));
       setPoints('');
-      setData(await api.get(`/customers/${id}`));
       onChanged();
     } catch (err: any) {
       toast.error(err?.message || t('customers.loyaltyFailed'));
@@ -570,7 +679,22 @@ function AddCustomer({ onClose, onDone }: { onClose: () => void; onDone: () => v
     setBusy(true);
     try {
       try {
-        await api.post('/customers', form, { timeout: 4000 });
+        const created = await api.post<any>('/customers', form, { timeout: 4000 });
+        if (created?.id) {
+          await db.customers
+            .put({
+              id: Number(created.id),
+              local_id: created.local_id || `srv-cust-${created.id}`,
+              name: String(created.name || form.name || ''),
+              phone: created.phone || null,
+              email: created.email || null,
+              total_spent: Number(created.total_spent) || 0,
+              visit_count: Number(created.visit_count) || 0,
+              loyalty_points: Number(created.loyalty_points) || 0,
+              created_at: created.created_at || new Date().toISOString(),
+            })
+            .catch(() => {});
+        }
       } catch (err) {
         if (!shouldFallBackOffline(err)) throw err;
         await saveOfflineCustomer(form);

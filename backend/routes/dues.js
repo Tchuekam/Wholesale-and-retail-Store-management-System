@@ -18,7 +18,7 @@ const crypto = require('crypto');
 const pool = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
 const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
-const { sqlStoreToday } = require('../lib/storeTime');
+const { STORE_TZ, sqlStoreToday } = require('../lib/storeTime');
 
 const router = express.Router();
 
@@ -107,9 +107,12 @@ router.get('/', requireAuth, requireManager, async (req, res) => {
 
     const paidMonthRes = await pool
       .query(
-        `SELECT COALESCE(SUM(amount), 0) AS paid_this_month
-         FROM due_payments
-         WHERE store_id = $1 AND paid_at >= date_trunc('month', now())`,
+        `SELECT COALESCE(SUM(dp.amount), 0) AS paid_this_month
+         FROM due_payments dp
+         JOIN dues d ON d.id = dp.due_id
+         WHERE dp.store_id = $1
+           AND d.status <> 'cancelled'
+           AND (dp.paid_at AT TIME ZONE '${STORE_TZ}') >= date_trunc('month', now() AT TIME ZONE '${STORE_TZ}')`,
         [storeId]
       )
       .catch(() => ({ rows: [{ paid_this_month: 0 }] }));
@@ -169,10 +172,22 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
   const paymentMethod = ['cash', 'momo', 'om', 'card', 'other'].includes(body.payment_method)
     ? body.payment_method
     : 'cash';
+  const clientLocalId = cleanStr(body.local_id, 128) || cleanStr(req.headers['x-idempotency-key'], 128) || null;
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+
+    if (clientLocalId) {
+      const existingDue = await client.query(
+        'SELECT * FROM dues WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+        [storeId, clientLocalId]
+      );
+      if (existingDue.rows[0]) {
+        await client.query('COMMIT');
+        return res.status(200).json(existingDue.rows[0]);
+      }
+    }
 
     let supplierId = parsePositiveInt(body.supplier_id);
     let customerId = parsePositiveInt(body.customer_id);
@@ -192,7 +207,7 @@ router.post('/', requireAuth, requireManager, async (req, res) => {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
        RETURNING *`,
       [
-        crypto.randomUUID(),
+        clientLocalId || crypto.randomUUID(),
         storeId,
         dueType,
         partyName,
@@ -275,6 +290,8 @@ router.post('/:id/payments', requireAuth, requireManager, async (req, res) => {
     : 'cash';
   const reference = cleanStr(req.body?.reference, 80);
   const note = cleanStr(req.body?.note, 240);
+  const paymentLocalId =
+    cleanStr(req.body?.local_id, 128) || cleanStr(req.headers['x-idempotency-key'], 128) || null;
 
   const client = await pool.connect();
   try {
@@ -289,6 +306,19 @@ router.post('/:id/payments', requireAuth, requireManager, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Due record not found' });
     }
+
+    // Idempotency guard for offline retries / double-clicks on due settlements
+    if (paymentLocalId) {
+      const existingPay = await client.query(
+        'SELECT * FROM due_payments WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+        [storeId, paymentLocalId]
+      );
+      if (existingPay.rows[0]) {
+        await client.query('COMMIT');
+        return res.status(200).json({ ok: true, due, payment: existingPay.rows[0], idempotent: true });
+      }
+    }
+
     if (due.status === 'paid' || due.status === 'cancelled') {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'This due is already settled or cancelled' });
@@ -306,10 +336,10 @@ router.post('/:id/payments', requireAuth, requireManager, async (req, res) => {
     const nextStatus = nextBalance <= 0.005 ? 'paid' : 'partial';
 
     const payIns = await client.query(
-      `INSERT INTO due_payments (store_id, due_id, amount, payment_method, reference, note, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `INSERT INTO due_payments (store_id, due_id, local_id, amount, payment_method, reference, note, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        RETURNING *`,
-      [storeId, dueId, appliedAmount, paymentMethod, reference, note, userId]
+      [storeId, dueId, paymentLocalId, appliedAmount, paymentMethod, reference, note, userId]
     );
 
     const upd = await client.query(
@@ -346,21 +376,44 @@ router.post('/:id/payments', requireAuth, requireManager, async (req, res) => {
     });
   } catch (err) {
     await client.query('ROLLBACK');
+    if (err.code === '23505' && paymentLocalId) {
+      const existingPay = await pool.query(
+        'SELECT * FROM due_payments WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+        [storeId, paymentLocalId]
+      );
+      const latestDue = await pool.query('SELECT * FROM dues WHERE id = $1 AND store_id = $2', [dueId, storeId]);
+      if (existingPay.rows[0] && latestDue.rows[0]) {
+        return res.status(200).json({ ok: true, due: latestDue.rows[0], payment: existingPay.rows[0], idempotent: true });
+      }
+    }
     throw err;
   } finally {
     client.release();
   }
 });
 
-// DELETE /api/dues/:id — Soft-cancel a due
+// DELETE /api/dues/:id — Soft-cancel an unpaid/partial due (settled dues cannot be cancelled)
 router.delete('/:id', requireAuth, requireManager, async (req, res) => {
   const dueId = parsePositiveInt(req.params.id);
   if (!dueId) return res.status(400).json({ error: 'Invalid due ID' });
+  const cur = await pool.query('SELECT id, status, party_name, total_amount FROM dues WHERE id = $1 AND store_id = $2', [
+    dueId,
+    req.user.store_id,
+  ]);
+  if (!cur.rows[0]) return res.status(404).json({ error: 'Due record not found' });
+  if (cur.rows[0].status === 'paid') {
+    return res.status(409).json({ error: 'Settled dues cannot be cancelled.' });
+  }
   const { rows } = await pool.query(
     `UPDATE dues SET status = 'cancelled', updated_at = now() WHERE id = $1 AND store_id = $2 RETURNING id`,
     [dueId, req.user.store_id]
   );
-  if (!rows[0]) return res.status(404).json({ error: 'Due record not found' });
+  pool
+    .query(
+      `INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, 'due_cancelled', $3)`,
+      [req.user.store_id, req.user.id, JSON.stringify({ due_id: dueId, party_name: cur.rows[0].party_name, total_amount: cur.rows[0].total_amount })]
+    )
+    .catch(() => {});
   res.json({ ok: true, id: rows[0].id });
 });
 

@@ -18,7 +18,6 @@ import { initRemoteConfig, syncRemoteConfig, getRemoteConfig } from './lib/analy
 import { setIdentityContext } from './lib/identity';
 import { useRouteAnalytics } from './lib/analytics/useRouteAnalytics';
 import { trackStartupTime } from './lib/analytics/perfTracker';
-import { runWebBundleUpdateCheck } from './lib/webBundleUpdater';
 import { MagidaEvent } from './lib/analytics/events';
 import { MaintenanceScreen } from './components/MaintenanceScreen';
 
@@ -104,8 +103,6 @@ function SessionEffects() {
     trackStartupTime();
     syncRemoteControl().catch(() => {});
     syncBroadcastCampaigns().catch(() => {});
-    // Check for Android web bundle hotfix
-    runWebBundleUpdateCheck().catch(() => {});
     // Refresh remote config every 30 minutes
     const configRefreshId = setInterval(() => syncRemoteConfig().catch(() => {}), 30 * 60 * 1000);
     return () => clearInterval(configRefreshId);

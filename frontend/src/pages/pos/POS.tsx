@@ -12,7 +12,8 @@ import { formatMoney, uuid } from '../../lib/format';
 import { useAuth } from '../../lib/auth';
 import { useT } from '../../lib/i18n';
 import { runSync, refreshPendingCount } from '../../lib/sync';
-import { api } from '../../lib/api';
+import { api, shouldFallBackOffline } from '../../lib/api';
+import { saveOfflineProforma } from '../../lib/offlineData';
 import { ReceiptModal } from '../../components/Receipt';
 import { ReceiptEditorModal } from '../../components/ReceiptEditorModal';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
@@ -79,6 +80,7 @@ function cleanCustomerField(value: string, max: number): string {
  * block the till.
  */
 function priceFloor(shelfPrice: number, minPrice: unknown): number {
+  if (minPrice === null || minPrice === undefined || minPrice === '') return shelfPrice;
   const floor = Number(minPrice);
   if (!Number.isFinite(floor) || floor < 0) return shelfPrice;
   return Math.min(floor, shelfPrice);
@@ -112,6 +114,7 @@ export default function POS() {
   const [scanning, setScanning] = useState(false);
   const [digitizing, setDigitizing] = useState(false);
   const [priceEdit, setPriceEdit] = useState<PriceEdit | null>(null);
+  const [qtyDrafts, setQtyDrafts] = useState<Record<number, string>>({});
   const [maxDiscountPercent, setMaxDiscountPercent] = useState(user?.max_discount_percent ?? 0);
   const [qrModal, setQrModal] = useState<'momo' | 'om' | null>(null);
 
@@ -120,13 +123,26 @@ export default function POS() {
   const searchRef = useRef<HTMLInputElement>(null);
   const list = allProducts ?? [];
 
+  // Live stock lookup so cart stock caps stay current if catalog syncs mid-basket.
+  const productById = useMemo(() => {
+    const map = new Map<number, Product>();
+    for (const p of list) if (p) map.set(p.id, p);
+    return map;
+  }, [list]);
+
   // The permitted discount can be changed by an admin at any time; the value
-  // refreshed by sync wins over whatever was in the login token.
+  // refreshed by sync wins ONLY when it belongs to the currently signed-in user.
   useEffect(() => {
-    getJsonMeta<{ max_discount_percent: number }>(META.permissions).then((perms) => {
-      if (perms) setMaxDiscountPercent(Number(perms.max_discount_percent) || 0);
+    const fallbackCap = Number(user?.max_discount_percent) || 0;
+    setMaxDiscountPercent(fallbackCap);
+    getJsonMeta<{ user_id?: number | null; max_discount_percent: number }>(META.permissions).then((perms) => {
+      if (perms && perms.user_id != null && user?.id != null && Number(perms.user_id) === Number(user.id)) {
+        setMaxDiscountPercent(Number(perms.max_discount_percent) || 0);
+      } else {
+        setMaxDiscountPercent(fallbackCap);
+      }
     });
-  }, [allProducts]);
+  }, [allProducts, user?.id, user?.max_discount_percent]);
 
   // Restore a cart left behind by a crash, a reload, or a phone that killed the
   // tab in the background. Losing a half-scanned basket at a busy till is worse
@@ -337,30 +353,110 @@ export default function POS() {
     return map;
   }, [cart]);
 
+  function liveMaxStock(line: CartLine): number {
+    const fresh = productById.get(line.product_id);
+    return fresh ? Number(fresh.stock_quantity) : Number(line.max_stock);
+  }
+
   function changeQty(productId: number, delta: number) {
+    setQtyDrafts((prev) => {
+      if (!(productId in prev)) return prev;
+      const next = { ...prev };
+      delete next[productId];
+      return next;
+    });
     setCart((prev) =>
       (prev || [])
-        .map((l) =>
-          l && l.product_id === productId
-            ? { ...l, quantity: Math.min(l.max_stock, Math.max(0, l.quantity + delta)) }
-            : l
-        )
+        .map((l) => {
+          if (!l || l.product_id !== productId) return l;
+          const cap = liveMaxStock(l);
+          const nextQty = Math.round(Math.min(cap, Math.max(0, l.quantity + delta)) * 100) / 100;
+          return { ...l, max_stock: cap, quantity: nextQty };
+        })
         .filter((l) => l && l.quantity > 0)
     );
   }
 
-  function setQty(productId: number, value: string) {
-    const parsed = Math.floor(Number(value));
-    if (!Number.isFinite(parsed)) return;
+  function setQtyDraft(productId: number, value: string) {
+    setQtyDrafts((prev) => ({ ...prev, [productId]: value }));
+    const trimmed = value.trim();
+    if (trimmed === '' || trimmed.endsWith('.')) return;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed <= 0) return;
     setCart((prev) =>
-      (prev || [])
-        .map((l) => (l && l.product_id === productId ? { ...l, quantity: Math.min(l.max_stock, Math.max(0, parsed)) } : l))
-        .filter((l) => l && l.quantity > 0)
+      (prev || []).map((l) => {
+        if (!l || l.product_id !== productId) return l;
+        const cap = liveMaxStock(l);
+        const clamped = Math.round(Math.min(cap, parsed) * 100) / 100;
+        return { ...l, max_stock: cap, quantity: clamped };
+      })
+    );
+  }
+
+  function commitQtyDraft(productId: number) {
+    const raw = qtyDrafts[productId];
+    setQtyDrafts((prev) => {
+      if (!(productId in prev)) return prev;
+      const next = { ...prev };
+      delete next[productId];
+      return next;
+    });
+    if (raw === undefined) return;
+    const trimmed = raw.trim();
+    if (trimmed === '') return; // Keep existing quantity instead of deleting line on accidental Backspace
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return;
+    if (parsed <= 0) {
+      removeLine(productId);
+      return;
+    }
+    setCart((prev) =>
+      (prev || []).map((l) => {
+        if (!l || l.product_id !== productId) return l;
+        const cap = liveMaxStock(l);
+        const clamped = Math.round(Math.min(cap, parsed) * 100) / 100;
+        return { ...l, max_stock: cap, quantity: Math.max(0.01, clamped) };
+      })
     );
   }
 
   function removeLine(productId: number) {
+    setQtyDrafts((prev) => {
+      if (!(productId in prev)) return prev;
+      const next = { ...prev };
+      delete next[productId];
+      return next;
+    });
     setCart((prev) => (prev || []).filter((l) => l && l.product_id !== productId));
+  }
+
+  /** Apply any open price editor value synchronously before checkout/quote so an
+   *  uncommitted typed override is never silently dropped. */
+  function resolveCommittedCart(): { lines: CartLine[]; clamped: boolean } {
+    if (!priceEdit) return { lines: cart, clamped: false };
+    const target = cart.find((l) => l.product_id === priceEdit.product_id);
+    if (!target) {
+      setPriceEdit(null);
+      return { lines: cart, clamped: false };
+    }
+    const raw = priceEdit.value.trim();
+    const parsed = raw === '' ? Number.NaN : Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      setPriceEdit(null);
+      return { lines: cart, clamped: false };
+    }
+    if (parsed < target.min_price - 0.001) {
+      const updated = cart.map((l) =>
+        l.product_id === target.product_id ? { ...l, unit_price: target.min_price } : l
+      );
+      setCart(updated);
+      setPriceEdit({ product_id: target.product_id, value: String(target.min_price), clamped: true });
+      return { lines: updated, clamped: true };
+    }
+    const updated = cart.map((l) => (l.product_id === target.product_id ? { ...l, unit_price: parsed } : l));
+    setCart(updated);
+    setPriceEdit(null);
+    return { lines: updated, clamped: false };
   }
 
   /* ---- Per-line price override ----
@@ -487,39 +583,61 @@ export default function POS() {
    */
   async function handleProforma() {
     if (cart.length === 0 || quoting || checkingOut || quoteLockRef.current || checkoutLockRef.current) return;
+    const { lines: activeCart, clamped } = resolveCommittedCart();
+    if (clamped) return;
     quoteLockRef.current = true;
     setQuoting(true);
     try {
       const createdAt = new Date().toISOString();
       const quoteNumber = await nextProformaNumber();
       const validUntil = proformaValidUntil(createdAt);
-      const quoteItems = cart.map((l) => ({
+      const quoteItems = activeCart.map((l) => ({
         product_id: l.product_id,
         product_name: l.product_name,
         category_name: l.category_name,
         quantity: l.quantity,
         unit_price: l.unit_price,
-        subtotal: l.unit_price * l.quantity,
+        subtotal: Math.round(l.unit_price * l.quantity * 100) / 100,
       }));
+      const quoteSubtotal = quoteItems.reduce((s, i) => s + i.subtotal, 0);
+      const quoteMaxDisc = (quoteSubtotal * maxDiscountPercent) / 100;
+      const quoteDiscount = Math.min(requestedDiscount, quoteMaxDisc, quoteSubtotal);
+      const quoteTotal = Math.max(0, quoteSubtotal - quoteDiscount);
 
-      // Best-effort save to server so the proforma can be reopened, edited, or converted later.
+      // Save to server when reachable, or persist locally in Dexie + outbox offline
+      // so the proforma can always be reopened, edited, or converted later.
       let savedServerProforma: any = null;
+      const proformaLocalId = uuid();
       try {
         savedServerProforma = await api.post(
           '/proformas',
           {
-            local_id: uuid(),
+            local_id: proformaLocalId,
             proforma_number: quoteNumber,
             customer_name: buyerName || null,
             customer_phone: buyerPhone || null,
             valid_until: validUntil,
-            discount,
+            discount: quoteDiscount,
             items: quoteItems,
           },
-          { timeout: 5000, noRetry: true }
+          { timeout: 4000, noRetry: true }
         );
-      } catch {
-        // Offline or hub unreachable — still show the printable quote without blocking POS
+      } catch (err) {
+        if (shouldFallBackOffline(err)) {
+          savedServerProforma = await saveOfflineProforma({
+            local_id: proformaLocalId,
+            proforma_number: quoteNumber,
+            seller_id: user?.id ?? 0,
+            seller_name: user?.name || '',
+            customer_name: buyerName || null,
+            customer_phone: buyerPhone || null,
+            valid_until: validUntil,
+            discount: quoteDiscount,
+            items: quoteItems,
+          });
+        } else {
+          throw err;
+        }
       }
 
       setReceipt({
@@ -532,20 +650,22 @@ export default function POS() {
         is_proforma: true,
         valid_until: savedServerProforma?.valid_until || validUntil,
         items: quoteItems.map((i) => ({
+          product_id: i.product_id,
           product_name: i.product_name,
+          category_name: i.category_name,
           quantity: i.quantity,
           unit_price: i.unit_price,
           subtotal: i.subtotal,
         })),
-        subtotal,
-        discount,
-        total,
+        subtotal: quoteSubtotal,
+        discount: quoteDiscount,
+        total: quoteTotal,
         payment_method: payment,
         // No amount_paid, no change, no sync state — none of them exist yet.
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error('Pro forma failed', err);
-      flash(t('pos.proformaFailed'));
+      flash(err?.message || t('pos.proformaFailed'));
     } finally {
       quoteLockRef.current = false;
       setQuoting(false);
@@ -554,7 +674,33 @@ export default function POS() {
 
   async function checkout(skipQr = false, paymentReference?: string) {
     if (cart.length === 0 || checkingOut || checkoutLockRef.current || quoteLockRef.current) return;
-    if (shortPaid) {
+    const { lines: activeCart, clamped } = resolveCommittedCart();
+    if (clamped) return;
+
+    // Validate live stock levels before committing so stale cart max_stock can't oversell
+    for (const line of activeCart) {
+      const fresh = productById.get(line.product_id);
+      if (fresh && line.quantity > Number(fresh.stock_quantity) + 0.0001) {
+        flash(
+          t('pos.onlyLeft', {
+            count: Number(fresh.stock_quantity),
+            unit: fresh.unit,
+            name: fresh.name,
+          })
+        );
+        return;
+      }
+    }
+
+    const saleSubtotal = activeCart.reduce((s, l) => s + Math.round(l.unit_price * l.quantity * 100) / 100, 0);
+    const saleMaxDisc = (saleSubtotal * maxDiscountPercent) / 100;
+    const saleDiscount = Math.min(requestedDiscount, saleMaxDisc, saleSubtotal);
+    const saleTotal = Math.max(0, saleSubtotal - saleDiscount);
+    const salePaid = payment === 'cash' ? Number(amountPaid || saleTotal) : saleTotal;
+    const saleChange = Math.max(0, salePaid - saleTotal);
+    const saleShortPaid = payment === 'cash' && amountPaid !== '' && Number(amountPaid) < saleTotal;
+
+    if (saleShortPaid) {
       flash(t('pos.shortPaidToast'));
       return;
     }
@@ -569,14 +715,14 @@ export default function POS() {
       const localId = uuid();
       const createdAt = new Date().toISOString();
 
-      const items = cart.map((l) => ({
+      const items = activeCart.map((l) => ({
         product_id: l.product_id,
         product_name: l.product_name,
         category_name: l.category_name,
         quantity: l.quantity,
         unit_price: l.unit_price,
         cost_price: l.cost_price,
-        subtotal: l.unit_price * l.quantity,
+        subtotal: Math.round(l.unit_price * l.quantity * 100) / 100,
       }));
 
       // The queue write and the local stock decrement happen in one Dexie
@@ -591,11 +737,11 @@ export default function POS() {
           customer_name: buyerName || undefined,
           customer_phone: buyerPhone || undefined,
           items,
-          subtotal,
-          discount,
-          total,
+          subtotal: saleSubtotal,
+          discount: saleDiscount,
+          total: saleTotal,
           payment_method: payment,
-          amount_paid: paid,
+          amount_paid: salePaid,
           payment_reference: paymentReference || null,
           payment_verified: payment === 'momo' || payment === 'om' ? Boolean(skipQr) : true,
           created_at: createdAt,
@@ -603,7 +749,7 @@ export default function POS() {
           attempts: 0,
         });
 
-        for (const line of cart) {
+        for (const line of activeCart) {
           const product = await db.products.get(line.product_id);
           if (product) {
             await db.products.update(line.product_id, {
@@ -617,8 +763,8 @@ export default function POS() {
 
       trackEvent('sale_completed', {
         receipt_number: receiptNumber,
-        total,
-        discount,
+        total: saleTotal,
+        discount: saleDiscount,
         payment_method: payment,
         item_count: items.length,
         seller_id: user?.id,
@@ -633,21 +779,24 @@ export default function POS() {
         customer_name: buyerName || undefined,
         customer_phone: buyerPhone || undefined,
         items: items.map((i) => ({
+          product_id: i.product_id,
           product_name: i.product_name,
+          category_name: i.category_name,
           quantity: i.quantity,
           unit_price: i.unit_price,
           subtotal: i.subtotal,
         })),
-        subtotal,
-        discount,
-        total,
+        subtotal: saleSubtotal,
+        discount: saleDiscount,
+        total: saleTotal,
         payment_method: payment,
-        amount_paid: paid,
-        change,
+        amount_paid: salePaid,
+        change: saleChange,
         synced: false,
       });
 
       setCart([]);
+      setQtyDrafts({});
       setAmountPaid('');
       setDiscountInput('');
       setCustomerName('');
@@ -761,6 +910,7 @@ export default function POS() {
                               setPriceEdit({ product_id: l.product_id, value: e.target.value, clamped: false })
                             }
                             onFocus={(e) => e.currentTarget.select()}
+                            onBlur={() => commitPrice(l)}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') commitPrice(l);
                               if (e.key === 'Escape') setPriceEdit(null);
@@ -805,16 +955,21 @@ export default function POS() {
                         </button>
                         <input
                           type="number"
-                          inputMode="numeric"
-                          value={l.quantity}
-                          onChange={(e) => setQty(l.product_id, e.target.value)}
+                          inputMode="decimal"
+                          step="any"
+                          value={qtyDrafts[l.product_id] ?? String(l.quantity)}
+                          onChange={(e) => setQtyDraft(l.product_id, e.target.value)}
+                          onBlur={() => commitQtyDraft(l.product_id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') commitQtyDraft(l.product_id);
+                          }}
                           className="w-14 h-11 text-center text-base sm:text-sm font-bold tabular-nums text-ink-900
                                      rounded-xl border border-royal-100 outline-none transition focus:border-royal-400"
                           aria-label={t('pos.quantityOf', { name: l.product_name })}
                         />
                         <button
                           onClick={() => changeQty(l.product_id, 1)}
-                          disabled={l.quantity >= l.max_stock}
+                          disabled={l.quantity >= liveMaxStock(l)}
                           className="w-11 h-11 rounded-xl border border-royal-100 bg-white text-ink-700
                                      flex items-center justify-center transition active:scale-95 hover:border-royal-200
                                      disabled:opacity-30 disabled:pointer-events-none"
@@ -1272,7 +1427,9 @@ export default function POS() {
               is_proforma: true,
               valid_until: updated.valid_until || undefined,
               items: (updated.items || []).map((i: any) => ({
+                product_id: i.product_id != null ? Number(i.product_id) : null,
                 product_name: i.product_name,
+                category_name: i.category_name ?? null,
                 quantity: Number(i.quantity),
                 unit_price: Number(i.unit_price),
                 subtotal: Number(i.subtotal),

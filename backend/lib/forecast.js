@@ -82,13 +82,19 @@ function analyseProduct(p, options = {}) {
 
   const soldInWindow = Number(p.units_sold_window) || 0;
   const daysSinceSale = p.days_since_last_sale == null ? null : Number(p.days_since_last_sale);
+  const ageDays = p.age_days == null ? null : Number(p.age_days);
+  const oldEnoughToBeDead = ageDays === null || !Number.isFinite(ageDays) || ageDays >= cfg.deadDays;
 
   // Classification is ordered: the most urgent true statement wins.
   let status = 'healthy';
   if (stock <= 0 && velocity > 0) status = 'out_of_stock';
   else if (days !== null && days <= leadDays) status = 'critical';
   else if (stock <= point && velocity > 0) status = 'reorder';
-  else if (stock > 0 && (daysSinceSale === null || daysSinceSale >= cfg.deadDays) && soldInWindow === 0) {
+  else if (
+    stock > 0 &&
+    soldInWindow === 0 &&
+    ((daysSinceSale !== null && daysSinceSale >= cfg.deadDays) || (daysSinceSale === null && oldEnoughToBeDead))
+  ) {
     status = 'dead';
   } else if (stock > 0 && velocity > 0 && soldInWindow <= cfg.slowMoverMaxUnits) status = 'slow';
 

@@ -26,7 +26,9 @@ export default defineConfig({
   plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
+      // Prompt rather than auto-reload so an active POS checkout is never interrupted
+      // mid-transaction by a background deployment.
+      registerType: 'prompt',
       includeAssets: ['favicon.svg', 'apple-touch-icon.png'],
       manifest: {
         id: '/',
@@ -62,7 +64,6 @@ export default defineConfig({
         // A large product catalog can push the bundle past the default 2 MB cap.
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         cleanupOutdatedCaches: true,
-        skipWaiting: true,
         clientsClaim: true,
         runtimeCaching: [
           {

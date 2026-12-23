@@ -12,9 +12,18 @@
 
 const express = require('express');
 const pool = require('../db');
-const { requireAuth, requireAdmin } = require('../middleware/auth');
+const { requireAuth, requireAdmin, verifyAccessToken } = require('../middleware/auth');
 const { telemetryRateLimiter, clientIp } = require('../middleware/rateLimit');
 const { wrapRouter, parsePositiveInt } = require('../middleware/asyncHandler');
+
+async function resolveOptionalAuth(req) {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) return null;
+  const token = header.slice(7).trim();
+  if (!token) return null;
+  const verified = await verifyAccessToken(token);
+  return verified.ok ? verified.user : null;
+}
 
 const router = express.Router();
 
@@ -138,13 +147,15 @@ router.post('/errors', telemetryRateLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Missing required fields' });
   }
 
-  const parsedStoreId = store_id ? parseInt(store_id, 10) : null;
+  const authedUser = await resolveOptionalAuth(req);
+  // Only associate error reports with a store_id when verified via Bearer token,
+  // preventing unauthenticated callers from poisoning another store's error telemetry.
   const safe = {
     error_id: String(error_id).slice(0, 64),
     install_id: install_id ? String(install_id).slice(0, 64) : null,
-    device_id: device_id ? String(device_id).slice(0, 64) : null,
+    device_id: authedUser?.device_id || (device_id ? String(device_id).slice(0, 64) : null),
     session_id: session_id ? String(session_id).slice(0, 64) : null,
-    store_id: Number.isSafeInteger(parsedStoreId) && parsedStoreId > 0 ? parsedStoreId : null,
+    store_id: authedUser?.store_id ? Number(authedUser.store_id) : null,
     app_version: app_version ? String(app_version).slice(0, 20) : null,
     platform: platform ? String(platform).slice(0, 30) : null,
     screen: screen ? String(screen).slice(0, 60) : null,
@@ -204,9 +215,11 @@ router.post('/heartbeat', telemetryRateLimiter, async (req, res) => {
     return res.status(400).json({ error: 'install_id required' });
   }
 
+  const authedUser = await resolveOptionalAuth(req);
   const cleanInstallId = String(install_id).trim().slice(0, 128);
-  const parsedStoreId = parsePositiveInt(store_id);
-  const parsedUserId = parsePositiveInt(user_id);
+  const verifiedStoreId = authedUser?.store_id ? Number(authedUser.store_id) : null;
+  const parsedStoreId = verifiedStoreId ?? parsePositiveInt(store_id);
+  const parsedUserId = authedUser?.id ? Number(authedUser.id) : parsePositiveInt(user_id);
   const cleanPlatform = normalizePlatform(platform);
   const cleanDeviceId = device_id ? String(device_id).trim().slice(0, 128) : null;
   const cleanAppVersion = app_version ? String(app_version).trim().slice(0, 30) : null;
@@ -223,7 +236,9 @@ router.post('/heartbeat', telemetryRateLimiter, async (req, res) => {
     ? Math.max(0, Math.min(100, Math.round(Number(health_score))))
     : 100;
 
-  if (cleanDeviceId) {
+  // Only update `devices` when authenticated for that store so anonymous callers
+  // cannot spoof device last_seen_at / app_version / IP across stores.
+  if (cleanDeviceId && verifiedStoreId) {
     await pool
       .query(
         `UPDATE devices
@@ -231,8 +246,8 @@ router.post('/heartbeat', telemetryRateLimiter, async (req, res) => {
              app_version = COALESCE($1, app_version),
              install_id = COALESCE($2, install_id),
              ip_address = COALESCE($3, ip_address)
-         WHERE device_id = $4 AND status = 'active'`,
-        [cleanAppVersion, cleanInstallId, clientIp ? String(clientIp).slice(0, 80) : null, cleanDeviceId]
+         WHERE device_id = $4 AND store_id = $5 AND status = 'active'`,
+        [cleanAppVersion, cleanInstallId, clientIp ? String(clientIp).slice(0, 80) : null, cleanDeviceId, verifiedStoreId]
       )
       .catch(() => {});
   }
@@ -310,12 +325,14 @@ router.post('/heartbeat', telemetryRateLimiter, async (req, res) => {
     }
   }
 
+  // Only disclose store suspension details & store-targeted broadcasts to
+  // callers authenticated for that store.
   let storeSuspended = false;
   let storeSuspendedReason = null;
-  if (effectiveStoreId) {
+  if (verifiedStoreId) {
     try {
       const storeRes = await pool.query('SELECT status, suspended_reason FROM stores WHERE id = $1 LIMIT 1', [
-        effectiveStoreId,
+        verifiedStoreId,
       ]);
       if (storeRes.rows[0]?.status === 'suspended') {
         storeSuspended = true;
@@ -328,7 +345,7 @@ router.post('/heartbeat', telemetryRateLimiter, async (req, res) => {
     }
   }
 
-  const controls = await loadPlatformControls({ storeId: effectiveStoreId, platform: cleanPlatform });
+  const controls = await loadPlatformControls({ storeId: verifiedStoreId, platform: cleanPlatform });
 
   res.json({
     ok: true,
@@ -345,7 +362,8 @@ router.post('/heartbeat', telemetryRateLimiter, async (req, res) => {
 
 // GET /api/telemetry/config — fetch remote config, app control & broadcasts natively
 router.get('/config', telemetryRateLimiter, async (req, res) => {
-  const storeId = parsePositiveInt(req.query.store_id);
+  const authedUser = await resolveOptionalAuth(req);
+  const storeId = authedUser?.store_id ? Number(authedUser.store_id) : null;
   const platform = normalizePlatform(req.query.platform);
   const installId = typeof req.query.install_id === 'string' ? req.query.install_id.trim().slice(0, 128) : null;
 

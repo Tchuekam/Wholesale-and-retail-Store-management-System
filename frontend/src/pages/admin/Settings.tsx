@@ -229,26 +229,8 @@ function AdminAccountSection({
       setShowPasswordModal(false);
       toast.success(t('settings.passwordSaved'));
     } catch (err: any) {
-      const unreachable = err?.name === 'ApiError' && (err?.offline || !err?.status);
-      if (unreachable) {
-        try {
-          const token = localStorage.getItem('auth_token') || `offline_jwt_${btoa(JSON.stringify({ id: user?.id || 1, role: user?.role || 'admin', email: user?.email || 'admin@store.local', offline: true }))}`;
-          const updatedUser = { ...(user || {}), has_password: true };
-          await rememberCredential(user?.email || 'admin@store.local', newPassword, token, updatedUser, false);
-          const currentSession = readSession();
-          if (currentSession) {
-            writeSession({ ...currentSession, user: updatedUser });
-          } else {
-            localStorage.setItem('auth_user', JSON.stringify(updatedUser));
-          }
-          setCurrentPassword('');
-          setNewPassword('');
-          setRepeatPassword('');
-          setShowPasswordModal(false);
-          toast.success(t('settings.passwordSaved'));
-          return;
-        } catch {}
-      }
+      // Password changes must be verified and persisted on the Store Hub so
+      // local offline verifiers never diverge from server credentials.
       toast.error(err.message || 'Erreur lors de la mise à jour du mot de passe.');
     } finally {
       setChangingPassword(false);
@@ -296,15 +278,18 @@ function AdminAccountSection({
       setCustomPin('');
       toast.success(t('settings.pinSaved'));
     } catch (err: any) {
+      // Admin PIN changes must be authorized on the Store Hub (unless running a
+      // pure local-only offline store with no hub token).
+      const isPureOffline = Boolean(localStorage.getItem('auth_token')?.startsWith('offline_jwt_'));
       const unreachable = err?.name === 'ApiError' && (err?.offline || !err?.status);
-      if (unreachable) {
+      if (unreachable && isPureOffline) {
         try {
           if (trimmed) {
             await setAdminPin(trimmed);
           } else {
             clearAdminPin();
           }
-          const token = localStorage.getItem('auth_token') || `offline_jwt_${btoa(JSON.stringify({ id: user?.id || 1, role: user?.role || 'admin', email: user?.email || 'admin@store.local', offline: true }))}`;
+          const token = localStorage.getItem('auth_token')!;
           const updatedUser = { ...(user || {}), has_pin: Boolean(trimmed) };
           if (trimmed) {
             await rememberCredential(user?.email || 'admin@store.local', trimmed, token, updatedUser, true);
@@ -312,8 +297,6 @@ function AdminAccountSection({
           const currentSession = readSession();
           if (currentSession) {
             writeSession({ ...currentSession, user: updatedUser });
-          } else {
-            localStorage.setItem('auth_user', JSON.stringify(updatedUser));
           }
           setShowPinModal(false);
           setCustomPin('');
@@ -1088,7 +1071,10 @@ function StoreForm({
     setSaving(true);
     try {
       try {
-        await api.put('/auth/store', payload);
+        await api.put('/auth/store', payload, { timeout: 4000 });
+        const nextStore = { ...(store || { id: 1 }), ...payload };
+        localStorage.setItem('auth_store', JSON.stringify(nextStore));
+        await setJsonMeta(META.storeProfile, nextStore);
       } catch (err) {
         if (!shouldFallBackOffline(err)) throw err;
         // Persist store profile locally & queue for Hub sync on reconnect

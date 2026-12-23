@@ -5,11 +5,14 @@ import './index.css';
 import { registerSW } from 'virtual:pwa-register';
 import { preloadInitialLanguage } from './lib/i18n';
 
-// Automatically reload when an update is deployed so browsers never get stuck on stale cache
-registerSW({
+// Register the service worker without forcibly reloading an active till mid-checkout.
+// When a new web build is ready, notify UpdateBanner so the user reloads when convenient.
+const updateSW = registerSW({
   immediate: true,
   onNeedRefresh() {
-    window.location.reload();
+    (window as any).__magidaSwUpdateReady = true;
+    (window as any).__magidaApplySwUpdate = () => updateSW(true);
+    window.dispatchEvent(new CustomEvent('magida:sw-update-ready'));
   },
 });
 

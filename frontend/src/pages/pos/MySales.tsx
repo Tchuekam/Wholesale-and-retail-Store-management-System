@@ -41,11 +41,11 @@ function toReceipt(sale: QueuedSale): ReceiptData {
   };
 }
 
-/** Group by calendar day so a seller can scan back through a shift quickly. */
+/** Group by calendar day (local YYYY-MM-DD) so headers match `today = localIsoDate()`. */
 function groupByDay(sales: QueuedSale[]) {
   const groups = new Map<string, QueuedSale[]>();
   for (const sale of sales) {
-    const key = new Date(sale.created_at).toDateString();
+    const key = localIsoDate(new Date(sale.created_at));
     const bucket = groups.get(key);
     if (bucket) bucket.push(sale);
     else groups.set(key, [sale]);
@@ -263,9 +263,9 @@ function SyncBadge({ sale }: { sale: QueuedSale }) {
       </span>
     );
   }
-  // Repeated failures deserve a louder colour than a sale that is simply still
-  // in the queue — but neither is lost, so neither is framed as an error.
-  if ((sale.attempts ?? 0) > 2) {
+  // Repeated failures or parked error status deserve a louder colour so the
+  // cashier knows attention is needed — the sale is still safely stored locally.
+  if (sale.status === 'error' || (sale.attempts ?? 0) > 2) {
     return (
       <span className="badge-danger" title={sale.last_error ?? ''}>
         <AlertCircle size={12} /> {t('mySales.retrying')}

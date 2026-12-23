@@ -6,6 +6,7 @@ const {
   JWT_SECRET,
   requireAuth,
   requireAdmin,
+  verifyAccessToken,
   hashToken,
   timingSafeHexEquals,
 } = require('../middleware/auth');
@@ -62,13 +63,22 @@ function buildHubUrls(req) {
   const port = process.env.PORT || 4000;
   const urls = [];
 
-  const protoHeader = req.headers['x-forwarded-proto'];
+  // Only honor x-forwarded-* headers when Express's configured trust proxy
+  // trusts the peer socket (e.g. Railway / local nginx); otherwise ignore
+  // untrusted forwarded headers so LAN clients cannot spoof pairing URLs.
+  const trustProxyFn = typeof req.app?.get === 'function' ? req.app.get('trust proxy fn') : null;
+  const trustsForwarded =
+    typeof trustProxyFn === 'function' && trustProxyFn(req.socket?.remoteAddress || '', 0);
+
+  const protoHeader = trustsForwarded ? req.headers['x-forwarded-proto'] : null;
   const proto =
     typeof protoHeader === 'string' && protoHeader.trim()
       ? protoHeader.split(',')[0].trim().toLowerCase()
       : req.protocol || 'http';
 
-  const rawHost = (req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const rawHost = ((trustsForwarded ? req.headers['x-forwarded-host'] : null) || req.headers.host || '')
+    .split(',')[0]
+    .trim();
   if (rawHost) {
     const hostName = rawHost.split(':')[0].toLowerCase();
     const isLoopback = hostName === 'localhost' || hostName === '127.0.0.1' || hostName === '[::1]';
@@ -383,11 +393,22 @@ router.post('/pairing/complete', pairingRateLimiter, async (req, res) => {
       return res.status(401).json({ error: 'Pairing session was already claimed or expired' });
     }
 
+    // Prevent cross-tenant device hijacking: if another store already owns this
+    // device_id, never overwrite their row — mint a fresh unique device_id for
+    // this store instead.
+    let finalDeviceId = cleanDeviceId;
+    const ownerCheck = await client.query('SELECT store_id FROM devices WHERE device_id = $1 FOR UPDATE', [
+      finalDeviceId,
+    ]);
+    if (ownerCheck.rows[0] && Number(ownerCheck.rows[0].store_id) !== Number(candidateSession.store_id)) {
+      finalDeviceId = `dev-${crypto.randomBytes(8).toString('hex')}`;
+    }
+
     // Mint cryptographically bound device token (unique jti + SHA-256 hash stored in devices)
     const deviceTokenPayload = {
       type: 'magida_device',
       jti: crypto.randomUUID(),
-      device_id: cleanDeviceId,
+      device_id: finalDeviceId,
       store_id: candidateSession.store_id,
       created_at: Date.now(),
     };
@@ -397,21 +418,21 @@ router.post('/pairing/complete', pairingRateLimiter, async (req, res) => {
     const pairedFromIp = clientIp(req);
     const finalDeviceName = device_name
       ? String(device_name).trim().slice(0, 80)
-      : `Till ${cleanDeviceId.slice(-4)}`;
+      : `Till ${finalDeviceId.slice(-4)}`;
     const finalDeviceType = ['pos', 'tablet', 'phone', 'desktop'].includes(device_type) ? device_type : 'phone';
 
     await client.query(
       `INSERT INTO devices (device_id, store_id, device_name, device_type, device_token_hash, status, ip_address, last_seen_at)
        VALUES ($1, $2, $3, $4, $5, 'active', $6, now())
        ON CONFLICT (device_id) DO UPDATE SET
-         store_id = EXCLUDED.store_id,
          device_name = EXCLUDED.device_name,
          device_type = EXCLUDED.device_type,
          device_token_hash = EXCLUDED.device_token_hash,
          status = 'active',
          ip_address = EXCLUDED.ip_address,
-         last_seen_at = now()`,
-      [cleanDeviceId, candidateSession.store_id, finalDeviceName, finalDeviceType, deviceTokenHash, pairedFromIp]
+         last_seen_at = now()
+       WHERE devices.store_id = EXCLUDED.store_id`,
+      [finalDeviceId, candidateSession.store_id, finalDeviceName, finalDeviceType, deviceTokenHash, pairedFromIp]
     );
 
     await client.query(
@@ -419,7 +440,7 @@ router.post('/pairing/complete', pairingRateLimiter, async (req, res) => {
        VALUES ($1, $2, 'device_paired', $3)`,
       [
         candidateSession.store_id,
-        cleanDeviceId,
+        finalDeviceId,
         JSON.stringify({ session_id: candidateSession.session_id, device_name: finalDeviceName, ip: pairedFromIp }),
       ]
     );
@@ -434,7 +455,7 @@ router.post('/pairing/complete', pairingRateLimiter, async (req, res) => {
     res.json({
       ok: true,
       device_token: deviceToken,
-      device_id: cleanDeviceId,
+      device_id: finalDeviceId,
       store: storeRes.rows[0],
     });
   } catch (err) {
@@ -453,33 +474,17 @@ router.get('/staff-list', async (req, res) => {
 
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
-    try {
-      const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
-      storeId = decoded.store_id;
-
-      // If it's a device token, verify it is active and matches current token hash
-      if (decoded.type === 'magida_device') {
-        const dev = await pool.query(
-          'SELECT status, device_token_hash FROM devices WHERE device_id = $1 AND store_id = $2',
-          [decoded.device_id, storeId]
-        );
-        const row = dev.rows[0];
-        if (!row || row.status !== 'active') {
-          return res.status(403).json({ error: 'Device access revoked' });
-        }
-        if (row.device_token_hash && /^[0-9a-f]{64}$/i.test(row.device_token_hash)) {
-          if (!timingSafeHexEquals(hashToken(token), row.device_token_hash)) {
-            return res.status(401).json({ error: 'Device token superseded' });
-          }
-        }
-      }
-    } catch {
-      // Token invalid — continue with local hub default store
+    const verified = await verifyAccessToken(token);
+    if (!verified.ok) {
+      return res.status(verified.status).json({ error: verified.error });
     }
+    storeId = verified.user.store_id;
   }
 
   if (!storeId) {
-    const storeRes = await pool.query('SELECT id FROM stores ORDER BY id ASC LIMIT 1');
+    const storeRes = await pool.query(
+      "SELECT id FROM stores WHERE COALESCE(status, 'active') <> 'suspended' ORDER BY id ASC LIMIT 1"
+    );
     if (storeRes.rows[0]) storeId = storeRes.rows[0].id;
   }
 

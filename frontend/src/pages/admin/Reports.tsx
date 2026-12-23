@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { TrendingUp, Receipt, Wallet, Tag, BarChart3, Sparkles, Calculator, Download } from 'lucide-react';
-import { api } from '../../lib/api';
+import { TrendingUp, Receipt, Wallet, Tag, BarChart3, Sparkles, Calculator, Download, WifiOff } from 'lucide-react';
+import { api, shouldFallBackOffline } from '../../lib/api';
+import { getOfflineReportSummaryAndBreakdown } from '../../lib/offlineData';
 import { formatMoney, formatNumber, formatBucket, paymentLabel, localIsoDate, daysAgoLocalIso } from '../../lib/format';
 import { Skeleton, SkeletonStats } from '../../components/ui/Skeleton';
 import { RevenueTrend, ChartLegend, RankedBars, TrendTable, SERIES } from '../../components/ui/Chart';
@@ -49,6 +50,7 @@ export default function Reports() {
   const [tab, setTab] = useState<'product' | 'category' | 'seller' | 'payment'>('product');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
 
   const presets = [
     { key: 'today', label: t('sales.today'), days: 0, group: 'day' as Group },
@@ -71,13 +73,23 @@ export default function Reports() {
     try {
       const query = `from=${from}&to=${to}`;
       const [s, b] = await Promise.all([
-        api.get<Summary>(`/reports/summary?${query}&group=${group}`),
-        api.get<Breakdown>(`/reports/breakdown?${query}`),
+        api.get<Summary>(`/reports/summary?${query}&group=${group}`, { timeout: 5000 }),
+        api.get<Breakdown>(`/reports/breakdown?${query}`, { timeout: 5000 }),
       ]);
       setSummary(s);
       setBreakdown(b);
+      setOffline(false);
     } catch (err: any) {
-      setError(err.message || 'Could not load reports');
+      if (shouldFallBackOffline(err)) {
+        try {
+          const local = await getOfflineReportSummaryAndBreakdown({ from, to, group });
+          setSummary(local.summary);
+          setBreakdown(local.breakdown);
+          setOffline(true);
+          return;
+        } catch {}
+      }
+      setError(err?.message || 'Could not load reports');
     } finally {
       setLoading(false);
     }
@@ -161,6 +173,15 @@ export default function Reports() {
         <ZReportExpenses onExpensesChanged={load} />
       ) : (
         <>
+          {offline && (
+            <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
+              <WifiOff size={14} className="shrink-0 text-amber-600" />
+              <span className="flex-1">{t('dash.offlineNotice')}</span>
+              <button onClick={load} className="shrink-0 font-bold underline">
+                {t('common.retry')}
+              </button>
+            </div>
+          )}
           {/* Period */}
       <div className="space-y-2">
         <div className="flex gap-1.5 overflow-x-auto scrollbar-none -mx-1 px-1 pb-0.5">

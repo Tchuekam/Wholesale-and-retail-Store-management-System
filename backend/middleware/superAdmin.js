@@ -9,6 +9,41 @@ const DEFAULT_EMAIL = 'owner@magida.app';
 
 let _notConfiguredNoticePrinted = false;
 
+// Brute-force protection for direct `x-command-center-key` / auth failures on
+// all Command Center routes (not only /auth/login).
+const KEY_FAIL_WINDOW_MS = 15 * 60 * 1000;
+const KEY_FAIL_MAX = 10;
+const failedKeyAttempts = new Map();
+
+function checkKeyRateLimit(ip) {
+  const now = Date.now();
+  const entry = failedKeyAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) return { allowed: true };
+  if (entry.count >= KEY_FAIL_MAX) {
+    return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  return { allowed: true };
+}
+
+function recordKeyFailure(ip) {
+  const now = Date.now();
+  const entry = failedKeyAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    failedKeyAttempts.set(ip, { count: 1, resetAt: now + KEY_FAIL_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+  if (failedKeyAttempts.size > 5000) {
+    for (const [k, v] of failedKeyAttempts) {
+      if (v.resetAt <= now) failedKeyAttempts.delete(k);
+    }
+  }
+}
+
+function clearKeyFailures(ip) {
+  failedKeyAttempts.delete(ip);
+}
+
 function sha256Hex(value) {
   return crypto.createHash('sha256').update(String(value)).digest('hex');
 }
@@ -152,13 +187,24 @@ async function requireSuperAdmin(req, res, next) {
     });
   }
 
-  // Allow direct header key auth when SUPER_ADMIN_KEY is configured
+  // Allow direct header key auth when SUPER_ADMIN_KEY is configured (rate-limited against brute force)
   const headerKey = req.headers['x-command-center-key'];
-  if (typeof headerKey === 'string' && headerKey.trim() && cfg.accessKey) {
-    if (timingSafeStringMatch(headerKey.trim(), cfg.accessKey)) {
+  if (typeof headerKey === 'string' && headerKey.trim()) {
+    const ip = extractClientIp(req);
+    const limit = checkKeyRateLimit(ip);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+      return res.status(429).json({
+        error: 'Too many invalid Command Center key attempts. Please wait before trying again.',
+        retryAfterSeconds: limit.retryAfterSeconds,
+      });
+    }
+    if (cfg.accessKey && timingSafeStringMatch(headerKey.trim(), cfg.accessKey)) {
+      clearKeyFailures(ip);
       req.superAdmin = { email: cfg.email, name: 'Platform Owner', jti: null, exp: null };
       return next();
     }
+    recordKeyFailure(ip);
     return res.status(401).json({ error: 'Invalid Command Center access key' });
   }
 

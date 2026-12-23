@@ -4,9 +4,13 @@ const { requireAuth, requireManager } = require('../middleware/auth');
 const { applyStockMovement, signedQuantity } = require('../lib/stock');
 const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
 
+const { STORE_TZ: TZ } = require('../lib/storeTime');
+const localDate = (col) => `(${col} AT TIME ZONE '${TZ}')::date`;
+
 const router = express.Router();
 
 const ADJUSTMENT_TYPES = ['restock', 'damage', 'loss', 'adjustment', 'return'];
+const MAX_QUANTITY = 999999;
 
 // GET /api/inventory/movements?product_id=&type=&from=&to=&limit=&offset=
 router.get('/movements', requireAuth, requireManager, async (req, res) => {
@@ -29,12 +33,12 @@ router.get('/movements', requireAuth, requireManager, async (req, res) => {
   if (req.query.from) {
     if (!isValidIsoDate(String(req.query.from))) return res.status(400).json({ error: 'Invalid from date (expected YYYY-MM-DD)' });
     params.push(String(req.query.from).trim());
-    filters.push(`m.created_at >= $${params.length}::date`);
+    filters.push(`${localDate('m.created_at')} >= $${params.length}`);
   }
   if (req.query.to) {
     if (!isValidIsoDate(String(req.query.to))) return res.status(400).json({ error: 'Invalid to date (expected YYYY-MM-DD)' });
     params.push(String(req.query.to).trim());
-    filters.push(`m.created_at < ($${params.length}::date + interval '1 day')`);
+    filters.push(`${localDate('m.created_at')} <= $${params.length}`);
   }
 
   params.push(limit, offset);
@@ -66,11 +70,17 @@ router.post('/adjust', requireAuth, requireManager, async (req, res) => {
   if (!ADJUSTMENT_TYPES.includes(type)) {
     return res.status(400).json({ error: `Type must be one of: ${ADJUSTMENT_TYPES.join(', ')}` });
   }
-  const magnitude = Math.abs(Number(quantity) || 0);
-  if (!magnitude) return res.status(400).json({ error: 'Quantity required' });
+  const rawQty = Number(quantity);
+  if (!Number.isFinite(rawQty) || rawQty === 0 || Math.abs(rawQty) > MAX_QUANTITY) {
+    return res.status(400).json({ error: 'Valid non-zero quantity required' });
+  }
+  if (type !== 'adjustment' && rawQty < 0) {
+    return res.status(400).json({ error: `Quantity for ${type} must be a positive number` });
+  }
+  const magnitude = Math.abs(rawQty);
 
   // A free-form correction can go either way; everything else has a fixed direction.
-  const delta = type === 'adjustment' ? Number(quantity) : signedQuantity(type, magnitude);
+  const delta = type === 'adjustment' ? rawQty : signedQuantity(type, magnitude);
   if (!delta) return res.status(400).json({ error: 'Quantity required' });
 
   const client = await pool.connect();

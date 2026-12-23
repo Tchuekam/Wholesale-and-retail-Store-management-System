@@ -1,5 +1,7 @@
 const path = require('path');
-require('dotenv').config({ path: path.join(__dirname, '.env') });
+if (process.env.NODE_ENV !== 'test') {
+  require('dotenv').config({ path: path.join(__dirname, '.env') });
+}
 const { Pool, types } = require('pg');
 
 // A DATE column (a due date, a receipt date) is a calendar day with no time

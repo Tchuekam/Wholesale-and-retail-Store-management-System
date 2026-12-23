@@ -117,16 +117,40 @@ router.get('/magida.apk', async (req, res) => {
   res.redirect(302, redirectUrl);
 });
 
-// GET /api/downloads/manifest — returns latest.json (local bundled release first, then remote fallback)
+// GET /api/downloads/manifest — returns canonical latest.json (local bundled release first, then remote fallback)
 router.get('/manifest', async (req, res) => {
   const channel = sanitizeChannel(req.query.channel);
   const now = Date.now();
+  const origin = `${req.protocol}://${req.get('host')}`;
+
+  function normalizeManifest(raw) {
+    const version = String(raw?.versionName || raw?.version || getAppVersion()).trim();
+    const versionCode = Number(raw?.versionCode) || getVersionCode(version);
+    const rawUrl = String(raw?.url || raw?.downloadUrl || '/downloads/MAGIDA-latest.apk').trim();
+    const absoluteUrl = /^https?:\/\//i.test(rawUrl)
+      ? rawUrl
+      : `${origin}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+    const bytes = Number(raw?.bytes || raw?.sizeBytes) || null;
+    const size = raw?.size || (bytes ? `${(bytes / (1024 * 1024)).toFixed(2)} MB` : undefined);
+    return {
+      ...raw,
+      version,
+      versionName: version,
+      versionCode,
+      url: absoluteUrl,
+      downloadUrl: absoluteUrl,
+      ...(bytes ? { bytes, sizeBytes: bytes } : {}),
+      ...(size ? { size } : {}),
+      minAndroid: raw?.minAndroid || '5.1',
+      channel,
+    };
+  }
 
   const localManifestPath = path.join(RELEASES_DIR, 'latest.json');
   if (fs.existsSync(localManifestPath)) {
     try {
       const localManifest = JSON.parse(fs.readFileSync(localManifestPath, 'utf8').replace(/^\uFEFF/, ''));
-      return res.json({ ...localManifest, channel });
+      return res.json(normalizeManifest(localManifest));
     } catch {
       // fall through
     }
@@ -135,7 +159,7 @@ router.get('/manifest', async (req, res) => {
   const cached = manifestCache.get(channel);
 
   if (cached && now - cached.fetched_at < MANIFEST_CACHE_MS) {
-    return res.json(cached.data);
+    return res.json(normalizeManifest(cached.data));
   }
 
   try {
@@ -147,21 +171,23 @@ router.get('/manifest', async (req, res) => {
     if (!response.ok) throw new Error(`Failed to fetch manifest: ${response.status}`);
     const manifest = await response.json();
     manifestCache.set(channel, { data: manifest, fetched_at: now });
-    res.json(manifest);
+    res.json(normalizeManifest(manifest));
   } catch (err) {
     if (cached) {
-      return res.json({ ...cached.data, stale: true });
+      return res.json({ ...normalizeManifest(cached.data), stale: true });
     }
     const version = getAppVersion();
-    res.status(200).json({
-      versionName: version,
-      versionCode: getVersionCode(version),
-      minAndroid: '5.1',
-      url: '/downloads/MAGIDA-latest.apk',
-      channel,
-      releasedAt: BUILD_TIME,
-      fallback: true,
-    });
+    res.status(200).json(
+      normalizeManifest({
+        versionName: version,
+        versionCode: getVersionCode(version),
+        minAndroid: '5.1',
+        url: '/downloads/MAGIDA-latest.apk',
+        channel,
+        releasedAt: BUILD_TIME,
+        fallback: true,
+      })
+    );
   }
 });
 

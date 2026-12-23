@@ -169,20 +169,24 @@ export async function fetchApkReleaseInfo(): Promise<ApkReleaseInfo> {
     minAndroid: '5.1',
     url: APP_APK_PATH,
   };
-  try {
-    const res = await fetch(APP_MANIFEST_PATH, { cache: 'no-store' });
-    if (!res.ok) return fallback;
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) return fallback;
-    const data = await res.json();
-    if (!data?.versionName) return fallback;
-    return {
-      versionName: String(data.versionName),
-      size: typeof data.size === 'string' ? data.size : undefined,
-      minAndroid: typeof data.minAndroid === 'string' ? data.minAndroid : '5.1',
-      url: APP_APK_PATH,
-    };
-  } catch {
-    return fallback;
+  for (const manifestUrl of [APP_MANIFEST_PATH, '/api/downloads/manifest']) {
+    try {
+      const res = await fetch(manifestUrl, { cache: 'no-store' });
+      if (!res.ok) continue;
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) continue;
+      const data = await res.json();
+      const versionName = data?.versionName || data?.version;
+      if (!versionName) continue;
+      return {
+        versionName: String(versionName),
+        size: typeof data.size === 'string' ? data.size : undefined,
+        minAndroid: typeof data.minAndroid === 'string' ? data.minAndroid : '5.1',
+        url: typeof data.url === 'string' && data.url.trim() ? data.url : APP_APK_PATH,
+      };
+    } catch {
+      continue;
+    }
   }
+  return fallback;
 }

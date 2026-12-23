@@ -1,15 +1,19 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Plus, Pencil, PackagePlus, Search, X, Trash2, Loader2, PackageX, Filter, RotateCcw, FileSpreadsheet, ScanEye, ScanLine, WifiOff,
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../../lib/api';
+import { db } from '../../db/dexie';
 import {
   getOfflineProducts,
   getOfflineCategories,
+  saveOfflineCategory,
   saveOfflineProduct,
   deleteOfflineProduct,
   adjustOfflineStock,
+  cacheOnlineProducts,
+  cacheOnlineCategories,
 } from '../../lib/offlineData';
 import { formatMoney, formatNumber } from '../../lib/format';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
@@ -73,8 +77,22 @@ export default function Products() {
         api.get<ProductRow[]>('/products?include_inactive=1', { timeout: 4000 }),
         api.get<Category[]>('/products/categories/all', { timeout: 4000 }),
       ]);
-      setProducts(Array.isArray(p) ? p : []);
-      setCategories(Array.isArray(c) ? c : []);
+      const serverProducts = Array.isArray(p) ? p : [];
+      const serverCategories = Array.isArray(c) ? c : [];
+      // Cache into Dexie while preserving unsynced offline items
+      await Promise.all([
+        cacheOnlineProducts(serverProducts as any).catch(() => {}),
+        cacheOnlineCategories(serverCategories).catch(() => {}),
+      ]);
+      // Merge unsynced negative-ID local rows so newly offline-created items remain visible before sync completes
+      const [localNegP, localNegC] = await Promise.all([
+        db.products.filter((item) => item.id < 0).toArray().catch(() => []),
+        db.categories.filter((item) => item.id < 0).toArray().catch(() => []),
+      ]);
+      const serverCatNames = new Set(serverCategories.map((cat) => cat.name.trim().toLowerCase()));
+      const extraCats = localNegC.filter((cat) => !serverCatNames.has(cat.name.trim().toLowerCase()));
+      setProducts([...(localNegP as any), ...serverProducts]);
+      setCategories([...serverCategories, ...extraCats].sort((a, b) => a.name.localeCompare(b.name)));
       setOffline(false);
     } catch (apiErr) {
       // The device's own copy stands in only when the store computer is out of
@@ -103,22 +121,33 @@ export default function Products() {
     load();
   }, [load]);
 
+  const deferredSearch = useDeferredValue(search);
+
+  // Pre-build lowercase search text once per catalog load so filtering 10,000+
+  // products stays fast on every keystroke.
+  const searchIndex = useMemo(
+    () =>
+      products.map((p) => ({
+        product: p,
+        haystack: `${p.name} ${p.sku ?? ''} ${p.barcode ?? ''} ${p.supplier ?? ''}`.toLowerCase(),
+      })),
+    [products]
+  );
+
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return products.filter((p) => {
-      if (!showInactive && !p.active) return false;
-      if (categoryFilter !== 'all' && p.category_id !== categoryFilter) return false;
-      if (stockFilter === 'low' && !(p.stock_quantity <= p.low_stock_threshold)) return false;
-      if (stockFilter === 'out' && p.stock_quantity > 0) return false;
-      if (!q) return true;
-      return (
-        p.name.toLowerCase().includes(q) ||
-        (p.sku ?? '').toLowerCase().includes(q) ||
-        (p.barcode ?? '').toLowerCase().includes(q) ||
-        (p.supplier ?? '').toLowerCase().includes(q)
-      );
-    });
-  }, [products, search, categoryFilter, stockFilter, showInactive]);
+    const q = deferredSearch.trim().toLowerCase();
+    const out: ProductRow[] = [];
+    for (const entry of searchIndex) {
+      const p = entry.product;
+      if (!showInactive && !p.active) continue;
+      if (categoryFilter !== 'all' && p.category_id !== categoryFilter) continue;
+      if (stockFilter === 'low' && !(p.stock_quantity <= p.low_stock_threshold)) continue;
+      if (stockFilter === 'out' && p.stock_quantity > 0) continue;
+      if (q && !entry.haystack.includes(q)) continue;
+      out.push(p);
+    }
+    return out;
+  }, [searchIndex, deferredSearch, categoryFilter, stockFilter, showInactive]);
 
   const filtersActive = categoryFilter !== 'all' || stockFilter !== 'all' || showInactive || search.trim() !== '';
 
@@ -126,7 +155,7 @@ export default function Products() {
   const rows = useIncrementalList(
     filtered,
     100,
-    `${search.trim().toLowerCase()}|${categoryFilter}|${stockFilter}|${showInactive}`
+    `${deferredSearch.trim().toLowerCase()}|${categoryFilter}|${stockFilter}|${showInactive}`
   );
 
   async function handleDelete(p: ProductRow) {
@@ -138,11 +167,16 @@ export default function Products() {
     });
     if (!ok) return;
     try {
-      try {
-        await api.del(`/products/${p.id}`, { timeout: 4000 });
-      } catch (err) {
-        if (!shouldFallBackOffline(err)) throw err;
+      if (p.id < 0) {
         await deleteOfflineProduct(p.id);
+      } else {
+        try {
+          await api.del(`/products/${p.id}`, { timeout: 4000 });
+          await db.products.update(p.id, { active: false, updated_at: new Date().toISOString() }).catch(() => {});
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await deleteOfflineProduct(p.id);
+        }
       }
       toast.success(t('products.removed', { name: p.name }));
       load();
@@ -153,11 +187,16 @@ export default function Products() {
 
   async function handleReactivate(p: ProductRow) {
     try {
-      try {
-        await api.put(`/products/${p.id}`, { ...p, active: true }, { timeout: 4000 });
-      } catch (err) {
-        if (!shouldFallBackOffline(err)) throw err;
+      if (p.id < 0) {
         await saveOfflineProduct({ ...p, active: true });
+      } else {
+        try {
+          await api.put(`/products/${p.id}`, { ...p, active: true }, { timeout: 4000 });
+          await db.products.update(p.id, { active: true, updated_at: new Date().toISOString() }).catch(() => {});
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await saveOfflineProduct({ ...p, active: true });
+        }
       }
       toast.success(t('products.restored', { name: p.name }));
       load();
@@ -583,11 +622,24 @@ function ProductModal({
 
   const margin = Number(price) > 0 && Number(cost) > 0 ? ((Number(price) - Number(cost)) / Number(price)) * 100 : null;
 
+  async function createCategoryByName(rawName: string): Promise<Category> {
+    const trimmed = rawName.trim();
+    try {
+      const c = await api.post<Category>('/products/categories', { name: trimmed }, { timeout: 4000 });
+      await db.categories.put({ id: Number(c.id), name: c.name }).catch(() => {});
+      return c;
+    } catch (err) {
+      if (!shouldFallBackOffline(err)) throw err;
+      return saveOfflineCategory(trimmed);
+    }
+  }
+
   async function addCategory() {
     if (!newCategory.trim()) return;
+    setError(null);
     setAddingCategory(true);
     try {
-      const c = await api.post<Category>('/products/categories', { name: newCategory.trim() });
+      const c = await createCategoryByName(newCategory);
       onCategoryAdded(c);
       setCategoryId(String(c.id));
       setNewCategory('');
@@ -612,11 +664,27 @@ function ProductModal({
     }
     setSaving(true);
     try {
+      // If the user typed a new category name without clicking "Add" first, save and select it automatically.
+      let effectiveCatId: number | null = categoryId ? Number(categoryId) : null;
+      let effectiveCatName: string | null =
+        effectiveCatId != null ? categories.find((c) => c.id === effectiveCatId)?.name ?? null : null;
+
+      if (newCategory.trim()) {
+        const createdCat = await createCategoryByName(newCategory);
+        onCategoryAdded(createdCat);
+        effectiveCatId = createdCat.id;
+        effectiveCatName = createdCat.name;
+        setCategoryId(String(createdCat.id));
+        setNewCategory('');
+      }
+
+      const stockChanged = !product || Number(stock || 0) !== Number(product.stock_quantity);
       const payload = {
         name: name.trim(),
         sku: sku.trim() || null,
         barcode: barcode.trim() || null,
-        category_id: categoryId ? Number(categoryId) : null,
+        category_id: effectiveCatId,
+        category_name: effectiveCatName,
         price: Number(price),
         cost: Number(cost || 0),
         stock_quantity: Number(stock || 0),
@@ -626,16 +694,58 @@ function ProductModal({
         image_url: imageUrl.trim() || null,
       };
 
-      try {
-        if (product) await api.put(`/products/${product.id}`, payload, { timeout: 4000 });
-        else await api.post('/products', payload, { timeout: 4000 });
-      } catch (err) {
-        if (!shouldFallBackOffline(err)) throw err;
+      if (product && product.id < 0) {
+        // Locally-created unsynced product — update Dexie + outbox directly
         await saveOfflineProduct({
           ...payload,
-          id: product?.id,
+          stock_quantity: stockChanged ? payload.stock_quantity : undefined,
+          id: product.id,
           local_id: (product as any)?.local_id,
         });
+      } else {
+        try {
+          // Omit stock_quantity on online metadata edits when the admin did not
+          // change stock so concurrent POS sales on other tills are never clobbered.
+          let onlinePayload: Record<string, any> = payload;
+          if (product && !stockChanged) {
+            const { stock_quantity: _omitStock, ...metaOnly } = payload;
+            onlinePayload = metaOnly;
+          }
+          const saved = product
+            ? await api.put<any>(`/products/${product.id}`, onlinePayload, { timeout: 4000 })
+            : await api.post<any>('/products', payload, { timeout: 4000 });
+          if (saved?.id) {
+            await db.products
+              .put({
+                id: Number(saved.id),
+                local_id: saved.local_id || (product as any)?.local_id || `srv-${saved.id}`,
+                name: saved.name ?? payload.name,
+                sku: saved.sku ?? null,
+                barcode: saved.barcode ?? null,
+                category_id: saved.category_id != null ? Number(saved.category_id) : effectiveCatId,
+                category_name: saved.category_name ?? effectiveCatName,
+                price: Number(saved.price ?? payload.price),
+                min_price: Number(saved.min_price ?? saved.price ?? payload.price),
+                cost: Number(saved.cost ?? payload.cost),
+                stock_quantity: Number(saved.stock_quantity ?? payload.stock_quantity),
+                unit: saved.unit || payload.unit,
+                low_stock_threshold: Number(saved.low_stock_threshold ?? payload.low_stock_threshold),
+                supplier: saved.supplier ?? null,
+                image_url: saved.image_url ?? null,
+                active: saved.active !== false,
+                updated_at: saved.updated_at || new Date().toISOString(),
+              })
+              .catch(() => {});
+          }
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await saveOfflineProduct({
+            ...payload,
+            stock_quantity: stockChanged ? payload.stock_quantity : undefined,
+            id: product?.id,
+            local_id: (product as any)?.local_id,
+          });
+        }
       }
 
       onSaved(payload.name, !product);
@@ -846,13 +956,26 @@ function RestockModal({
     setSaving(true);
     setError(null);
     try {
-      try {
-        await api.post(`/products/${product.id}/restock`, { quantity: Number(qty), note: note.trim() || undefined });
-      } catch (err) {
-        if (!shouldFallBackOffline(err)) throw err;
-        await adjustOfflineStock(product.id, Number(qty), note.trim() || t('products.restockDefaultNote'));
+      const qtyNum = Number(qty);
+      const cleanNote = note.trim() || t('products.restockDefaultNote');
+      if (product.id < 0) {
+        await adjustOfflineStock(product.id, qtyNum, cleanNote, 'restock');
+      } else {
+        try {
+          const updated = await api.post<any>(
+            `/products/${product.id}/restock`,
+            { quantity: qtyNum, note: note.trim() || undefined },
+            { timeout: 4000 }
+          );
+          if (updated?.stock_quantity != null) {
+            await db.products.update(product.id, { stock_quantity: Number(updated.stock_quantity) }).catch(() => {});
+          }
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await adjustOfflineStock(product.id, qtyNum, cleanNote, 'restock');
+        }
       }
-      onDone(Number(qty));
+      onDone(qtyNum);
     } catch (err: any) {
       setError(err?.message || t('products.restockFailed'));
     } finally {

@@ -20,7 +20,7 @@ import {
   clearStoreCacheForSwitch,
   META,
 } from '../db/dexie';
-import { getPairedStore, setPairedStore } from './devicePairing';
+import { getDeviceToken, getPairedStore, setPairedStore } from './devicePairing';
 import { lockAdmin, setAdminPin } from './adminPin';
 import {
   clearSession,
@@ -238,9 +238,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // `/auth/me` returns an equal profile almost every time. Keeping the same
     // object stops every screen and effect that depends on it from re-running.
     setStore((prev) => (prev && JSON.stringify(prev) === serialized ? prev : nextStore));
-    setPairedStore(nextStore);
+    // Only sync paired-device store metadata when this device actually holds a
+    // device token for the same store, never overwriting pairing state on login.
+    const paired = getPairedStore();
+    if (getDeviceToken() && (!paired || Number(paired.id) === Number(nextStore.id))) {
+      setPairedStore(nextStore);
+    }
     setJsonMeta(META.storeProfile, nextStore);
   }, []);
+
+  /**
+   * Guard cross-store logins: if this device already holds cached data for a
+   * different store, refuse to switch while unsynced sales/outbox items remain
+   * (fail closed), and wipe old-store tables/credentials once safe.
+   */
+  const prepareStoreTransition = useCallback(
+    async (nextStoreId: number | null | undefined) => {
+      if (!nextStoreId) return;
+      let previousStoreId: number | null = store?.id ?? null;
+      if (!previousStoreId) {
+        try {
+          const raw = localStorage.getItem(STORE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed?.id) previousStoreId = Number(parsed.id);
+          }
+        } catch {}
+      }
+      if (!previousStoreId) {
+        const cachedMeta = await getJsonMeta<StoreProfile>(META.storeProfile).catch(() => null);
+        if (cachedMeta?.id) previousStoreId = Number(cachedMeta.id);
+      }
+      if (previousStoreId && Number(previousStoreId) !== Number(nextStoreId)) {
+        const pending = await getPendingSyncCount();
+        if (pending > 0) {
+          throw new ApiError(`PENDING_SYNC:${pending}`, 409, false);
+        }
+        await clearStoreCacheForSwitch();
+      }
+    },
+    [store?.id]
+  );
 
   const persistStores = useCallback((nextStores: StoreSummary[] | undefined) => {
     if (!Array.isArray(nextStores)) return;
@@ -625,7 +663,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         updateUser(res.user);
       }
     } catch {
-      // Offline or transient — the cached profile stays valid.
+      // Offline or transient — re-read local cached profile in case Settings edited it offline.
+      try {
+        const localRaw = localStorage.getItem(STORE_KEY);
+        const localParsed = localRaw ? (JSON.parse(localRaw) as StoreProfile) : await getJsonMeta<StoreProfile>(META.storeProfile);
+        if (localParsed && epoch === sessionEpoch.current && readSession()) {
+          persistStore(localParsed);
+        }
+      } catch {}
     }
   }, [persistStore, updateUser]);
 
@@ -737,6 +782,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           password,
           device_id: deviceId,
         });
+        await prepareStoreTransition(res.store?.id ?? res.user.store_id);
         sessionEpoch.current += 1;
         setToken(res.token);
         persist(res.user, res.store ?? DEFAULT_STORE, { kind: 'account' });
@@ -744,6 +790,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setOfflineSession(false);
         await rememberCredential(email, password, res.token, res.user, false);
         await db.meta.delete(META.cart);
+        await db.meta.delete(META.permissions).catch(() => {});
         return;
       } catch (err) {
         const unreachable = err instanceof ApiError && err.offline;
@@ -761,7 +808,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setOfflineSession(true);
       }
     },
-    [persist, store]
+    [persist, persistStores, prepareStoreTransition, store]
   );
 
   const loginWithPin = useCallback(
@@ -774,6 +821,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           pin,
           device_id: deviceId,
         });
+        await prepareStoreTransition(res.store?.id ?? res.user.store_id);
         sessionEpoch.current += 1;
         setToken(res.token);
         persist(res.user, res.store ?? DEFAULT_STORE, { kind: 'account' });
@@ -781,6 +829,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setOfflineSession(false);
         await rememberCredential(res.user.email, pin, res.token, res.user, true);
         await db.meta.delete(META.cart);
+        await db.meta.delete(META.permissions).catch(() => {});
         return;
       } catch (err) {
         const unreachable = err instanceof ApiError && err.offline;
@@ -798,7 +847,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setOfflineSession(true);
       }
     },
-    [persist, store]
+    [persist, persistStores, prepareStoreTransition, store]
   );
 
   /**
@@ -831,6 +880,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         persist(res.user, res.store ?? store ?? DEFAULT_STORE, { kind: 'account' });
         setOfflineSession(false);
         await db.meta.delete(META.cart);
+        await db.meta.delete(META.permissions).catch(() => {});
         return;
       } catch (err) {
         // Fall back to a local session when the hub cannot answer, which covers
@@ -856,6 +906,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         persist({ ...staff, is_guest: false }, cachedStore, { kind: 'account', offline: true });
         setOfflineSession(true);
         await db.meta.delete(META.cart);
+        await db.meta.delete(META.permissions).catch(() => {});
       }
     },
     [persist, store]
@@ -887,15 +938,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         };
       }
 
+      await prepareStoreTransition(res.store?.id ?? res.user.store_id);
       sessionEpoch.current += 1;
       setToken(res.token);
       persist(res.user, res.store ?? DEFAULT_STORE, { kind: 'account', offline: false });
       if (res.stores) persistStores(res.stores);
       setOfflineSession(false);
-      await db.meta.delete(META.cart).catch(() => {});
+      await db.meta.bulkDelete([META.cart, META.permissions]).catch(() => {});
       return { status: 'signed_in' };
     },
-    [persist, persistStores]
+    [persist, persistStores, prepareStoreTransition]
   );
 
   const completeGoogleSignup = useCallback(
@@ -907,6 +959,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       address?: string;
       pin?: string;
     }) => {
+      const pending = await getPendingSyncCount();
+      if (pending > 0) {
+        throw new ApiError(`PENDING_SYNC:${pending}`, 409, false);
+      }
       const res = await api.post<{
         ok: boolean;
         token: string;
@@ -916,7 +972,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }>('/auth/google/complete-signup', data, { timeout: 15000, noRetry: true });
 
       sessionEpoch.current += 1;
-      await clearStoreCacheForSwitch().catch(() => {});
+      await clearStoreCacheForSwitch();
       setToken(res.token);
       persist(res.user, res.store ?? DEFAULT_STORE, { kind: 'account', offline: false });
       persistStores(res.stores);
@@ -959,7 +1015,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const switchStore = useCallback(
     async (storeId: number) => {
-      const pending = await getPendingSyncCount().catch(() => 0);
+      const pending = await getPendingSyncCount();
       if (pending > 0) {
         const err = new ApiError(
           `PENDING_SYNC:${pending}`,
@@ -977,7 +1033,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }>('/auth/stores/switch', { store_id: storeId }, { timeout: 15000, noRetry: true });
 
       sessionEpoch.current += 1;
-      await clearStoreCacheForSwitch().catch(() => {});
+      await clearStoreCacheForSwitch();
       setToken(res.token);
       persist(res.user, res.store, { kind: 'account', offline: false });
       persistStores(res.stores);
@@ -990,7 +1046,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const createStore = useCallback(
     async (data: { name: string; currency: string; phone?: string; address?: string }) => {
-      const pending = await getPendingSyncCount().catch(() => 0);
+      const pending = await getPendingSyncCount();
       if (pending > 0) {
         throw new ApiError(`PENDING_SYNC:${pending}`, 409, false);
       }
@@ -1003,7 +1059,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }>('/auth/stores', data, { timeout: 15000, noRetry: true });
 
       sessionEpoch.current += 1;
-      await clearStoreCacheForSwitch().catch(() => {});
+      await clearStoreCacheForSwitch();
       setToken(res.token);
       persist(res.user, res.store, { kind: 'account', offline: false });
       persistStores(res.stores);

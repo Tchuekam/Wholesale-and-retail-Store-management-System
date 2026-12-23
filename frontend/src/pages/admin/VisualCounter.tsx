@@ -143,6 +143,8 @@ export default function VisualCounter() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const arCanvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
+  const cameraReqIdRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const teachFileInputRef = useRef<HTMLInputElement>(null);
   const barcodeCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -261,24 +263,30 @@ export default function VisualCounter() {
           }));
         setSignatures(mapped);
 
-        // Sync signatures to Dexie so Visual Memory works 100% offline
+        // Sync signatures to Dexie while preserving locally-trained offline signatures
         try {
+          const localOnly = await db.visualSignatures.filter((s) => s.server_id == null).toArray();
           await db.visualSignatures.clear();
-          if (mapped.length > 0) {
-            await db.visualSignatures.bulkPut(
-              mapped.map((m) => ({
-                id: m.id,
-                server_id: Number(m.id) || null,
-                product_id: m.product_id,
-                product_name: m.product_name,
-                category_id: m.category_id,
-                category_name: m.category_name,
-                embedding: m.embedding,
-                thumbnail_url: m.thumbnail_url,
-                label: m.label,
-                created_at: m.created_at || new Date().toISOString(),
-              }))
-            );
+          const toStore = [
+            ...mapped.map((m) => ({
+              id: m.id,
+              server_id: Number(m.id) || null,
+              product_id: m.product_id,
+              product_name: m.product_name,
+              category_id: m.category_id,
+              category_name: m.category_name,
+              embedding: m.embedding,
+              thumbnail_url: m.thumbnail_url,
+              label: m.label,
+              created_at: m.created_at || new Date().toISOString(),
+            })),
+            ...localOnly,
+          ];
+          if (toStore.length > 0) {
+            await db.visualSignatures.bulkPut(toStore);
+          }
+          if (localOnly.length > 0) {
+            setSignatures([...localOnly, ...mapped]);
           }
         } catch {
           // ignore local Dexie quota issues
@@ -322,12 +330,22 @@ export default function VisualCounter() {
   const stopCamera = useCallback(() => {
     streamRef.current?.getTracks().forEach((tr) => tr.stop());
     streamRef.current = null;
+    cameraReqIdRef.current += 1;
     setTorchOn(false);
     setLiveDetections([]);
   }, []);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cameraReqIdRef.current += 1;
+    };
+  }, []);
+
   const startCamera = useCallback(async () => {
     stopCamera();
+    const reqId = ++cameraReqIdRef.current;
     setFrozenUrl(null);
     frozenCanvasRef.current = null;
 
@@ -342,16 +360,26 @@ export default function VisualCounter() {
         video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       });
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
       streamRef.current = stream;
       const video = videoRef.current;
       if (video) {
         video.srcObject = stream;
-        await video.play();
+        await video.play().catch(() => {});
+      }
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        if (streamRef.current === stream) streamRef.current = null;
+        return;
       }
       const track = stream.getVideoTracks()[0];
       setTorchAvailable(Boolean((track?.getCapabilities?.() as any)?.torch));
       setCameraPhase('live');
     } catch (err: any) {
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current) return;
       if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
         setCameraPhase('denied');
       } else {
@@ -374,9 +402,6 @@ export default function VisualCounter() {
   function selectMode(next: CounterMode) {
     setCounterMode(next);
     setSearchParams(next === 'digitize' ? {} : { mode: next }, { replace: true });
-    if (next !== 'digitize' && next !== 'receipt' && cameraPhase === 'frozen') {
-      startCamera();
-    }
   }
 
   // Real-Time AR Neural Detection Loop (~5 FPS) when live + visual mode + detector ready
@@ -880,6 +905,35 @@ export default function VisualCounter() {
     const prod = products.find((p) => p.id === productId);
     if (!prod) throw new Error('Product not found');
 
+    if (productId < 0) {
+      const localId = generateUuid();
+      const entry: VisualSignatureEntry = {
+        id: localId,
+        product_id: productId,
+        product_name: prod.name,
+        category_id: prod.category_id ?? null,
+        category_name: prod.category_name ?? null,
+        embedding,
+        thumbnail_url: thumbnailUrl,
+        label: label || prod.name,
+        created_at: new Date().toISOString(),
+      };
+      setSignatures((prev) => [entry, ...prev]);
+      await db.visualSignatures.put({
+        id: localId,
+        server_id: null,
+        product_id: entry.product_id,
+        product_name: entry.product_name,
+        category_id: entry.category_id,
+        category_name: entry.category_name,
+        embedding: entry.embedding,
+        thumbnail_url: entry.thumbnail_url,
+        label: entry.label,
+        created_at: entry.created_at || new Date().toISOString(),
+      });
+      return entry;
+    }
+
     try {
       const res = await api.post<{ signature: any }>(
         '/vision/signatures',
@@ -1306,14 +1360,26 @@ export default function VisualCounter() {
         let created = 0;
         for (const it of actionable) {
           if (it.matched_product_id) {
-            if (applyMode !== 'categorize_only') {
+            if (applyMode === 'categorize_only') {
+              const existing = await db.products.get(it.matched_product_id);
+              if (existing && (it.category_id || it.category_name)) {
+                await saveOfflineProduct({
+                  ...existing,
+                  category_id: it.category_id ?? null,
+                  category_name: it.category_name ?? null,
+                  stock_quantity: undefined,
+                });
+                updated++;
+              }
+            } else {
               const cur = Number(it.current_stock ?? 0);
               const delta = applyMode === 'set_stock' ? it.count - cur : it.count;
               if (delta !== 0) {
                 await adjustOfflineStock(
                   it.matched_product_id,
                   delta,
-                  applyMode === 'add_stock' ? 'Visual camera restock (offline)' : 'Visual camera stocktake (offline)'
+                  applyMode === 'add_stock' ? 'Visual camera restock (offline)' : 'Visual camera stocktake (offline)',
+                  applyMode === 'add_stock' ? 'restock' : 'adjustment'
                 );
                 updated++;
               }

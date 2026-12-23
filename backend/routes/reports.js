@@ -1,10 +1,12 @@
 const express = require('express');
 const pool = require('../db');
-const { requireAuth, requireManager } = require('../middleware/auth');
+const { requireAuth, requireUserSession, requireManager } = require('../middleware/auth');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const { applyStockMovement } = require('../lib/stock');
 const { buildBriefing } = require('../lib/briefing');
 const { computeBusinessPredictions } = require('../lib/predictions');
+const { pointsForSale } = require('../lib/forecast');
+const { linkCustomer } = require('./sync');
 const { aiPool } = require('../lib/aiFallbackPool');
 const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
 
@@ -50,8 +52,9 @@ function dateRange(query) {
   return { from, to };
 }
 
-/** Shared WHERE fragment: sales for this store inside [from, to] local dates. */
-const IN_RANGE = `s.store_id = $1 AND ${localDate('s.created_at')} BETWEEN $2 AND $3`;
+/** Shared WHERE fragment: completed sales for this store inside [from, to] local dates. */
+const COMPLETED = `COALESCE(s.status, 'completed') = 'completed'`;
+const IN_RANGE = `s.store_id = $1 AND ${COMPLETED} AND ${localDate('s.created_at')} BETWEEN $2 AND $3`;
 
 // ---------------------------------------------------------------------------
 // GET /api/reports/dashboard — everything the owner needs at a glance
@@ -65,14 +68,14 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
         `SELECT COALESCE(SUM(total), 0) AS revenue,
                 COUNT(*) AS sales_count,
                 COALESCE(SUM(discount), 0) AS discount
-         FROM sales s WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}`,
+         FROM sales s WHERE s.store_id = $1 AND ${COMPLETED} AND ${localDate('s.created_at')} = ${today()}`,
         [storeId]
       ),
       pool.query(
         `SELECT COALESCE(SUM(si.cost_price * si.quantity), 0) AS cogs,
                 COALESCE(SUM(si.quantity), 0) AS units_sold
          FROM sale_items si JOIN sales s ON s.id = si.sale_id
-         WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}`,
+         WHERE s.store_id = $1 AND ${COMPLETED} AND ${localDate('s.created_at')} = ${today()}`,
         [storeId]
       ),
       pool.query(
@@ -85,22 +88,22 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
       pool.query(
         `SELECT si.product_name, SUM(si.quantity) AS units_sold, SUM(si.subtotal) AS revenue
          FROM sale_items si JOIN sales s ON s.id = si.sale_id
-         WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
+         WHERE s.store_id = $1 AND ${COMPLETED} AND ${localDate('s.created_at')} = ${today()}
          GROUP BY si.product_name ORDER BY revenue DESC LIMIT 5`,
         [storeId]
       ),
       pool.query(
-        `SELECT COALESCE(u.name, 'Unknown Seller') AS seller_name, COUNT(*) AS sales_count, COALESCE(SUM(s.total), 0) AS revenue
+        `SELECT u.id AS seller_id, COALESCE(u.name, 'Unknown Seller') AS seller_name, COUNT(*) AS sales_count, COALESCE(SUM(s.total), 0) AS revenue
          FROM sales s LEFT JOIN users u ON u.id = s.seller_id
-         WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
-         GROUP BY u.name ORDER BY revenue DESC`,
+         WHERE s.store_id = $1 AND ${COMPLETED} AND ${localDate('s.created_at')} = ${today()}
+         GROUP BY u.id, u.name ORDER BY revenue DESC`,
         [storeId]
       ),
       pool.query(
         `SELECT s.id, s.local_id, s.receipt_number, s.total, s.payment_method, s.created_at, COALESCE(u.name, 'Unknown Seller') AS seller_name,
                 (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) AS item_count
          FROM sales s LEFT JOIN users u ON u.id = s.seller_id
-         WHERE s.store_id = $1 ORDER BY s.created_at DESC LIMIT 8`,
+         WHERE s.store_id = $1 AND ${COMPLETED} ORDER BY s.created_at DESC LIMIT 8`,
         [storeId]
       ),
       pool.query(
@@ -112,7 +115,7 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
       ),
       pool.query(
         `SELECT payment_method, COUNT(*) AS sales_count, COALESCE(SUM(total), 0) AS revenue
-         FROM sales s WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
+         FROM sales s WHERE s.store_id = $1 AND ${COMPLETED} AND ${localDate('s.created_at')} = ${today()}
          GROUP BY payment_method ORDER BY revenue DESC`,
         [storeId]
       ),
@@ -126,7 +129,7 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
                 COALESCE(SUM(s.total), 0) AS revenue,
                 COUNT(*) AS sales_count
          FROM sales s
-         WHERE s.store_id = $1 AND ${localDate('s.created_at')} = ${today()}
+         WHERE s.store_id = $1 AND ${COMPLETED} AND ${localDate('s.created_at')} = ${today()}
          GROUP BY slot ORDER BY slot ASC`,
         [storeId]
       ),
@@ -168,7 +171,7 @@ router.get('/dashboard', requireAuth, requireManager, async (req, res) => {
     today_discount: Number(totals.rows[0].discount),
     today_gross_profit: grossProfit,
     today_net_profit: netProfit,
-    today_profit: Math.max(0, netProfit),
+    today_profit: netProfit,
     today_expenses: todayExpenses,
     today_units_sold: Number(cogs.rows[0].units_sold),
     hourly_sales: hourlySales,
@@ -237,7 +240,7 @@ router.get('/predictions', requireAuth, requireManager, async (req, res) => {
                 COALESCE(SUM(s.total), 0) AS revenue,
                 COALESCE(SUM(s.discount), 0) AS discount
          FROM sales s
-         WHERE s.store_id = $1 AND ${localDate('s.created_at')} >= (${today()} - interval '89 days')::date
+         WHERE s.store_id = $1 AND ${COMPLETED} AND ${localDate('s.created_at')} >= (${today()} - interval '89 days')::date
          GROUP BY 1
        ) d
        LEFT JOIN (
@@ -245,7 +248,7 @@ router.get('/predictions', requireAuth, requireManager, async (req, res) => {
                 COALESCE(SUM(si.cost_price * si.quantity), 0) AS cogs,
                 COALESCE(SUM(si.quantity), 0) AS units_sold
          FROM sale_items si JOIN sales s ON s.id = si.sale_id
-         WHERE s.store_id = $1 AND ${localDate('s.created_at')} >= (${today()} - interval '89 days')::date
+         WHERE s.store_id = $1 AND ${COMPLETED} AND ${localDate('s.created_at')} >= (${today()} - interval '89 days')::date
          GROUP BY 1
        ) c ON c.date = d.date
        ORDER BY d.date ASC`,
@@ -263,7 +266,8 @@ router.get('/predictions', requireAuth, requireManager, async (req, res) => {
     pool.query(
       `SELECT p.id, p.name, p.unit, p.price, p.cost, p.stock_quantity, p.low_stock_threshold,
               p.supplier_id, sup.name AS supplier_name, COALESCE(sup.lead_time_days, 3) AS lead_time_days,
-              p.reorder_point, p.reorder_quantity,
+              p.reorder_point, p.reorder_quantity, p.created_at,
+              EXTRACT(EPOCH FROM (now() - p.created_at)) / 86400.0 AS age_days,
               COALESCE(cat.name, 'Uncategorised') AS category_name,
               COALESCE(v.units_14d, 0) AS units_sold_window,
               CASE WHEN v.last_sale_at IS NULL THEN NULL
@@ -276,7 +280,7 @@ router.get('/predictions', requireAuth, requireManager, async (req, res) => {
                 SUM(CASE WHEN s.created_at >= now() - interval '14 days' THEN si.quantity ELSE 0 END) AS units_14d,
                 MAX(s.created_at) AS last_sale_at
          FROM sale_items si JOIN sales s ON s.id = si.sale_id
-         WHERE s.store_id = $1 AND si.product_id IS NOT NULL
+         WHERE s.store_id = $1 AND ${COMPLETED} AND si.product_id IS NOT NULL
          GROUP BY si.product_id
        ) v ON v.product_id = p.id
        WHERE p.store_id = $1 AND p.active = true`,
@@ -291,7 +295,7 @@ router.get('/predictions', requireAuth, requireManager, async (req, res) => {
        JOIN sales s ON s.id = si.sale_id
        LEFT JOIN products p ON p.id = si.product_id
        LEFT JOIN categories cat ON cat.id = p.category_id
-       WHERE s.store_id = $1 AND s.created_at >= now() - interval '28 days'
+       WHERE s.store_id = $1 AND ${COMPLETED} AND s.created_at >= now() - interval '28 days'
        GROUP BY 1`,
       [storeId]
     ),
@@ -305,16 +309,17 @@ router.get('/predictions', requireAuth, requireManager, async (req, res) => {
     ),
     pool.query(
       `SELECT payment_method, COUNT(*) AS sales_count, COALESCE(SUM(total), 0) AS revenue
-       FROM sales
-       WHERE store_id = $1 AND created_at >= now() - interval '30 days'
+       FROM sales s
+       WHERE s.store_id = $1 AND ${COMPLETED} AND s.created_at >= now() - interval '30 days'
        GROUP BY payment_method
        ORDER BY revenue DESC`,
       [storeId]
     ),
     pool.query(
-      `SELECT COALESCE(SUM(expected_total), 0) AS pending_total
-       FROM purchase_orders
-       WHERE store_id = $1 AND status IN ('draft', 'sent', 'partial')`,
+      `SELECT COALESCE(SUM(GREATEST(0, (i.quantity_ordered - i.quantity_received) * i.unit_cost)), 0) AS pending_total
+       FROM purchase_orders po
+       JOIN purchase_order_items i ON i.purchase_order_id = po.id
+       WHERE po.store_id = $1 AND po.status IN ('draft', 'sent', 'partial')`,
       [storeId]
     ),
     pool.query(
@@ -578,7 +583,7 @@ router.get('/sales/list', requireAuth, requireManager, async (req, res) => {
 });
 
 // GET /api/reports/my-sales — a seller's own sales as the server has them
-router.get('/my-sales', requireAuth, async (req, res) => {
+router.get('/my-sales', requireAuth, requireUserSession, async (req, res) => {
   const { rows } = await pool.query(
     `SELECT s.id, s.local_id, s.receipt_number, s.total, s.discount, s.payment_method,
             s.created_at, s.status,
@@ -597,8 +602,8 @@ router.get('/my-sales', requireAuth, async (req, res) => {
 });
 
 // GET /api/reports/sales/:id — one transaction with its lines (receipt detail).
-// Sellers may only open their own.
-router.get('/sales/:id', requireAuth, async (req, res) => {
+// Sellers may only open their own and never receive wholesale cost_price.
+router.get('/sales/:id', requireAuth, requireUserSession, async (req, res) => {
   const saleId = parsePositiveInt(req.params.id);
   if (!saleId) return res.status(400).json({ error: 'Invalid sale ID' });
   const sale = await pool.query(
@@ -610,7 +615,8 @@ router.get('/sales/:id', requireAuth, async (req, res) => {
     [saleId, req.user.store_id]
   );
   if (!sale.rows[0]) return res.status(404).json({ error: 'Sale not found' });
-  if (req.user.role === 'seller' && sale.rows[0].seller_id !== req.user.id) {
+  const isManagerOrAdmin = req.user.role === 'admin' || req.user.role === 'manager';
+  if (!isManagerOrAdmin && Number(sale.rows[0].seller_id) !== Number(req.user.id)) {
     return res.status(403).json({ error: 'You can only view your own sales' });
   }
   const items = await pool.query(
@@ -618,7 +624,10 @@ router.get('/sales/:id', requireAuth, async (req, res) => {
      FROM sale_items WHERE sale_id = $1 ORDER BY id ASC`,
     [saleId]
   );
-  res.json({ ...sale.rows[0], items: items.rows });
+  const safeItems = isManagerOrAdmin
+    ? items.rows
+    : items.rows.map(({ cost_price: _omit, ...rest }) => rest);
+  res.json({ ...sale.rows[0], items: safeItems });
 });
 
 // PUT /api/reports/sales/:id — Edit an already-saved receipt/sale safely.
@@ -655,10 +664,11 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
   const nextItems = [];
   for (const raw of body.items) {
     const name = cleanText(raw?.product_name, 200);
-    const qty = Math.min(Math.abs(Number(raw?.quantity) || 0), MAX_QTY);
-    if (!name || qty <= 0) continue;
+    const rawQty = Number(raw?.quantity);
+    if (!name || !Number.isFinite(rawQty) || rawQty <= 0) continue;
+    const roundedQty = Math.round(Math.min(rawQty, MAX_QTY) * 100) / 100;
+    if (roundedQty <= 0) continue;
     const unitPrice = clamp(raw?.unit_price, 0);
-    const roundedQty = Math.round(qty * 100) / 100;
     const subtotal = clamp(Math.round(unitPrice * roundedQty * 100) / 100, 0);
     const pid = Number.isInteger(Number(raw?.product_id)) && Number(raw?.product_id) > 0 ? Number(raw.product_id) : null;
     nextItems.push({
@@ -667,7 +677,10 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
       category_name: cleanText(raw?.category_name, 100),
       quantity: roundedQty,
       unit_price: unitPrice,
-      cost_price: raw?.cost_price !== undefined && raw?.cost_price !== null ? clamp(raw.cost_price, 0) : null,
+      cost_price:
+        raw?.cost_price !== undefined && raw?.cost_price !== null && raw?.cost_price !== ''
+          ? clamp(raw.cost_price, 0)
+          : null,
       subtotal,
     });
   }
@@ -687,6 +700,10 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
     if (!existingSale) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Sale not found' });
+    }
+    if (existingSale.status && existingSale.status !== 'completed') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: `Cannot edit a sale with status '${existingSale.status}'` });
     }
 
     const oldItemsRes = await client.query(
@@ -714,14 +731,19 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
       for (const r of prodRes.rows) prodMap.set(Number(r.id), r);
     }
 
-    // Preserve historical cost_price for items already on the receipt when unchanged
+    // Preserve historical cost_price for items already on the receipt (including unlinked lines)
     const oldCostByProduct = new Map();
+    const oldCostByName = new Map();
     const oldQtyByProduct = new Map();
     for (const oi of oldItems) {
       const pid = oi.product_id ? Number(oi.product_id) : null;
+      const cVal = Number(oi.cost_price ?? 0);
+      if (oi.product_name && !oldCostByName.has(oi.product_name.toLowerCase())) {
+        oldCostByName.set(oi.product_name.toLowerCase(), cVal);
+      }
       if (pid && prodMap.has(pid)) {
         oldQtyByProduct.set(pid, (oldQtyByProduct.get(pid) || 0) + Number(oi.quantity));
-        if (!oldCostByProduct.has(pid)) oldCostByProduct.set(pid, Number(oi.cost_price || 0));
+        if (!oldCostByProduct.has(pid)) oldCostByProduct.set(pid, cVal);
       }
     }
 
@@ -734,14 +756,28 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
       }
     }
 
-    // Reconcile stock ledger per product: delta = oldQty - newQty
-    // positive delta => fewer units sold (restock via 'return'); negative => more sold ('sale')
+    // Check actual net stock previously moved by this sale so editing an
+    // oversold/clamped receipt never creates phantom inventory out of thin air.
+    const movedRes = await client.query(
+      `SELECT product_id, COALESCE(SUM(quantity), 0) AS net_moved
+       FROM stock_movements WHERE store_id = $1 AND sale_id = $2
+       GROUP BY product_id`,
+      [storeId, saleId]
+    );
+    const actualDeductedByProduct = new Map(
+      movedRes.rows.map((r) => [Number(r.product_id), Math.max(0, -Number(r.net_moved || 0))])
+    );
+
+    // Reconcile stock ledger per product in deterministic sorted order to prevent deadlocks.
     const stockDeltas = [];
-    const allProductIds = new Set([...oldQtyByProduct.keys(), ...newQtyByProduct.keys()]);
+    const allProductIds = [...new Set([...oldQtyByProduct.keys(), ...newQtyByProduct.keys()])].sort((a, b) => a - b);
     for (const pid of allProductIds) {
       const oldQ = oldQtyByProduct.get(pid) || 0;
       const newQ = newQtyByProduct.get(pid) || 0;
-      const delta = Math.round((oldQ - newQ) * 100) / 100;
+      const rawDelta = Math.round((oldQ - newQ) * 100) / 100;
+      if (Math.abs(rawDelta) < 0.001) continue;
+      const maxReturnable = actualDeductedByProduct.has(pid) ? actualDeductedByProduct.get(pid) : oldQ;
+      const delta = rawDelta > 0 ? Math.min(rawDelta, maxReturnable) : rawDelta;
       if (Math.abs(delta) < 0.001) continue;
       await applyStockMovement(client, {
         productId: pid,
@@ -761,7 +797,7 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
     const paymentMethod = VALID_METHODS.includes(body.payment_method)
       ? body.payment_method
       : existingSale.payment_method;
-    const amountPaid = body.amount_paid !== undefined && body.amount_paid !== null
+    const amountPaid = body.amount_paid !== undefined && body.amount_paid !== null && body.amount_paid !== ''
       ? clamp(body.amount_paid, total)
       : Math.max(total, Number(existingSale.amount_paid ?? total));
     const customerName =
@@ -771,6 +807,21 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
     const paymentReference =
       body.payment_reference !== undefined ? cleanText(body.payment_reference, 120) : existingSale.payment_reference;
     const editReason = cleanText(body.edit_reason, 240);
+
+    // Recompute discount_over_limit against the original seller's limit rather
+    // than blindly clearing an audit flag during non-discount edits.
+    let nextDiscountOverLimit = Boolean(existingSale.discount_over_limit);
+    if (existingSale.seller_id) {
+      const sRes = await client.query('SELECT role, max_discount_percent FROM users WHERE id = $1', [
+        existingSale.seller_id,
+      ]);
+      const seller = sRes.rows[0];
+      if (seller) {
+        const maxPct = seller.role === 'admin' || seller.role === 'manager' ? 100 : Number(seller.max_discount_percent ?? 0);
+        const maxAllowed = Math.round(((subtotal * maxPct) / 100) * 100) / 100;
+        nextDiscountOverLimit = discount > maxAllowed + 0.005;
+      }
+    }
 
     // Replace line items cleanly
     await client.query('DELETE FROM sale_items WHERE sale_id = $1', [saleId]);
@@ -784,9 +835,11 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
           ? ni.cost_price
           : ni.product_id && oldCostByProduct.has(ni.product_id)
             ? oldCostByProduct.get(ni.product_id)
-            : prod?.cost != null
-              ? Number(prod.cost)
-              : 0;
+            : oldCostByName.has(ni.product_name.toLowerCase())
+              ? oldCostByName.get(ni.product_name.toLowerCase())
+              : prod?.cost != null
+                ? Number(prod.cost)
+                : 0;
       const resolvedCategory = ni.category_name || prod?.category_name || null;
 
       const ins = await client.query(
@@ -821,11 +874,11 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
            payment_reference = $6,
            customer_name = $7,
            customer_phone = $8,
-           discount_over_limit = false,
+           discount_over_limit = $9,
            updated_at = now(),
-           edited_by = $9,
-           edit_reason = $10
-       WHERE id = $11 AND store_id = $12
+           edited_by = $10,
+           edit_reason = $11
+       WHERE id = $12 AND store_id = $13
        RETURNING *`,
       [
         subtotal,
@@ -836,6 +889,7 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
         paymentReference,
         customerName,
         customerPhone,
+        nextDiscountOverLimit,
         userId,
         editReason,
         saleId,
@@ -843,13 +897,86 @@ router.put('/sales/:id', requireAuth, requireManager, receiptEditLimiter, async 
       ]
     );
 
-    // Keep linked customer spend rollup accurate
-    const totalDelta = Math.round((total - Number(existingSale.total)) * 100) / 100;
-    if (existingSale.customer_id && Math.abs(totalDelta) >= 0.01) {
+    // Keep linked customer spend AND loyalty points accurate across total/phone edits
+    const storeRow = await client.query(
+      'SELECT loyalty_enabled, loyalty_points_per_currency FROM stores WHERE id = $1',
+      [storeId]
+    );
+    const storeSettings = storeRow.rows[0] || null;
+    const oldPhone = existingSale.customer_phone || null;
+    const phoneChanged = (oldPhone || '') !== (customerPhone || '');
+    const oldTotal = Number(existingSale.total || 0);
+    const totalDelta = Math.round((total - oldTotal) * 100) / 100;
+
+    if (phoneChanged) {
+      if (existingSale.customer_id) {
+        await client.query(
+          `UPDATE customers
+           SET total_spent = GREATEST(0, total_spent - $1),
+               visit_count = GREATEST(0, visit_count - 1)
+           WHERE id = $2 AND store_id = $3`,
+          [oldTotal, existingSale.customer_id, storeId]
+        );
+        const earnedRes = await client.query(
+          `SELECT COALESCE(SUM(points), 0) AS net_pts FROM loyalty_events WHERE store_id = $1 AND sale_id = $2`,
+          [storeId, saleId]
+        );
+        const prevPts = Number(earnedRes.rows[0]?.net_pts || 0);
+        if (prevPts > 0) {
+          const bal = await client.query(
+            `UPDATE customers SET loyalty_points = GREATEST(0, loyalty_points - $1) WHERE id = $2 AND store_id = $3 RETURNING loyalty_points`,
+            [prevPts, existingSale.customer_id, storeId]
+          );
+          if (bal.rows[0]) {
+            await client.query(
+              `INSERT INTO loyalty_events (store_id, customer_id, sale_id, points, type, note, balance_after, created_by)
+               VALUES ($1,$2,$3,$4,'adjustment',$5,$6,$7)`,
+              [storeId, existingSale.customer_id, saleId, -prevPts, 'Receipt customer changed', bal.rows[0].loyalty_points, userId]
+            );
+          }
+        }
+        await client.query('UPDATE sales SET customer_id = NULL WHERE id = $1', [saleId]);
+        updRes.rows[0].customer_id = null;
+      }
+      if (customerPhone) {
+        const linkedId = await linkCustomer(client, {
+          storeId,
+          saleId,
+          name: customerName,
+          phone: customerPhone,
+          total,
+          store: storeSettings,
+          saleCreatedAt: existingSale.created_at,
+        });
+        updRes.rows[0].customer_id = linkedId;
+      }
+    } else if (existingSale.customer_id && Math.abs(totalDelta) >= 0.01) {
       await client.query(
         `UPDATE customers SET total_spent = GREATEST(0, total_spent + $1) WHERE id = $2 AND store_id = $3`,
         [totalDelta, existingSale.customer_id, storeId]
       );
+      if (storeSettings?.loyalty_enabled) {
+        const earnedRes = await client.query(
+          `SELECT COALESCE(SUM(points), 0) AS net_pts FROM loyalty_events WHERE store_id = $1 AND sale_id = $2`,
+          [storeId, saleId]
+        );
+        const prevPts = Number(earnedRes.rows[0]?.net_pts || 0);
+        const targetPts = pointsForSale(total, storeSettings);
+        const ptsDelta = Math.round((targetPts - prevPts) * 100) / 100;
+        if (Math.abs(ptsDelta) >= 0.01) {
+          const bal = await client.query(
+            `UPDATE customers SET loyalty_points = GREATEST(0, loyalty_points + $1) WHERE id = $2 AND store_id = $3 RETURNING loyalty_points`,
+            [ptsDelta, existingSale.customer_id, storeId]
+          );
+          if (bal.rows[0]) {
+            await client.query(
+              `INSERT INTO loyalty_events (store_id, customer_id, sale_id, points, type, note, balance_after, created_by)
+               VALUES ($1,$2,$3,$4,'adjustment',$5,$6,$7)`,
+              [storeId, existingSale.customer_id, saleId, ptsDelta, 'Receipt edited', bal.rows[0].loyalty_points, userId]
+            );
+          }
+        }
+      }
     }
 
     // Immutable audit trail of receipt correction

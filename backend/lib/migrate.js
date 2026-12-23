@@ -4,17 +4,21 @@ const pool = require('../db');
 const { retirePresetAccounts, findStoresWithActivePresets } = require('./presetAccounts');
 
 // Financial COGS invariant: whenever a sale_item is inserted without an explicit
-// positive cost_price (e.g. from a cashier till that omits wholesale cost),
-// populate it from products.cost so gross/net profit never overstates margin.
+// cost_price (NULL, e.g. from a cashier till that omits wholesale cost),
+// populate it from the same store's products.cost so gross/net profit never
+// overstates margin while preserving explicit 0-cost promotional/restored lines.
 const POST_SCHEMA_INVARIANTS_SQL = `
 CREATE OR REPLACE FUNCTION magida_fill_sale_item_cost()
 RETURNS TRIGGER AS $$
 BEGIN
-  IF (NEW.cost_price IS NULL OR NEW.cost_price <= 0) AND NEW.product_id IS NOT NULL THEN
-    SELECT COALESCE(cost, 0) INTO NEW.cost_price
-    FROM products
-    WHERE id = NEW.product_id;
+  IF NEW.cost_price IS NULL AND NEW.product_id IS NOT NULL THEN
+    SELECT COALESCE(p.cost, 0) INTO NEW.cost_price
+    FROM products p
+    JOIN sales s ON s.id = NEW.sale_id
+    WHERE p.id = NEW.product_id AND p.store_id = s.store_id;
     NEW.cost_price := COALESCE(NEW.cost_price, 0);
+  ELSIF NEW.cost_price IS NULL THEN
+    NEW.cost_price := 0;
   END IF;
   RETURN NEW;
 END;

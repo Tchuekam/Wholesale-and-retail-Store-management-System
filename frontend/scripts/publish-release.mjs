@@ -45,8 +45,8 @@ if (!existsSync(apkSource)) {
   process.exit(1);
 }
 
-if (!existsSync(sitePath)) {
-  console.error(`Website checkout not found at ${sitePath}\nPass --site <path>.`);
+if (!sitePath || !existsSync(sitePath)) {
+  console.error(`Website checkout not found${sitePath ? ` at ${sitePath}` : ''}\nPass --site <path> or set GIANTEMPIRE_DIR.`);
   process.exit(1);
 }
 

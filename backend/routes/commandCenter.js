@@ -1174,6 +1174,23 @@ router.patch('/users/:id', requireSuperAdmin, async (req, res) => {
 
   if (!rows[0]) return res.status(404).json({ error: 'User not found' });
 
+  // Keep store_memberships synchronized when super-admin deactivates or changes role
+  const updatedUser = rows[0];
+  try {
+    if (!updatedUser.active || updatedUser.role === 'seller') {
+      await pool.query('DELETE FROM store_memberships WHERE user_id = $1', [updatedUser.id]);
+    } else if (updatedUser.store_id && (updatedUser.role === 'admin' || updatedUser.role === 'manager')) {
+      await pool.query(
+        `INSERT INTO store_memberships (user_id, store_id, role)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, store_id) DO UPDATE SET role = EXCLUDED.role`,
+        [updatedUser.id, updatedUser.store_id, updatedUser.role]
+      );
+    }
+  } catch (memErr) {
+    if (memErr?.code !== '42P01') throw memErr;
+  }
+
   recordPlatformAudit(
     req.superAdmin.email,
     'user_updated',
@@ -1582,8 +1599,9 @@ router.put('/config', requireSuperAdmin, async (req, res) => {
           ? app_control.paywall_message.slice(0, 400)
           : nextApp.paywall_message || '',
       paywall_url:
-        typeof app_control.paywall_url === 'string'
-          ? app_control.paywall_url.slice(0, 300)
+        typeof app_control.paywall_url === 'string' &&
+        /^https?:\/\//i.test(app_control.paywall_url.trim())
+          ? app_control.paywall_url.trim().slice(0, 300)
           : nextApp.paywall_url || 'https://tchuekam.com',
       features: {
         ai_copilot: typeof inFeatures.ai_copilot === 'boolean' ? inFeatures.ai_copilot : prevFeatures.ai_copilot ?? true,

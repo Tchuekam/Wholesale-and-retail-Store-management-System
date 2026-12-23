@@ -250,28 +250,42 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
   const hasEmail = req.body?.email !== undefined;
   const hasNotes = req.body?.notes !== undefined;
 
-  const { rows } = await pool.query(
-    `UPDATE customers SET
-       name = CASE WHEN $1::boolean THEN $2 ELSE name END,
-       phone = CASE WHEN $3::boolean THEN $4 ELSE phone END,
-       email = CASE WHEN $5::boolean THEN $6 ELSE email END,
-       notes = CASE WHEN $7::boolean THEN $8 ELSE notes END
-     WHERE id = $9 AND store_id = $10 RETURNING *`,
-    [
-      hasName,
-      text(req.body?.name, 120),
-      hasPhone,
-      text(req.body?.phone, 40),
-      hasEmail,
-      text(req.body?.email, 120),
-      hasNotes,
-      text(req.body?.notes, 500),
-      custId,
-      req.user.store_id,
-    ]
-  );
-  if (!rows[0]) return res.status(404).json({ error: 'Customer not found' });
-  res.json(rows[0]);
+  const existingRes = await pool.query('SELECT name, phone FROM customers WHERE id = $1 AND store_id = $2', [
+    custId,
+    req.user.store_id,
+  ]);
+  if (!existingRes.rows[0]) return res.status(404).json({ error: 'Customer not found' });
+  const nextName = hasName ? text(req.body?.name, 120) : existingRes.rows[0].name;
+  const nextPhone = hasPhone ? text(req.body?.phone, 40) : existingRes.rows[0].phone;
+  if (!nextName && !nextPhone) {
+    return res.status(400).json({ error: 'Customer must have at least a name or a phone number' });
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `UPDATE customers SET
+         name = $1,
+         phone = $2,
+         email = CASE WHEN $3::boolean THEN $4 ELSE email END,
+         notes = CASE WHEN $5::boolean THEN $6 ELSE notes END
+       WHERE id = $7 AND store_id = $8 RETURNING *`,
+      [
+        nextName,
+        nextPhone,
+        hasEmail,
+        text(req.body?.email, 120),
+        hasNotes,
+        text(req.body?.notes, 500),
+        custId,
+        req.user.store_id,
+      ]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'Customer not found' });
+    res.json(rows[0]);
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ error: 'A customer with that phone number already exists' });
+    throw err;
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -288,22 +302,38 @@ router.post('/:id/loyalty', requireAuth, requireManager, async (req, res) => {
   if (!custId) return res.status(400).json({ error: 'Invalid customer ID' });
   const type = ['redeem', 'adjustment'].includes(req.body?.type) ? req.body.type : null;
   if (!type) return res.status(400).json({ error: 'Type must be redeem or adjustment' });
-  const magnitude = Math.abs(num(req.body?.points, 0));
-  if (!magnitude) return res.status(400).json({ error: 'Points are required' });
+  const rawPts = num(req.body?.points, 0);
+  const magnitude = Math.abs(rawPts);
+  if (!magnitude || magnitude > 10000000) return res.status(400).json({ error: 'Valid points value is required' });
   // Redeeming always removes; an adjustment may go either way.
-  const delta = type === 'redeem' ? -magnitude : num(req.body?.points, 0);
+  const delta = Math.round((type === 'redeem' ? -magnitude : rawPts) * 100) / 100;
+  const loyaltyLocalId =
+    text(req.body?.local_id, 128) || text(req.headers['x-idempotency-key'], 128) || null;
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const locked = await client.query(
-      `SELECT id, loyalty_points FROM customers WHERE id=$1 AND store_id=$2 FOR UPDATE`,
+      `SELECT * FROM customers WHERE id=$1 AND store_id=$2 FOR UPDATE`,
       [custId, req.user.store_id]
     );
     if (!locked.rows[0]) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Customer not found' });
     }
+
+    // Idempotency guard for offline outbox retries / double-clicks
+    if (loyaltyLocalId) {
+      const dup = await client.query(
+        'SELECT 1 FROM loyalty_events WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+        [req.user.store_id, loyaltyLocalId]
+      );
+      if (dup.rows[0]) {
+        await client.query('COMMIT');
+        return res.json(locked.rows[0]);
+      }
+    }
+
     const balance = Number(locked.rows[0].loyalty_points);
     if (delta < 0 && balance + delta < 0) {
       await client.query('ROLLBACK');
@@ -315,11 +345,12 @@ router.post('/:id/loyalty', requireAuth, requireManager, async (req, res) => {
       [delta, custId, req.user.store_id]
     );
     await client.query(
-      `INSERT INTO loyalty_events (store_id, customer_id, points, type, note, balance_after, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      `INSERT INTO loyalty_events (store_id, customer_id, local_id, points, type, note, balance_after, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
       [
         req.user.store_id,
         custId,
+        loyaltyLocalId,
         delta,
         type,
         text(req.body?.note, 200),
@@ -331,6 +362,13 @@ router.post('/:id/loyalty', requireAuth, requireManager, async (req, res) => {
     res.json(updated.rows[0]);
   } catch (err) {
     await client.query('ROLLBACK');
+    if (err.code === '23505' && loyaltyLocalId) {
+      const latest = await pool.query('SELECT * FROM customers WHERE id = $1 AND store_id = $2', [
+        custId,
+        req.user.store_id,
+      ]);
+      if (latest.rows[0]) return res.json(latest.rows[0]);
+    }
     console.error('Loyalty error:', err);
     res.status(500).json({ error: 'Could not update loyalty points' });
   } finally {

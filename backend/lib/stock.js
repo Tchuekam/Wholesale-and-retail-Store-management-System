@@ -15,7 +15,7 @@ const INBOUND = ['initial', 'restock', 'return'];
  * @returns the updated product row
  */
 async function applyStockMovement(client, { productId, storeId, type, quantity, note, userId, saleId, localId = null }) {
-  const delta = Number(quantity);
+  const delta = Math.round(Number(quantity) * 100) / 100;
   if (!Number.isFinite(delta) || delta === 0) {
     throw Object.assign(new Error('Movement quantity must be a non-zero number'), { status: 400 });
   }
@@ -35,26 +35,81 @@ async function applyStockMovement(client, { productId, storeId, type, quantity, 
     }
   }
 
-  const { rows } = await client.query(
-    `UPDATE products
-     SET stock_quantity = GREATEST(stock_quantity + $1, 0),
-         updated_at = now()
-     WHERE id = $2 AND store_id = $3
-     RETURNING *`,
-    [delta, productId, storeId]
-  );
-  const product = rows[0];
-  if (!product) {
-    throw Object.assign(new Error('Product not found'), { status: 404 });
+  // Wrap idempotent movements in a savepoint so a concurrent duplicate local_id
+  // race (PG 23505) rolls back both the duplicate stock UPDATE and INSERT cleanly.
+  if (cleanedLocalId) {
+    await client.query('SAVEPOINT stock_mv_idemp');
   }
 
-  await client.query(
-    `INSERT INTO stock_movements (store_id, product_id, type, quantity, note, created_by, sale_id, balance_after, local_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [storeId, productId, type, delta, note || null, userId || null, saleId || null, product.stock_quantity, cleanedLocalId]
-  );
+  try {
+    // Lock the row and compute the exact applied delta (new_stock - old_stock)
+    // so the stock_movements ledger always reconciles 1:1 with products.stock_quantity,
+    // even when a negative delta is clamped at 0.
+    const { rows } = await client.query(
+      `WITH prev AS (
+         SELECT id, stock_quantity AS old_stock
+         FROM products
+         WHERE id = $2 AND store_id = $3
+         FOR UPDATE
+       ),
+       upd AS (
+         UPDATE products p
+         SET stock_quantity = GREATEST(p.stock_quantity + $1, 0),
+             updated_at = now()
+         FROM prev
+         WHERE p.id = prev.id
+         RETURNING p.*, (p.stock_quantity - prev.old_stock) AS applied_delta
+       )
+       SELECT * FROM upd`,
+      [delta, productId, storeId]
+    );
+    const row = rows[0];
+    if (!row) {
+      if (cleanedLocalId) await client.query('RELEASE SAVEPOINT stock_mv_idemp');
+      throw Object.assign(new Error('Product not found'), { status: 404 });
+    }
 
-  return product;
+    const appliedDelta = Number(row.applied_delta);
+    const { applied_delta: _omit, ...product } = row;
+    const clampedNote =
+      Math.abs(appliedDelta - delta) > 0.005
+        ? `${note ? `${note} ` : ''}(requested ${delta}, clamped to ${appliedDelta})`
+        : note || null;
+
+    await client.query(
+      `INSERT INTO stock_movements (store_id, product_id, type, quantity, note, created_by, sale_id, balance_after, local_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        storeId,
+        productId,
+        type,
+        appliedDelta,
+        clampedNote,
+        userId || null,
+        saleId || null,
+        product.stock_quantity,
+        cleanedLocalId,
+      ]
+    );
+
+    if (cleanedLocalId) {
+      await client.query('RELEASE SAVEPOINT stock_mv_idemp');
+    }
+    return product;
+  } catch (err) {
+    if (cleanedLocalId && err.code === '23505') {
+      await client.query('ROLLBACK TO SAVEPOINT stock_mv_idemp');
+      await client.query('RELEASE SAVEPOINT stock_mv_idemp');
+      const existingProd = await client.query('SELECT * FROM products WHERE id = $1 AND store_id = $2', [
+        productId,
+        storeId,
+      ]);
+      if (existingProd.rows[0]) return existingProd.rows[0];
+    } else if (cleanedLocalId) {
+      await client.query('ROLLBACK TO SAVEPOINT stock_mv_idemp').catch(() => {});
+    }
+    throw err;
+  }
 }
 
 /** Normalise a UI intent ("record 3 damaged") into a signed delta. */

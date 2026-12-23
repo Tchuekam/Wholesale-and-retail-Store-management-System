@@ -80,9 +80,23 @@ export function isDismissed(version: string): boolean {
   return Boolean(dismissed && compareVersions(version, dismissed) <= 0);
 }
 
+/** Resolve relative download URLs against the configured Store Hub origin (important on Capacitor). */
+function resolveDownloadUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  const apiBase = getApiBase();
+  if (/^https?:\/\//i.test(apiBase)) {
+    try {
+      return new URL(trimmed, new URL(apiBase).origin).toString();
+    } catch {}
+  }
+  return trimmed;
+}
+
 /**
  * Look for a newer release. Resolves to null whenever there is nothing to offer.
- * Queries tchuekam.com distribution manifest, and falls back to backend /api/mobile/version.
+ * Queries the configured Store Hub /downloads/manifest endpoint, falling back to /mobile/version.
  */
 export async function checkForUpdate(force = false): Promise<UpdateInfo | null> {
   if (!force) {
@@ -104,8 +118,8 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo | null> 
       const manifest = await res.json();
       writeStore(LAST_CHECK_KEY, String(Date.now()));
 
-      const version = String(manifest?.versionName || '');
-      const url = String(manifest?.url || '');
+      const version = String(manifest?.versionName || manifest?.version || '');
+      const url = resolveDownloadUrl(String(manifest?.url || manifest?.downloadUrl || ''));
       if (version && url && compareVersions(version, APP_VERSION) > 0) {
         if (force || !isDismissed(version)) {
           return {
@@ -134,7 +148,7 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo | null> 
       if (apiRes.ok) {
         const apiData = await apiRes.json();
         const v = String(apiData?.latestVersion || '');
-        const u = String(apiData?.downloadUrl || apiData?.latestApkUrl || '');
+        const u = resolveDownloadUrl(String(apiData?.downloadUrl || apiData?.latestApkUrl || ''));
         if (v && u && compareVersions(v, APP_VERSION) > 0) {
           if (force || !isDismissed(v)) {
             return {

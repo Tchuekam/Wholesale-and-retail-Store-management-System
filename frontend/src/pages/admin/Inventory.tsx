@@ -5,7 +5,14 @@ import {
   Wallet, Tag, TrendingUp,
 } from 'lucide-react';
 import { api, shouldFallBackOffline } from '../../lib/api';
-import { getOfflineProducts, adjustOfflineStock } from '../../lib/offlineData';
+import { db } from '../../db/dexie';
+import {
+  getOfflineProducts,
+  adjustOfflineStock,
+  cacheOnlineProducts,
+  getOfflineStockMovements,
+  cacheOnlineStockMovements,
+} from '../../lib/offlineData';
 import { formatMoney, formatNumber, formatDateTime } from '../../lib/format';
 import { useToast } from '../../components/ui/Toast';
 import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
@@ -81,8 +88,10 @@ export default function Inventory() {
         api.get<Summary>('/inventory/summary', { timeout: 4000 }),
         api.get<ProductRow[]>('/products', { timeout: 4000 }),
       ]);
+      const prodList = Array.isArray(p) ? p : [];
+      await cacheOnlineProducts(prodList as any).catch(() => {});
       setSummary(s);
-      setProducts(Array.isArray(p) ? p : []);
+      setProducts(prodList);
       setOffline(false);
     } catch (apiErr) {
       // This device's copy stands in only when the store computer is out of reach.
@@ -143,9 +152,21 @@ export default function Inventory() {
     setHistoryError(null);
     try {
       const query = typeFilter === 'all' ? '' : `?type=${encodeURIComponent(typeFilter)}`;
-      const rows = await api.get<Movement[]>(`/inventory/movements${query}`);
-      setMovements(Array.isArray(rows) ? rows : []);
+      const rows = await api.get<Movement[]>(`/inventory/movements${query}`, { timeout: 4000 });
+      const list = Array.isArray(rows) ? rows : [];
+      if (typeFilter === 'all') {
+        await cacheOnlineStockMovements(list).catch(() => {});
+      }
+      setMovements(list);
     } catch (err: any) {
+      if (shouldFallBackOffline(err)) {
+        try {
+          const localRows = await getOfflineStockMovements(typeFilter);
+          setMovements(localRows);
+          setOffline(true);
+          return;
+        } catch {}
+      }
       // Shown in the history tab: an empty list would claim nothing ever moved.
       setHistoryError(err?.message || t('inv.historyFailed'));
     } finally {
@@ -595,20 +616,29 @@ function AdjustModal({
     setSaving(true);
     setError(null);
     try {
-      try {
-        await api.post(
-          '/inventory/adjust',
-          {
-            product_id: product.id,
-            type,
-            quantity: option.direction === 'either' ? Number(qty) : magnitude,
-            note: note.trim() || undefined,
-          },
-          { timeout: 4000 }
-        );
-      } catch (err) {
-        if (!shouldFallBackOffline(err)) throw err;
-        await adjustOfflineStock(product.id, delta, note.trim() ? `${t(option.label)}: ${note.trim()}` : t(option.label));
+      const reasonText = note.trim() ? `${t(option.label)}: ${note.trim()}` : t(option.label);
+      const movType = type as 'restock' | 'damage' | 'loss' | 'adjustment' | 'return';
+      if (product.id < 0) {
+        await adjustOfflineStock(product.id, delta, reasonText, movType);
+      } else {
+        try {
+          const updated = await api.post<any>(
+            '/inventory/adjust',
+            {
+              product_id: product.id,
+              type,
+              quantity: option.direction === 'either' ? Number(qty) : magnitude,
+              note: note.trim() || undefined,
+            },
+            { timeout: 4000 }
+          );
+          if (updated?.stock_quantity != null) {
+            await db.products.update(product.id, { stock_quantity: Number(updated.stock_quantity) }).catch(() => {});
+          }
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await adjustOfflineStock(product.id, delta, reasonText, movType);
+        }
       }
       onDone(t(option.label));
     } catch (err: any) {

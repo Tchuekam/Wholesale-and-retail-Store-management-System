@@ -9,7 +9,7 @@
  */
 
 /** The placeholder admin row an unclaimed store hands out guest sessions for. */
-const GUEST_ADMIN_SQL = `lower(email) = 'admin@store.local' AND name = 'Administrateur' AND is_passwordless AND pin_hash IS NULL`;
+const GUEST_ADMIN_SQL = `lower(email) = 'admin@store.local' AND name = 'Administrateur' AND is_passwordless AND pin_hash IS NULL AND google_sub IS NULL`;
 
 const CLAIMED_ADMIN_SQL = `
   SELECT id FROM users

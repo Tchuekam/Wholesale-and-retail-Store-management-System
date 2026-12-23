@@ -44,7 +44,8 @@ export function normalizeServerUrl(raw: string): string | null {
     return null;
   }
 
-  if (!/^https?:\/\//i.test(text)) {
+  const hadExplicitScheme = /^https?:\/\//i.test(text);
+  if (!hadExplicitScheme) {
     const looksLocal = /^(localhost|\d{1,3}(\.\d{1,3}){3}|\[?[a-f0-9:]+\]?)(:\d+)?(\/|$)/i.test(text);
     text = (looksLocal ? 'http://' : 'https://') + text;
   }
@@ -70,7 +71,8 @@ export function normalizeServerUrl(raw: string): string | null {
     }
   }
 
-  // Local IP addresses, IPv6 loopback, and localhost use HTTP rather than HTTPS
+  // Local IP addresses, IPv6 loopback, and localhost default to HTTP when no scheme was typed,
+  // while preserving an explicit https:// chosen by shops running TLS on their LAN hub.
   const isLocalHost =
     url.hostname === 'localhost' ||
     url.hostname === '127.0.0.1' ||
@@ -80,11 +82,11 @@ export function normalizeServerUrl(raw: string): string | null {
     /^10\./.test(url.hostname) ||
     /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(url.hostname);
 
-  const protocol = isLocalHost ? 'http:' : url.protocol;
+  const protocol = hadExplicitScheme ? url.protocol : (isLocalHost ? 'http:' : url.protocol);
 
-  // If local host and no port specified, default to 4000 unless explicit
+  // If local host and no port specified (and not explicit https://), default to 4000
   let port = url.port;
-  if (!port && isLocalHost && !text.includes(':80') && !text.includes(':443')) {
+  if (!port && isLocalHost && protocol === 'http:' && !text.includes(':80') && !text.includes(':443')) {
     port = '4000';
   }
 

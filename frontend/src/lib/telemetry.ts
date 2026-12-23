@@ -316,7 +316,11 @@ export async function flushTelemetryQueue(): Promise<number> {
 
 // ─── Initialization ───────────────────────────────────────────────────────────
 
+let _telemetryInitialized = false;
+
 export async function initTelemetry(): Promise<void> {
+  if (_telemetryInitialized) return;
+  _telemetryInitialized = true;
   try {
     const installId = getInstallId();
     const alreadyTracked = await getMeta(TELEMETRY_INSTALL_TRACKED_KEY);

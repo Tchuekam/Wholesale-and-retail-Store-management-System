@@ -116,6 +116,8 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
+  const cameraReqIdRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const motionCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prevLumaRef = useRef<Uint8Array | null>(null);
@@ -222,7 +224,16 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
   }, [loadStoreContext]);
 
   // Camera lifecycle
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cameraReqIdRef.current += 1;
+    };
+  }, []);
+
   const stopCamera = useCallback(() => {
+    cameraReqIdRef.current += 1;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((tr) => tr.stop());
       streamRef.current = null;
@@ -233,6 +244,7 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
 
   const startCamera = useCallback(async () => {
     stopCamera();
+    const reqId = ++cameraReqIdRef.current;
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraPhase('unavailable');
       return;
@@ -247,6 +259,10 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
         },
         audio: false,
       });
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
       const caps = (track?.getCapabilities?.() as any) || {};
@@ -256,12 +272,18 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
         videoRef.current.srcObject = stream;
         await videoRef.current.play().catch(() => {});
       }
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        if (streamRef.current === stream) streamRef.current = null;
+        return;
+      }
       prevLumaRef.current = null;
       steadyTicksRef.current = 0;
       motionSeenRef.current = false;
       setSteadyProgress(0);
       setCameraPhase('live');
     } catch (err: any) {
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current) return;
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
         setCameraPhase('denied');
       } else {
@@ -270,15 +292,17 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
     }
   }, [facingMode, stopCamera]);
 
+  const isReviewing = cameraPhase === 'review';
   useEffect(() => {
-    if (cameraPhase !== 'review') {
-      startCamera();
+    if (isReviewing) {
+      stopCamera();
+      return;
     }
+    startCamera();
     return () => {
       stopCamera();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [facingMode]);
+  }, [facingMode, isReviewing, startCamera, stopCamera]);
 
   async function toggleTorch() {
     const track = streamRef.current?.getVideoTracks()?.[0];
@@ -710,17 +734,34 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
         await syncProductsIntoDexie(savedProducts);
       } catch (err) {
         if (!shouldFallBackOffline(err)) throw err;
-        // Full Offline Fallback: save directly to Dexie + outbox queue
+        // Full Offline Fallback: save directly to Dexie + outbox queue (including auto-category & visual memory)
         for (const d of valid) {
           const price = Math.max(0, Number(d.price) || 0);
           const cost = Math.max(0, Number(d.cost) || 0);
           const qty = Math.max(0, Number(d.stock_quantity) || 0);
           if (d.action === 'update_existing' && d.existing_product_id) {
             if (qty > 0) {
-              await adjustOfflineStock(d.existing_product_id, qty, 'Camera Digitalizer restock (offline)');
+              await adjustOfflineStock(d.existing_product_id, qty, 'Camera Digitalizer restock (offline)', 'restock');
             }
             const existing = await db.products.get(d.existing_product_id);
-            if (existing) savedProducts.push(existing);
+            if (existing) {
+              savedProducts.push(existing);
+              if (d.learn_visual_memory && d.embedding && d.embedding.length >= 32) {
+                await db.visualSignatures.put({
+                  id: `local-sig-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  server_id: null,
+                  product_id: existing.id,
+                  product_name: existing.name,
+                  category_id: existing.category_id,
+                  category_name: existing.category_name,
+                  embedding: d.embedding,
+                  thumbnail_url: d.image_url || existing.image_url || null,
+                  label: existing.name,
+                  created_at: new Date().toISOString(),
+                });
+                signaturesSaved++;
+              }
+            }
           } else {
             const created = await saveOfflineProduct({
               name: d.name.trim(),
@@ -737,6 +778,21 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
               low_stock_threshold: Math.max(0, Number(d.low_stock_threshold) || 5),
             });
             savedProducts.push(created);
+            if (d.learn_visual_memory && d.embedding && d.embedding.length >= 32) {
+              await db.visualSignatures.put({
+                id: `local-sig-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                server_id: null,
+                product_id: created.id,
+                product_name: created.name,
+                category_id: created.category_id,
+                category_name: created.category_name,
+                embedding: d.embedding,
+                thumbnail_url: d.image_url || null,
+                label: created.name,
+                created_at: new Date().toISOString(),
+              });
+              signaturesSaved++;
+            }
           }
         }
       }

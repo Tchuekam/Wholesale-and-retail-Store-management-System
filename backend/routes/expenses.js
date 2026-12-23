@@ -1,7 +1,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const pool = require('../db');
-const { requireAuth, requireManager } = require('../middleware/auth');
+const { requireAuth, requireUserSession, requireManager } = require('../middleware/auth');
 const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
 
 const router = express.Router();
@@ -74,12 +74,12 @@ router.get('/', requireAuth, requireManager, async (req, res) => {
 });
 
 // POST /api/expenses — Record an operational expense (e.g. generator fuel, bags)
-router.post('/', requireAuth, async (req, res) => {
+router.post('/', requireAuth, requireUserSession, async (req, res) => {
   try {
     const { local_id, category, amount, description, created_at } = req.body;
     const expenseCategory = text(category, 60) || 'General';
     const rawAmount = num(amount, 0);
-    const expenseAmount = Math.max(0, Math.min(rawAmount, MAX_MONEY));
+    const expenseAmount = Math.max(0, Math.min(Math.round(rawAmount * 100) / 100, MAX_MONEY));
     if (expenseAmount <= 0) {
       return res.status(400).json({ error: 'Expense amount must be greater than 0' });
     }
@@ -89,16 +89,15 @@ router.post('/', requireAuth, async (req, res) => {
       ? parsedCreatedAt.toISOString()
       : new Date().toISOString();
 
-    const localId = text(local_id, 128) || crypto.randomUUID();
+    const localId = text(local_id, 128) || text(req.headers['x-idempotency-key'], 128) || crypto.randomUUID();
 
+    // Idempotent insert scoped to this store: never overwrites an existing
+    // expense (preventing sellers from tampering with admin expenses via local_id)
+    // and never collides across stores.
     const { rows } = await pool.query(
       `INSERT INTO expenses (local_id, store_id, category, amount, description, seller_id, created_at, synced_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-       ON CONFLICT (local_id) DO UPDATE SET
-         category = EXCLUDED.category,
-         amount = EXCLUDED.amount,
-         description = EXCLUDED.description
-       WHERE expenses.store_id = EXCLUDED.store_id
+       ON CONFLICT (store_id, local_id) WHERE local_id IS NOT NULL DO NOTHING
        RETURNING *`,
       [
         localId,
@@ -106,15 +105,23 @@ router.post('/', requireAuth, async (req, res) => {
         expenseCategory,
         expenseAmount,
         text(description, 300),
-        req.user.id || null,
+        req.user.id,
         createdAtIso,
       ]
     );
 
-    if (!rows[0]) {
-      return res.status(409).json({ error: 'Expense identifier belongs to another store' });
+    if (rows[0]) {
+      return res.status(201).json(rows[0]);
     }
-    res.status(201).json(rows[0]);
+
+    const existing = await pool.query(
+      'SELECT * FROM expenses WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+      [req.user.store_id, localId]
+    );
+    if (existing.rows[0]) {
+      return res.status(200).json(existing.rows[0]);
+    }
+    return res.status(409).json({ error: 'Duplicate expense identifier' });
   } catch (err) {
     console.error('Create expense error:', err);
     res.status(500).json({ error: 'Failed to record expense' });

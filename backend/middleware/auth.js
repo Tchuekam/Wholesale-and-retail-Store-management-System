@@ -81,10 +81,14 @@ function timingSafeHexEquals(a, b) {
  * revocation) and `tv` (user `token_version`, for instant global revocation on
  * password/PIN change, deactivation, role downgrade, or logout-all).
  */
-function signUserToken(payload, { tokenVersion = 1, expiresIn = '30d' } = {}) {
+function signUserToken(payload, { tokenVersion = 1, expiresIn = '30d', deviceId = null, authMethod = null } = {}) {
   const jti = crypto.randomUUID();
+  const resolvedDeviceId = deviceId || payload?.device_id || null;
+  const resolvedAuthMethod = authMethod || payload?.auth_method || null;
   const claims = {
     ...payload,
+    ...(resolvedDeviceId ? { device_id: String(resolvedDeviceId).slice(0, 128) } : {}),
+    ...(resolvedAuthMethod ? { auth_method: resolvedAuthMethod } : {}),
     jti,
     tv: Number(tokenVersion ?? 1),
   };
@@ -267,6 +271,7 @@ async function verifyAccessToken(token, db = pool) {
         tv: Number(dbUser.token_version),
         exp: payload.exp || null,
         device_id: payload.device_id || null,
+        auth_method: payload.auth_method || null,
       },
     };
   } catch (dbErr) {
@@ -332,6 +337,14 @@ async function requireAuth(req, res, next) {
   next();
 }
 
+/** Reject paired-device tokens on user-only endpoints so a till token cannot impersonate a staff member. */
+function requireUserSession(req, res, next) {
+  if (!req.user?.id || req.user?.type === 'magida_device') {
+    return res.status(403).json({ error: 'Staff sign-in required for this action' });
+  }
+  next();
+}
+
 /** Admin only — user accounts, destructive catalog changes. */
 function requireAdmin(req, res, next) {
   if (req.user?.role !== 'admin') {
@@ -350,8 +363,10 @@ function requireManager(req, res, next) {
 
 module.exports = {
   requireAuth,
+  requireUserSession,
   requireAdmin,
   requireManager,
+  checkStoreActive,
   verifyAccessToken,
   signUserToken,
   hashToken,

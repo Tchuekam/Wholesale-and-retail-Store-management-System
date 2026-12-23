@@ -48,7 +48,7 @@ WITH retired AS (
         AND a.role = 'admin'
         AND a.active
         AND NOT a.is_preset
-        AND (a.pin_hash IS NOT NULL OR NOT a.is_passwordless)
+        AND (a.pin_hash IS NOT NULL OR NOT a.is_passwordless OR a.google_sub IS NOT NULL)
     )
   RETURNING u.id, u.store_id, u.email, u.role
 )

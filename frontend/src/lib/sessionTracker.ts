@@ -26,10 +26,13 @@ const SESSION_MAX_AGE_DAYS = 30;
 
 let _heartbeatHandle: ReturnType<typeof setInterval> | null = null;
 let _currentSessionId: string | null = null;
+let _sessionStarted = false;
 
 // ─── Start a new session ─────────────────────────────────────────────────────
 
 export async function startSession(): Promise<void> {
+  if (_sessionStarted) return;
+  _sessionStarted = true;
   try {
     // 1. Recover any unclosed previous session first
     await recoverOrphanedSessions();
@@ -117,7 +120,8 @@ export async function endSession(reason: 'user' | 'pagehide' | 'visibility' = 'p
     if (!session || session.ended_at) return;
 
     const now = new Date().toISOString();
-    const durationMs = new Date(now).getTime() - new Date(session.last_activity_at).getTime();
+    const startMs = new Date(session.started_at).getTime();
+    const durationMs = Number.isFinite(startMs) ? Math.max(0, new Date(now).getTime() - startMs) : 0;
 
     await db.sessions.update(_currentSessionId, {
       ended_at: now,
@@ -145,22 +149,24 @@ async function recoverOrphanedSessions(): Promise<void> {
 
     for (const session of openSessions) {
       const lastActivity = new Date(session.last_activity_at).getTime();
-      const durationMs = Date.now() - lastActivity;
+      const idleMs = Date.now() - lastActivity;
 
       // Only recover sessions where last activity was more than 2 minutes ago
       // (to avoid recovering a session on the same tab after a quick reload)
-      if (durationMs < 2 * 60 * 1000) continue;
+      if (idleMs < 2 * 60 * 1000) continue;
 
-      const now = new Date().toISOString();
+      const startMs = new Date(session.started_at).getTime();
+      const activeDurationMs = Number.isFinite(startMs) ? Math.max(0, lastActivity - startMs) : 0;
+      const endedAt = new Date(lastActivity).toISOString();
       await db.sessions.update(session.id, {
-        ended_at: now,
-        duration_ms: durationMs,
+        ended_at: endedAt,
+        duration_ms: activeDurationMs,
         recovered: true,
       });
 
       // Fire a recovered session-end event for analytics
       await track(MagidaEvent.SESSION_ENDED, {
-        duration_ms: durationMs,
+        duration_ms: activeDurationMs,
         screen_count: session.screen_count,
         reason: 'crash_recovery',
         recovered: true,

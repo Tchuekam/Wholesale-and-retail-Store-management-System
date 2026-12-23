@@ -113,6 +113,7 @@ function signConfirmToken({ storeId, userId, role, tool, args, summary }) {
   return jwt.sign(
     {
       type: 'magida_agent_confirm',
+      jti: crypto.randomUUID(),
       store_id: storeId,
       user_id: userId,
       role,
@@ -367,9 +368,14 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
         horizon_days: horizonDays,
         health_score: preds.health_score,
         confidence: preds.confidence,
-        totals: preds.totals,
-        risks: preds.risks?.slice?.(0, 6) || [],
-        opportunities: preds.opportunities?.slice?.(0, 6) || [],
+        kpis: preds.kpis,
+        totals: preds.kpis,
+        stockout_risks: preds.stockout_risks?.slice?.(0, 6) || [],
+        risks: preds.stockout_risks?.slice?.(0, 6) || [],
+        signals: preds.signals?.slice?.(0, 6) || [],
+        opportunities: (preds.signals || [])
+          .filter((s) => s.severity === 'opportunity' || s.severity === 'positive')
+          .slice(0, 6),
         navigate: '/admin/reports',
       };
     }
@@ -536,11 +542,21 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
       try {
         await client.query('BEGIN');
         const categoryId = args.category_name ? await resolveCategoryId(client, storeId, args.category_name) : existing.category_id;
+        const nextPriceVal =
+          args.price !== undefined && Number.isFinite(Number(args.price)) ? Math.max(0, Number(args.price)) : Number(existing.price);
+        const rawMinVal =
+          args.min_price !== undefined && Number.isFinite(Number(args.min_price))
+            ? Math.max(0, Number(args.min_price))
+            : existing.min_price != null
+              ? Number(existing.min_price)
+              : nextPriceVal;
+        const clampedMinVal = Math.min(rawMinVal, nextPriceVal);
+
         const upd = await client.query(
           `UPDATE products SET
              name = COALESCE($1, name),
-             price = COALESCE($2, price),
-             min_price = COALESCE($3, min_price),
+             price = $2,
+             min_price = $3,
              cost = COALESCE($4, cost),
              low_stock_threshold = COALESCE($5, low_stock_threshold),
              barcode = COALESCE($6, barcode),
@@ -550,8 +566,8 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
            WHERE id = $9 AND store_id = $10 RETURNING *`,
           [
             args.name ? String(args.name).trim().slice(0, 160) : null,
-            args.price !== undefined && Number.isFinite(Number(args.price)) ? Math.max(0, Number(args.price)) : null,
-            args.min_price !== undefined && Number.isFinite(Number(args.min_price)) ? Math.max(0, Number(args.min_price)) : null,
+            nextPriceVal,
+            clampedMinVal,
             args.cost !== undefined && Number.isFinite(Number(args.cost)) ? Math.max(0, Number(args.cost)) : null,
             args.low_stock_threshold !== undefined ? Math.max(0, Number(args.low_stock_threshold)) : null,
             args.barcode !== undefined ? String(args.barcode).trim().slice(0, 80) : null,
@@ -605,8 +621,11 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
       const factor = 1 + pct / 100;
       const upd = await pool.query(
         `UPDATE products p SET
-           price = GREATEST(0, ROUND(p.price * $1)),
-           min_price = GREATEST(0, ROUND(COALESCE(p.min_price, p.price) * $1)),
+           price = GREATEST(0, ROUND((p.price * $1)::numeric, 2)),
+           min_price = LEAST(
+             GREATEST(0, ROUND((COALESCE(p.min_price, p.price) * $1)::numeric, 2)),
+             GREATEST(0, ROUND((p.price * $1)::numeric, 2))
+           ),
            updated_at = now()
          WHERE p.id = ANY($2::int[]) AND p.store_id = $3`,
         [factor, matchRes.rows.map((r) => r.id), storeId]
@@ -724,13 +743,22 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
     }
 
     case 'create_purchase_order': {
-      const itemsInput = Array.isArray(args.items) ? args.items : [];
+      const itemsInput = Array.isArray(args.items) ? args.items.slice(0, 50) : [];
       if (itemsInput.length === 0) return { error: 'Provide at least one item ({ product_name, quantity, unit_cost }).' };
 
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        let supplierId = args.supplier_id ? Number(args.supplier_id) : null;
+        let supplierId = Number.isInteger(Number(args.supplier_id)) && Number(args.supplier_id) > 0
+          ? Number(args.supplier_id)
+          : null;
+        if (supplierId) {
+          const supCheck = await client.query('SELECT id FROM suppliers WHERE id = $1 AND store_id = $2 LIMIT 1', [
+            supplierId,
+            storeId,
+          ]);
+          if (!supCheck.rows[0]) supplierId = null;
+        }
         if (!supplierId && args.supplier_name) {
           const sRes = await client.query(
             'SELECT id FROM suppliers WHERE store_id = $1 AND lower(name) = lower($2) LIMIT 1',
@@ -746,35 +774,59 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
             supplierId = insSup.rows[0].id;
           }
         }
+
+        const sanitizedLines = [];
+        for (const it of itemsInput) {
+          const rawQty = Number(it.quantity);
+          if (!Number.isFinite(rawQty) || rawQty <= 0) continue;
+          const qty = Math.round(Math.min(rawQty, 999999) * 100) / 100;
+          const cost = Math.max(0, Math.min(Math.round((Number(it.unit_cost) || 0) * 100) / 100, 999999999.99));
+          let pid = null;
+          let pname = String(it.product_name || 'Item').trim().slice(0, 160);
+          if (it.product_id && Number.isInteger(Number(it.product_id)) && Number(it.product_id) > 0) {
+            const pr = await client.query('SELECT id, name FROM products WHERE id = $1 AND store_id = $2', [
+              Number(it.product_id),
+              storeId,
+            ]);
+            if (pr.rows[0]) {
+              pid = pr.rows[0].id;
+              pname = pr.rows[0].name;
+            }
+          } else {
+            const pr = await client.query(
+              "SELECT id, name FROM products WHERE store_id = $1 AND name ILIKE '%' || $2 || '%' LIMIT 1",
+              [storeId, pname]
+            );
+            if (pr.rows[0]) {
+              pid = pr.rows[0].id;
+              pname = pr.rows[0].name;
+            }
+          }
+          sanitizedLines.push({ product_id: pid, product_name: pname, quantity: qty, unit_cost: cost });
+        }
+        if (sanitizedLines.length === 0) {
+          await client.query('ROLLBACK');
+          return { error: 'No valid positive-quantity lines to order.' };
+        }
+
         const ref = `PO-AI-${Date.now().toString().slice(-6)}`;
-        const expectedTotal = itemsInput.reduce((s, it) => s + (Number(it.quantity) || 0) * (Number(it.unit_cost) || 0), 0);
+        const expectedTotal = Math.round(sanitizedLines.reduce((s, it) => s + it.quantity * it.unit_cost, 0) * 100) / 100;
         const poRes = await client.query(
           `INSERT INTO purchase_orders (store_id, supplier_id, reference, status, note, expected_total, created_by)
            VALUES ($1, $2, $3, 'draft', $4, $5, $6) RETURNING *`,
           [storeId, supplierId, ref, String(args.note || 'Drafted by AI Agent').slice(0, 300), expectedTotal, userId]
         );
         const po = poRes.rows[0];
-        for (const it of itemsInput.slice(0, 50)) {
-          const qty = Math.max(0.01, Number(it.quantity) || 1);
-          const cost = Math.max(0, Number(it.unit_cost) || 0);
-          let pid = null;
-          let pname = String(it.product_name || 'Item').trim().slice(0, 160);
-          if (it.product_id) {
-            const pr = await client.query('SELECT id, name FROM products WHERE id = $1 AND store_id = $2', [Number(it.product_id), storeId]);
-            if (pr.rows[0]) { pid = pr.rows[0].id; pname = pr.rows[0].name; }
-          } else {
-            const pr = await client.query("SELECT id, name FROM products WHERE store_id = $1 AND name ILIKE '%' || $2 || '%' LIMIT 1", [storeId, pname]);
-            if (pr.rows[0]) { pid = pr.rows[0].id; pname = pr.rows[0].name; }
-          }
+        for (const it of sanitizedLines) {
           await client.query(
             `INSERT INTO purchase_order_items (purchase_order_id, product_id, product_name, quantity_ordered, unit_cost)
              VALUES ($1, $2, $3, $4, $5)`,
-            [po.id, pid, pname, qty, cost]
+            [po.id, it.product_id, it.product_name, it.quantity, it.unit_cost]
           );
         }
         await client.query('COMMIT');
         logAgentAudit(storeId, userId, toolName, { po_id: po.id, reference: ref, expected_total: expectedTotal });
-        return { status: 'created', purchase_order: po, items_count: itemsInput.length, navigate: '/admin/purchasing' };
+        return { status: 'created', purchase_order: po, items_count: sanitizedLines.length, navigate: '/admin/purchasing' };
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
         throw err;
@@ -831,22 +883,28 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        const cur = await client.query(
+          'SELECT id, name, loyalty_points FROM customers WHERE id = $1 AND store_id = $2 FOR UPDATE',
+          [custId, storeId]
+        );
+        if (!cur.rows[0]) {
+          await client.query('ROLLBACK');
+          return { error: 'Customer not found.' };
+        }
+        const prevPts = Number(cur.rows[0].loyalty_points || 0);
         const upd = await client.query(
           `UPDATE customers SET loyalty_points = GREATEST(0, loyalty_points + $1)
            WHERE id = $2 AND store_id = $3 RETURNING id, name, loyalty_points`,
           [points, custId, storeId]
         );
-        if (!upd.rows[0]) {
-          await client.query('ROLLBACK');
-          return { error: 'Customer not found.' };
-        }
+        const appliedPts = Math.round((Number(upd.rows[0].loyalty_points) - prevPts) * 100) / 100;
         await client.query(
           `INSERT INTO loyalty_events (store_id, customer_id, points, type, note, balance_after, created_by)
            VALUES ($1, $2, $3, 'adjustment', $4, $5, $6)`,
-          [storeId, custId, points, String(args.note || 'AI Agent adjustment').slice(0, 200), upd.rows[0].loyalty_points, userId]
+          [storeId, custId, appliedPts, String(args.note || 'AI Agent adjustment').slice(0, 200), upd.rows[0].loyalty_points, userId]
         );
         await client.query('COMMIT');
-        logAgentAudit(storeId, userId, toolName, { customer_id: custId, points });
+        logAgentAudit(storeId, userId, toolName, { customer_id: custId, points: appliedPts });
         return { status: 'updated', customer: upd.rows[0], navigate: '/admin/customers' };
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
@@ -871,8 +929,8 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
 
     case 'create_due': {
       const party = String(args.party_name || '').trim().slice(0, 120);
-      const total = Number(args.total_amount);
-      const paid = Math.max(0, Math.min(total || 0, Number(args.amount_paid) || 0));
+      const total = Math.round((Number(args.total_amount) || 0) * 100) / 100;
+      const paid = Math.round(Math.max(0, Math.min(total || 0, Number(args.amount_paid) || 0)) * 100) / 100;
       const dueType = args.due_type === 'receivable' ? 'receivable' : 'payable';
       if (!party || !Number.isFinite(total) || total <= 0) {
         return { error: 'Provide party_name and positive total_amount.' };
@@ -880,27 +938,46 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
       const balance = Number((total - paid).toFixed(2));
       const status = balance <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid';
       const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(args.due_date || '')) ? String(args.due_date) : null;
-      const ins = await pool.query(
-        `INSERT INTO dues (local_id, store_id, due_type, party_name, party_phone, reference, total_amount, amount_paid, balance_due, status, due_date, note, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
-        [
-          crypto.randomUUID(),
-          storeId,
-          dueType,
-          party,
-          args.party_phone ? String(args.party_phone).trim().slice(0, 40) : null,
-          args.reference ? String(args.reference).trim().slice(0, 80) : null,
-          total,
-          paid,
-          balance,
-          status,
-          dueDate,
-          args.note ? String(args.note).trim().slice(0, 300) : 'Recorded via AI Agent',
-          userId,
-        ]
-      );
-      logAgentAudit(storeId, userId, toolName, { due_id: ins.rows[0].id, due_type: dueType, party, total });
-      return { status: 'created', due: ins.rows[0], navigate: '/admin/dues' };
+      const refStr = args.reference ? String(args.reference).trim().slice(0, 80) : null;
+      const method = ['cash', 'momo', 'om', 'card', 'other'].includes(args.payment_method) ? args.payment_method : 'cash';
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const ins = await client.query(
+          `INSERT INTO dues (local_id, store_id, due_type, party_name, party_phone, reference, total_amount, amount_paid, balance_due, status, due_date, note, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+          [
+            crypto.randomUUID(),
+            storeId,
+            dueType,
+            party,
+            args.party_phone ? String(args.party_phone).trim().slice(0, 40) : null,
+            refStr,
+            total,
+            paid,
+            balance,
+            status,
+            dueDate,
+            args.note ? String(args.note).trim().slice(0, 300) : 'Recorded via AI Agent',
+            userId,
+          ]
+        );
+        if (paid > 0) {
+          await client.query(
+            `INSERT INTO due_payments (store_id, due_id, amount, payment_method, reference, note, created_by)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+            [storeId, ins.rows[0].id, paid, method, refStr, 'Initial payment (AI Agent)', userId]
+          );
+        }
+        await client.query('COMMIT');
+        logAgentAudit(storeId, userId, toolName, { due_id: ins.rows[0].id, due_type: dueType, party, total });
+        return { status: 'created', due: ins.rows[0], navigate: '/admin/dues' };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
     }
 
     case 'record_due_payment': {
@@ -918,14 +995,18 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
           await client.query('ROLLBACK');
           return { error: 'Due record not found.' };
         }
+        if (due.status === 'paid' || due.status === 'cancelled') {
+          await client.query('ROLLBACK');
+          return { error: `This due is already ${due.status}.` };
+        }
         const remaining = Number(due.balance_due);
         if (amount > remaining + 0.01) {
           await client.query('ROLLBACK');
           return { error: `Amount exceeds remaining balance (${remaining}).` };
         }
-        const paidNow = Math.min(remaining, amount);
-        const newPaid = Number(due.amount_paid) + paidNow;
-        const newBalance = Math.max(0, Number(due.total_amount) - newPaid);
+        const paidNow = Math.round(Math.min(remaining, amount) * 100) / 100;
+        const newPaid = Math.round((Number(due.amount_paid) + paidNow) * 100) / 100;
+        const newBalance = Math.max(0, Math.round((Number(due.total_amount) - newPaid) * 100) / 100);
         const newStatus = newBalance <= 0.01 ? 'paid' : 'partial';
         const method = ['cash', 'momo', 'om', 'card', 'other'].includes(args.payment_method) ? args.payment_method : 'cash';
         await client.query(
@@ -935,7 +1016,7 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
         );
         const upd = await client.query(
           'UPDATE dues SET amount_paid = $1, balance_due = $2, status = $3, updated_at = now() WHERE id = $4 RETURNING *',
-          [newPaid, newBalance, newStatus, dueId]
+          [newPaid, newBalance <= 0.01 ? 0 : newBalance, newStatus, dueId]
         );
         await client.query('COMMIT');
         logAgentAudit(storeId, userId, toolName, { due_id: dueId, paid: paidNow, new_status: newStatus });
@@ -1005,16 +1086,24 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
       if (!name) return { error: 'Staff name is required.' };
       if (args.pin && pinProblem(String(args.pin))) return { error: pinProblem(String(args.pin)) };
       if (!confirmed) {
+        // Hash PIN before signing confirmation JWT so plaintext PIN never leaves the server
+        const preHashedPin = args.pin ? await bcrypt.hash(String(args.pin).trim(), 10) : null;
         return {
           needs_confirmation: true,
           summary: `Add new ${staffRole} "${name}" (${email})`,
           tool: toolName,
-          args: { name, role: staffRole, email, max_discount_percent: Number(args.max_discount_percent) || (staffRole === 'manager' ? 20 : 10), pin: args.pin || null },
+          args: {
+            name,
+            role: staffRole,
+            email,
+            max_discount_percent: Number(args.max_discount_percent) || (staffRole === 'manager' ? 20 : 10),
+            pin_hash: preHashedPin,
+          },
           preview: { name, role: staffRole, email },
         };
       }
       const randPass = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 10);
-      const pinHash = args.pin ? await bcrypt.hash(String(args.pin).trim(), 10) : null;
+      const pinHash = args.pin_hash || (args.pin ? await bcrypt.hash(String(args.pin).trim(), 10) : null);
       const ins = await pool.query(
         `INSERT INTO users (store_id, name, email, password_hash, pin_hash, pin_set_at, role, max_discount_percent, active, is_passwordless, is_preset)
          VALUES ($1,$2,$3,$4,$5,CASE WHEN $5::text IS NULL THEN NULL ELSE now() END,$6,$7,true,true,false)
@@ -2145,6 +2234,22 @@ async function confirmAgentAction({ token, storeId, userId, role, language = 'en
   if (Number(payload.store_id) !== Number(storeId) || Number(payload.user_id) !== Number(userId)) {
     return { status: 403, error: 'Confirmation token does not match the current user or store.' };
   }
+
+  // Enforce strict single-use consumption via revoked_tokens so replaying a
+  // confirmation token can never duplicate bulk price updates, PO receives, or imports.
+  const confirmJti = payload.jti ? `agent_confirm:${payload.jti}` : `agent_confirm:${crypto.createHash('sha256').update(String(token)).digest('hex')}`;
+  const expiresAt = payload.exp ? new Date(payload.exp * 1000) : new Date(Date.now() + 20 * 60 * 1000);
+  const claimed = await pool.query(
+    `INSERT INTO revoked_tokens (jti, user_id, expires_at)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (jti) DO NOTHING
+     RETURNING jti`,
+    [confirmJti, userId || null, expiresAt]
+  );
+  if (!claimed.rows[0]) {
+    return { status: 409, error: 'This action has already been confirmed and executed.' };
+  }
+
   const [store, storeKeys] = await Promise.all([getStoreProfile(storeId), getStoreAiKeys(storeId)]);
   const ctx = { storeId, userId, role, language, store, ...storeKeys };
   const result = await executeTool(payload.tool, payload.args, ctx, { confirmed: true });

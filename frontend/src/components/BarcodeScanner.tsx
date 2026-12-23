@@ -131,6 +131,7 @@ export function BarcodeScanner({
         };
         rafRef.current = requestAnimationFrame(tick);
       } catch (err: any) {
+        stop();
         if (cancelled) return;
         if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
           setPhase('denied');

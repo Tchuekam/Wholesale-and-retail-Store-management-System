@@ -14,8 +14,22 @@ import {
   CheckCircle2,
   Trash2,
   Loader2,
+  WifiOff,
 } from 'lucide-react';
-import { api } from '../../lib/api';
+import { api, shouldFallBackOffline } from '../../lib/api';
+import { db } from '../../db/dexie';
+import { useAuth } from '../../lib/auth';
+import { getCachedStaffList } from '../../lib/offlineAuth';
+import {
+  getOfflineSalesList,
+  getOfflineSaleDetail,
+  getOfflineProformas,
+  getOfflineProformaDetail,
+  cacheOnlineProformas,
+  deleteOfflineProforma,
+  convertOfflineProformaToSale,
+} from '../../lib/offlineData';
+import type { PaymentMethod } from '../../db/dexie';
 import { formatMoney, formatDateTime, formatTime, formatDate, paymentLabel, localIsoDate, daysAgoLocalIso } from '../../lib/format';
 import { ReceiptModal } from '../../components/Receipt';
 import { ReceiptEditorModal } from '../../components/ReceiptEditorModal';
@@ -27,6 +41,7 @@ import { useT } from '../../lib/i18n';
 
 interface SaleRow {
   id: number;
+  local_id?: string;
   receipt_number: string | null;
   subtotal: string;
   discount: string;
@@ -113,7 +128,9 @@ function daysAgoISO(days: number) {
 export default function SalesHistory() {
   const t = useT();
   const toast = useToast();
+  const { user } = useAuth();
   const [params, setParams] = useSearchParams();
+  const [offline, setOffline] = useState(false);
   const [activeTab, setActiveTab] = useState<'receipts' | 'proformas'>(
     params.get('tab') === 'proformas' ? 'proformas' : 'receipts'
   );
@@ -176,15 +193,37 @@ export default function SalesHistory() {
       if (flaggedOnly) search.set('flagged', 'discount');
 
       const res = await api.get<{ sales: SaleRow[]; total: number; revenue: number }>(
-        `/reports/sales/list?${search}`
+        `/reports/sales/list?${search}`,
+        { timeout: 5000 }
       );
       // A slower, older search must not replace the results of a newer one.
       if (seq !== requestSeq.current) return;
       setSales(Array.isArray(res?.sales) ? res.sales : []);
       setTotal(Number(res?.total) || 0);
       setRevenue(Number(res?.revenue) || 0);
+      setOffline(false);
     } catch (err: any) {
       if (seq !== requestSeq.current) return;
+      if (shouldFallBackOffline(err)) {
+        try {
+          const from = ranges.find((r) => r.key === range)!.from();
+          const localRes = await getOfflineSalesList({
+            from: from || undefined,
+            to: from ? todayISO() : undefined,
+            sellerId: sellerId || undefined,
+            paymentMethod: paymentMethod || undefined,
+            q: searchTerm || undefined,
+            limit: PAGE_SIZE,
+            offset,
+          });
+          if (seq !== requestSeq.current) return;
+          setSales(localRes.sales as any);
+          setTotal(localRes.total);
+          setRevenue(localRes.revenue);
+          setOffline(true);
+          return;
+        } catch {}
+      }
       setError(err?.message || t('sales.loadFailed'));
     } finally {
       if (seq === requestSeq.current) setLoading(false);
@@ -203,11 +242,29 @@ export default function SalesHistory() {
       const sp = new URLSearchParams({ limit: '50', offset: '0' });
       if (proformaStatus !== 'all') sp.set('status', proformaStatus);
       if (proformaQuery.trim()) sp.set('q', proformaQuery.trim());
-      const res = await api.get<{ proformas: ProformaRow[]; total: number; total_amount: number }>(`/proformas?${sp}`);
-      setProformas(Array.isArray(res?.proformas) ? res.proformas : []);
+      const res = await api.get<{ proformas: ProformaRow[]; total: number; total_amount: number }>(
+        `/proformas?${sp}`,
+        { timeout: 5000 }
+      );
+      const list = Array.isArray(res?.proformas) ? res.proformas : [];
+      if (proformaStatus === 'all' && !proformaQuery.trim()) {
+        await cacheOnlineProformas(list).catch(() => {});
+      }
+      setProformas(list);
       setProformaTotal(Number(res?.total) || 0);
       setProformaAmount(Number(res?.total_amount) || 0);
-    } catch {
+      setOffline(false);
+    } catch (err) {
+      if (shouldFallBackOffline(err)) {
+        try {
+          const local = await getOfflineProformas({ status: proformaStatus, q: proformaQuery });
+          setProformas(local.proformas as any);
+          setProformaTotal(local.total);
+          setProformaAmount(local.total_amount);
+          setOffline(true);
+          return;
+        } catch {}
+      }
       setProformas([]);
     } finally {
       setProformaLoading(false);
@@ -224,7 +281,21 @@ export default function SalesHistory() {
     async (id: number) => {
       setLoadingDetail(true);
       try {
-        setProformaDetail(await api.get<ProformaDetail>(`/proformas/${id}`));
+        if (id < 0) {
+          const local = await getOfflineProformaDetail(id);
+          if (local) setProformaDetail(local as any);
+          return;
+        }
+        try {
+          const remote = await api.get<ProformaDetail>(`/proformas/${id}`, { timeout: 5000 });
+          await cacheOnlineProformas([remote]).catch(() => {});
+          setProformaDetail(remote);
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          const local = await getOfflineProformaDetail(id);
+          if (local) setProformaDetail(local as any);
+          else throw err;
+        }
       } catch (err: any) {
         toast.error(err?.message || t('sales.openFailed'));
       } finally {
@@ -236,16 +307,28 @@ export default function SalesHistory() {
 
   useEffect(() => {
     api
-      .get<Staff[]>('/auth/sellers')
+      .get<Staff[]>('/auth/sellers', { timeout: 4000 })
       .then((s) => setStaff(Array.isArray(s) ? s : []))
-      .catch(() => setStaff([]));
+      .catch(() => setStaff(getCachedStaffList().map((u) => ({ id: u.id, name: u.name }))));
   }, []);
 
   const openSale = useCallback(
-    async (id: number) => {
+    async (id: number, localId?: string) => {
       setLoadingDetail(true);
       try {
-        setDetail(await api.get<SaleDetail>(`/reports/sales/${id}`));
+        if (id <= 0 && localId) {
+          const local = await getOfflineSaleDetail(localId);
+          if (local) setDetail(local as any);
+          return;
+        }
+        try {
+          setDetail(await api.get<SaleDetail>(`/reports/sales/${id}`, { timeout: 5000 }));
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          const local = await getOfflineSaleDetail(localId || id);
+          if (local) setDetail(local as any);
+          else throw err;
+        }
       } catch (err: any) {
         setError(err?.message || t('sales.openFailed'));
       } finally {
@@ -332,6 +415,16 @@ export default function SalesHistory() {
           )}
         </div>
       </div>
+
+      {offline && (
+        <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
+          <WifiOff size={14} className="shrink-0 text-amber-600" />
+          <span className="flex-1">{t('dash.offlineNotice')}</span>
+          <button onClick={() => (activeTab === 'proformas' ? loadProformas() : load())} className="shrink-0 font-bold underline">
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
 
       {activeTab === 'proformas' ? (
         <div className="space-y-3">
@@ -557,8 +650,8 @@ export default function SalesHistory() {
           <div className="card divide-y divide-black/5">
             {(sales || []).map((s) => (
               <button
-                key={s.id}
-                onClick={() => openSale(s.id)}
+                key={s.local_id || s.id}
+                onClick={() => openSale(s.id, s.local_id)}
                 className="w-full flex items-center gap-3 px-3.5 py-3 text-left active:bg-black/[0.02]"
               >
                 <div className="min-w-0 flex-1">
@@ -632,6 +725,7 @@ export default function SalesHistory() {
       {proformaDetail && (
         <ProformaDetailModal
           proforma={proformaDetail}
+          actor={user ? { id: user.id, name: user.name } : undefined}
           onClose={() => setProformaDetail(null)}
           onUpdated={(updated) => {
             setProformaDetail(updated);
@@ -824,10 +918,16 @@ function SaleDetailModal({
         </div>
 
         <div className="sticky bottom-0 bg-white dark:bg-stone-900 border-t border-black/5 p-4 pb-safe grid grid-cols-2 gap-2">
-          <button type="button" onClick={() => setEditing(true)} className="btn-secondary !py-3 text-sm">
-            <Pencil size={15} /> {t('sales.editReceipt')}
-          </button>
-          <button type="button" onClick={() => setShowReceipt(true)} className="btn-primary !py-3 text-sm">
+          {sale.id > 0 && (
+            <button type="button" onClick={() => setEditing(true)} className="btn-secondary !py-3 text-sm">
+              <Pencil size={15} /> {t('sales.editReceipt')}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowReceipt(true)}
+            className={`btn-primary !py-3 text-sm ${!(sale.id > 0) ? 'col-span-2' : ''}`}
+          >
             <ReceiptText size={15} /> {t('sales.viewReceipt')}
           </button>
         </div>
@@ -838,12 +938,14 @@ function SaleDetailModal({
 
 function ProformaDetailModal({
   proforma,
+  actor,
   onClose,
   onUpdated,
   onConverted,
   onDeleted,
 }: {
   proforma: ProformaDetail;
+  actor?: { id?: number; name?: string };
   onClose: () => void;
   onUpdated: (updated: ProformaDetail) => void;
   onConverted: () => void;
@@ -881,13 +983,26 @@ function ProformaDetailModal({
   async function handleConvert() {
     setConverting(true);
     try {
-      const res = await api.post<{ ok: boolean; sale: { receipt_number: string } }>(
-        `/proformas/${proforma.id}/convert`,
-        { payment_method: convertMethod },
-        { timeout: 15_000, noRetry: true }
-      );
-      toast.success(t('proforma.convertedSuccess', { ref: res.sale?.receipt_number || '' }));
-      onConverted();
+      if (proforma.id < 0) {
+        const res = await convertOfflineProformaToSale(proforma.id, convertMethod as PaymentMethod, actor);
+        toast.success(t('proforma.convertedSuccess', { ref: res.receipt_number }));
+        onConverted();
+        return;
+      }
+      try {
+        const res = await api.post<{ ok: boolean; sale: { receipt_number: string } }>(
+          `/proformas/${proforma.id}/convert`,
+          { payment_method: convertMethod },
+          { timeout: 10_000, noRetry: true }
+        );
+        toast.success(t('proforma.convertedSuccess', { ref: res.sale?.receipt_number || '' }));
+        onConverted();
+      } catch (err) {
+        if (!shouldFallBackOffline(err)) throw err;
+        const res = await convertOfflineProformaToSale(proforma.id, convertMethod as PaymentMethod, actor);
+        toast.success(t('proforma.convertedSuccess', { ref: res.receipt_number }));
+        onConverted();
+      }
     } catch (err: any) {
       toast.error(err?.message || t('sales.saveFailed'));
     } finally {
@@ -899,7 +1014,17 @@ function ProformaDetailModal({
     if (!window.confirm(t('proforma.deleteConfirm'))) return;
     setDeleting(true);
     try {
-      await api.del(`/proformas/${proforma.id}`, { timeout: 10_000, noRetry: true });
+      if (proforma.id < 0) {
+        await deleteOfflineProforma(proforma.id);
+      } else {
+        try {
+          await api.del(`/proformas/${proforma.id}`, { timeout: 6_000, noRetry: true });
+          await db.proformas.delete(proforma.id).catch(() => {});
+        } catch (err) {
+          if (!shouldFallBackOffline(err)) throw err;
+          await deleteOfflineProforma(proforma.id);
+        }
+      }
       toast.success(t('proforma.deletedSuccess'));
       onDeleted();
     } catch (err: any) {

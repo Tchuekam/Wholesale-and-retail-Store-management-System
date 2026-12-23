@@ -786,8 +786,8 @@ function matchPartyByNameOrPhone(name, phone, list) {
   return null;
 }
 
-// POST /api/vision/digitize — Point at an article -> instant AI catalog extraction
-router.post('/digitize', requireAuth, visionAiLimiter, async (req, res) => {
+// POST /api/vision/digitize — Point at an article -> instant AI catalog extraction (manager/admin only)
+router.post('/digitize', requireAuth, requireManager, visionAiLimiter, async (req, res) => {
   const { image_base64, mime_type, barcode_hint, language } = req.body || {};
   const img = parseBase64Image(image_base64, mime_type);
   if (img.error) return res.status(img.status).json({ error: img.error });
@@ -961,7 +961,7 @@ router.post('/digitize', requireAuth, visionAiLimiter, async (req, res) => {
 });
 
 // POST /api/vision/digitize/commit — Atomically publish 1 or a batch of digitized products + auto-learn visual memory
-router.post('/digitize/commit', requireAuth, async (req, res) => {
+router.post('/digitize/commit', requireAuth, requireManager, async (req, res) => {
   const rawItems = Array.isArray(req.body?.items) ? req.body.items : req.body?.item ? [req.body.item] : [];
   if (rawItems.length === 0) {
     return res.status(400).json({ error: 'Provide at least one digitized article to save' });
@@ -1032,7 +1032,10 @@ router.post('/digitize/commit', requireAuth, async (req, res) => {
           : null;
       const unitsPerPack = Math.max(1, Math.min(1000, Math.round(Number(item.units_per_pack) || 1)));
       const unit = cleanStr(item.unit, 20) || 'pcs';
-      const lowStockThreshold = Math.max(0, Math.min(9999, Number(item.low_stock_threshold ?? 5) || 5));
+      const lowStockThreshold =
+        item.low_stock_threshold !== undefined && item.low_stock_threshold !== null && item.low_stock_threshold !== ''
+          ? Math.max(0, Math.min(9999, Number(item.low_stock_threshold) || 0))
+          : 5;
       const barcode = cleanStr(item.barcode, 80);
       const rawSku = cleanStr(item.sku, 40);
       const brand = cleanStr(item.brand, 80);
@@ -1102,7 +1105,7 @@ router.post('/digitize/commit', requireAuth, async (req, res) => {
                 note: 'Camera Product Digitalizer restock',
                 userId,
               });
-              productRow.stock_quantity = mv.balance_after;
+              productRow.stock_quantity = Number(mv.stock_quantity);
             }
             updatedCount++;
           }
@@ -1161,28 +1164,32 @@ router.post('/digitize/commit', requireAuth, async (req, res) => {
             note: 'Camera Product Digitalizer initial stock',
             userId,
           });
-          productRow.stock_quantity = mv.balance_after;
+          productRow.stock_quantity = Number(mv.stock_quantity);
         }
         createdCount++;
       }
 
-      // Auto-learn on-device MediaPipe visual fingerprint in the same transaction
+      // Auto-learn on-device MediaPipe visual fingerprint inside a SAVEPOINT so a
+      // signature failure can never poison the enclosing PostgreSQL transaction (25P02).
       const normalizedEmb = normalizeAndValidateEmbedding(item.embedding);
       if (normalizedEmb && productRow?.id) {
         const safeThumb =
           typeof imageUrl === 'string' && imageUrl.length <= MAX_THUMBNAIL_LEN && isSafeImageUrl(imageUrl)
             ? imageUrl
             : null;
-        await client
-          .query(
+        await client.query('SAVEPOINT digitize_sig');
+        try {
+          await client.query(
             `INSERT INTO product_visual_signatures (store_id, product_id, embedding, thumbnail_url, label, created_by)
              VALUES ($1, $2, $3::jsonb, $4, $5, $6)`,
             [storeId, productRow.id, JSON.stringify(normalizedEmb), safeThumb, productRow.name, userId]
-          )
-          .then(() => {
-            signaturesSaved++;
-          })
-          .catch(() => {});
+          );
+          await client.query('RELEASE SAVEPOINT digitize_sig');
+          signaturesSaved++;
+        } catch (sigErr) {
+          console.warn('[vision/digitize] visual signature insert skipped:', sigErr.message);
+          await client.query('ROLLBACK TO SAVEPOINT digitize_sig');
+        }
       }
 
       // Attach resolved category_name for immediate Dexie hydration on the client
@@ -1525,6 +1532,30 @@ router.post('/receipt/commit', requireAuth, requireManager, async (req, res) => 
   try {
     await client.query('BEGIN');
 
+    // Duplicate-commit guard: compute fingerprint upfront and block accidental
+    // double-submission unless the user explicitly confirmed `allow_duplicate: true`.
+    const fingerprint = computeReceiptFingerprint({
+      vendor_name: vendorName,
+      receipt_number: receiptNumber,
+      receipt_date: receiptDate,
+      total_amount: totalAmount,
+    });
+    if (fingerprint && body.allow_duplicate !== true) {
+      const dupCheck = await client.query(
+        `SELECT id, created_at FROM scanned_receipts
+         WHERE store_id = $1 AND fingerprint = $2
+         ORDER BY created_at DESC LIMIT 1`,
+        [storeId, fingerprint]
+      );
+      if (dupCheck.rows[0]) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          error: 'This receipt has already been committed. Confirm duplicate submission to apply it again.',
+          duplicate_receipt_id: dupCheck.rows[0].id,
+        });
+      }
+    }
+
     // 1. Resolve or auto-create Supplier / Customer
     let supplierId = parsePositiveInt(body.matched_supplier_id);
     let customerId = parsePositiveInt(body.matched_customer_id);
@@ -1622,7 +1653,10 @@ router.post('/receipt/commit', requireAuth, requireManager, async (req, res) => 
     }
 
     // 2. Route STOCK lines (restock existing or create new + record received Purchase Order)
-    const stockLines = lines.filter((l) => l && l.route_to === 'stock' && docType !== 'customer_credit');
+    // Sort matched products by product_id to prevent multi-row FOR UPDATE deadlocks.
+    const stockLines = lines
+      .filter((l) => l && l.route_to === 'stock' && docType !== 'customer_credit')
+      .sort((a, b) => (parsePositiveInt(a.matched_product_id) || 0) - (parsePositiveInt(b.matched_product_id) || 0));
     const expenseLines = lines.filter((l) => l && l.route_to === 'expense');
 
     let productsRestocked = 0;
@@ -1785,8 +1819,9 @@ router.post('/receipt/commit', requireAuth, requireManager, async (req, res) => 
     }
 
     // Optional cash-basis expense mirror for stock purchases (off by default to avoid COGS double-counting)
-    if (recordStockAsExpense && stockCostTotal > 0) {
-      const cashStockOutlay = Math.min(stockCostTotal, amountPaid > 0 ? amountPaid : stockCostTotal);
+    // Only record actual cash paid (`amountPaid > 0`), never unpaid credit purchases.
+    if (recordStockAsExpense && stockCostTotal > 0 && amountPaid > 0) {
+      const cashStockOutlay = Math.min(stockCostTotal, amountPaid);
       if (cashStockOutlay > 0) {
         await client.query(
           `INSERT INTO expenses (local_id, store_id, category, amount, description, seller_id, created_at, synced_at)
@@ -1850,13 +1885,6 @@ router.post('/receipt/commit', requireAuth, requireManager, async (req, res) => 
     }
 
     // 5. Archive the scanned receipt + fingerprint for duplicate prevention & history
-    const fingerprint = computeReceiptFingerprint({
-      vendor_name: vendorName,
-      receipt_number: receiptNumber,
-      receipt_date: receiptDate,
-      total_amount: totalAmount,
-    });
-
     const appliedSummary = {
       products_restocked: productsRestocked,
       products_created: productsCreated,

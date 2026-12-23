@@ -180,12 +180,28 @@ export async function rememberCredential(
   localStorage.setItem(STORAGE_KEY, JSON.stringify(record));
 }
 
-/** Cache staff list for offline avatar display on lock screen. */
+/** Cache authoritative active staff list and prune deactivated/removed users' offline verifiers. */
 export async function cacheStaffList(staff: OfflineUser[]): Promise<void> {
   try {
+    const list = Array.isArray(staff) ? staff.filter(Boolean) : [];
     const all = readAllStored();
-    for (const member of (staff || [])) {
-      if (!member) continue;
+    if (list.length > 0) {
+      const activeIds = new Set(list.map((m) => Number(m.id)));
+      // Prune credentials for staff no longer in the authoritative active roster
+      for (const [k, rec] of Object.entries(all)) {
+        const recId = Number(rec?.id ?? rec?.user?.id);
+        if (recId > 0 && !activeIds.has(recId)) {
+          delete all[k];
+          resetPinFailures(recId);
+        }
+      }
+      const single = readSingleStored();
+      if (single && Number(single.id) > 0 && !activeIds.has(Number(single.id))) {
+        localStorage.removeItem(STORAGE_KEY);
+      }
+    }
+
+    for (const member of list) {
       const email = (member.email || '').trim().toLowerCase();
       const existing = (email ? all[email] : null) || all[String(member.id)];
       if (existing) {
@@ -195,7 +211,7 @@ export async function cacheStaffList(staff: OfflineUser[]): Promise<void> {
       }
     }
     saveAllStored(all);
-    localStorage.setItem('magida_cached_staff', JSON.stringify(Array.isArray(staff) ? staff : []));
+    localStorage.setItem('magida_cached_staff', JSON.stringify(list));
   } catch {}
 }
 
@@ -293,7 +309,17 @@ export async function tryOfflinePinLogin(userIdOrEmail: number | string, pin: st
   const candidate = await derive(pin, fromBase64(stored.pin_salt), stored.iterations);
   if (constantTimeEquals(candidate, stored.pin_verifier)) {
     resetPinFailures(stored.id);
-    return { ok: true, token: stored.token, user: stored.user };
+    // Issue a synthetic offline token instead of replaying a potentially stale/revoked server JWT
+    const offlineToken = `offline_jwt_${btoa(
+      JSON.stringify({
+        id: stored.user.id,
+        store_id: stored.user.store_id,
+        role: stored.user.role,
+        email: stored.user.email,
+        offline: true,
+      })
+    )}`;
+    return { ok: true, token: offlineToken, user: stored.user };
   }
   recordPinFailure(stored.id);
   return { ok: false, reason: 'bad-pin' };
@@ -333,7 +359,16 @@ export async function tryOfflineLogin(email: string, password: string): Promise<
 
   const candidate = await derive(password, fromBase64(stored.salt), stored.iterations);
   if (constantTimeEquals(candidate, stored.verifier)) {
-    return { ok: true, token: stored.token, user: stored.user };
+    const offlineToken = `offline_jwt_${btoa(
+      JSON.stringify({
+        id: stored.user.id,
+        store_id: stored.user.store_id,
+        role: stored.user.role,
+        email: stored.user.email,
+        offline: true,
+      })
+    )}`;
+    return { ok: true, token: offlineToken, user: stored.user };
   }
   return { ok: false, reason: 'bad-password' };
 }

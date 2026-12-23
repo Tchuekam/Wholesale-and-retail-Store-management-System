@@ -3,7 +3,15 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
-const { requireAuth, requireAdmin, requireManager, signUserToken, JWT_SECRET } = require('../middleware/auth');
+const {
+  requireAuth,
+  requireAdmin,
+  requireManager,
+  checkStoreActive,
+  verifyAccessToken,
+  signUserToken,
+  JWT_SECRET,
+} = require('../middleware/auth');
 const {
   loginRateLimiter,
   googleAuthRateLimiter,
@@ -127,6 +135,29 @@ function isValidEmailFormat(email) {
   const trimmed = email.trim();
   if (trimmed.length < 3 || trimmed.length > 254) return false;
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+}
+
+async function isDeviceRevoked(db, deviceId, storeId) {
+  const cleanId = typeof deviceId === 'string' ? deviceId.trim().slice(0, 128) : '';
+  if (!cleanId || !storeId) return false;
+  const r = await db.query(
+    'SELECT status FROM devices WHERE device_id = $1 AND store_id = $2 LIMIT 1',
+    [cleanId, storeId]
+  );
+  return Boolean(r.rows[0] && r.rows[0].status === 'revoked');
+}
+
+async function hasOtherStoreMembership(db, userId, currentStoreId) {
+  try {
+    const r = await db.query(
+      'SELECT 1 FROM store_memberships WHERE user_id = $1 AND store_id <> $2 LIMIT 1',
+      [userId, currentStoreId]
+    );
+    return Boolean(r.rows[0]);
+  } catch (err) {
+    if (err?.code === '42P01') return false;
+    throw err;
+  }
 }
 
 // POST /api/auth/guest-session — Seamless zero-friction entry for unclaimed stores only
@@ -357,21 +388,41 @@ router.post('/login', loginRateLimiter, async (req, res) => {
     const valid = await bcrypt.compare(password, user.password_hash);
     if (!valid) return res.status(401).json({ error: 'Invalid email or password' });
 
+    const storeCheck = await checkStoreActive(pool, user.store_id);
+    if (!storeCheck.ok) {
+      return res.status(storeCheck.status).json({ error: storeCheck.error });
+    }
+
+    const cleanDeviceId = typeof device_id === 'string' && device_id.trim()
+      ? device_id.trim().slice(0, 128)
+      : typeof req.headers['x-device-id'] === 'string' && req.headers['x-device-id'].trim()
+      ? req.headers['x-device-id'].trim().slice(0, 128)
+      : null;
+
+    if (cleanDeviceId && (await isDeviceRevoked(pool, cleanDeviceId, user.store_id))) {
+      return res.status(403).json({ error: 'Device has been revoked by store administrator' });
+    }
+
     pool
       .query('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id])
       .catch((err) => console.error('last_login_at update failed:', err));
 
-    if (device_id) {
+    if (cleanDeviceId) {
       pool
         .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1 AND store_id = $2', [
-          String(device_id),
+          cleanDeviceId,
           user.store_id,
         ])
         .catch(() => {});
     }
 
     const payload = tokenPayload(user);
-    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
+    const token = signUserToken(payload, {
+      tokenVersion: user.token_version,
+      expiresIn: '30d',
+      deviceId: cleanDeviceId,
+      authMethod: 'password',
+    });
 
     const store = await pool.query(
       'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
@@ -450,23 +501,43 @@ router.post('/pin-login', loginRateLimiter, async (req, res) => {
       });
     }
 
+    const storeCheck = await checkStoreActive(pool, user.store_id);
+    if (!storeCheck.ok) {
+      return res.status(storeCheck.status).json({ error: storeCheck.error });
+    }
+
+    const cleanDeviceId = typeof device_id === 'string' && device_id.trim()
+      ? device_id.trim().slice(0, 128)
+      : typeof req.headers['x-device-id'] === 'string' && req.headers['x-device-id'].trim()
+      ? req.headers['x-device-id'].trim().slice(0, 128)
+      : null;
+
+    if (cleanDeviceId && (await isDeviceRevoked(pool, cleanDeviceId, user.store_id))) {
+      return res.status(403).json({ error: 'Device has been revoked by store administrator' });
+    }
+
     pool
       .query('UPDATE users SET failed_pin_attempts = 0, pin_locked_until = NULL, last_login_at = now() WHERE id = $1', [
         user.id,
       ])
       .catch((err) => console.error('last_login_at update failed:', err));
 
-    if (device_id) {
+    if (cleanDeviceId) {
       pool
         .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1 AND store_id = $2', [
-          String(device_id),
+          cleanDeviceId,
           user.store_id,
         ])
         .catch(() => {});
     }
 
     const payload = tokenPayload(user);
-    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
+    const token = signUserToken(payload, {
+      tokenVersion: user.token_version,
+      expiresIn: '30d',
+      deviceId: cleanDeviceId,
+      authMethod: 'pin',
+    });
 
     const store = await pool.query(
       'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
@@ -503,9 +574,24 @@ router.post('/seller-session', sellerEntryRateLimiter, async (req, res) => {
     const parsedUserId = parsePositiveInt(user_id);
     if (!parsedUserId) return res.status(400).json({ error: 'Cashier is required' });
 
+    // Scope cashier lookup to the verified caller's store when authenticated
+    // (paired device or active session), or the Hub's primary store on local LAN.
+    let scopedStoreId = null;
+    const authHeader = req.headers.authorization || '';
+    if (authHeader.startsWith('Bearer ')) {
+      const verified = await verifyAccessToken(authHeader.slice(7).trim());
+      if (!verified.ok) {
+        return res.status(403).json({ error: verified.error || 'Device or session access revoked' });
+      }
+      scopedStoreId = verified.user.store_id;
+    } else {
+      const primaryStore = await pool.query('SELECT id FROM stores ORDER BY id ASC LIMIT 1');
+      scopedStoreId = primaryStore.rows[0]?.id ?? null;
+    }
+
     const { rows } = await pool.query(
-      "SELECT * FROM users WHERE id = $1 AND active = true AND role = 'seller'",
-      [parsedUserId]
+      "SELECT * FROM users WHERE id = $1 AND active = true AND role = 'seller' AND NOT is_preset AND ($2::int IS NULL OR store_id = $2::int)",
+      [parsedUserId, scopedStoreId]
     );
     const user = rows[0];
     if (!user) {
@@ -518,6 +604,21 @@ router.post('/seller-session', sellerEntryRateLimiter, async (req, res) => {
       return res.status(403).json({ error: 'Cashier not found or no longer active' });
     }
 
+    const storeCheck = await checkStoreActive(pool, user.store_id);
+    if (!storeCheck.ok) {
+      return res.status(storeCheck.status).json({ error: storeCheck.error });
+    }
+
+    const cleanDeviceId = typeof device_id === 'string' && device_id.trim()
+      ? device_id.trim().slice(0, 128)
+      : typeof req.headers['x-device-id'] === 'string' && req.headers['x-device-id'].trim()
+      ? req.headers['x-device-id'].trim().slice(0, 128)
+      : null;
+
+    if (cleanDeviceId && (await isDeviceRevoked(pool, cleanDeviceId, user.store_id))) {
+      return res.status(403).json({ error: 'Device has been revoked by store administrator' });
+    }
+
     const storeRes = await pool.query(
       'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url, allow_open_seller_entry FROM stores WHERE id = $1',
       [user.store_id]
@@ -527,10 +628,10 @@ router.post('/seller-session', sellerEntryRateLimiter, async (req, res) => {
       return res.status(403).json({ error: 'This store requires a PIN for cashier sign-in.' });
     }
 
-    if (device_id) {
+    if (cleanDeviceId) {
       pool
         .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1 AND store_id = $2', [
-          String(device_id),
+          cleanDeviceId,
           user.store_id,
         ])
         .catch(() => {});
@@ -542,12 +643,17 @@ router.post('/seller-session', sellerEntryRateLimiter, async (req, res) => {
     pool
       .query(
         "INSERT INTO audit_logs (store_id, user_id, device_id, action, details) VALUES ($1, $2, $3, 'seller_session_opened', $4)",
-        [user.store_id, user.id, device_id ? String(device_id) : null, JSON.stringify({ ip: req.ip || null })]
+        [user.store_id, user.id, cleanDeviceId, JSON.stringify({ ip: req.ip || null })]
       )
       .catch((err) => console.error('audit log write failed:', err));
 
     const payload = { ...tokenPayload(user), is_guest: false };
-    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '12h' });
+    const token = signUserToken(payload, {
+      tokenVersion: user.token_version,
+      expiresIn: '12h',
+      deviceId: cleanDeviceId,
+      authMethod: 'seller_session',
+    });
 
     if (store) delete store.allow_open_seller_entry;
     res.json({ token, user: payload, store: store || null });
@@ -635,7 +741,12 @@ router.post('/refresh', requireAuth, async (req, res) => {
   const activeRole = req.user.role || user.role;
   const payload = tokenPayload({ ...user, store_id: activeStoreId, role: activeRole, is_guest: req.user.is_guest });
   const expiresIn = activeRole === 'seller' ? '12h' : '30d';
-  const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn });
+  const token = signUserToken(payload, {
+    tokenVersion: user.token_version,
+    expiresIn,
+    deviceId: req.user.device_id,
+    authMethod: req.user.auth_method,
+  });
 
   const store = await pool.query(
     'SELECT id, name, address, phone, email, currency, receipt_footer, momo_number, om_number, logo_url FROM stores WHERE id = $1',
@@ -751,6 +862,9 @@ router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
 
   let pinHash = undefined;
   if (pin !== undefined) {
+    if (await hasOtherStoreMembership(pool, sellerId, req.user.store_id)) {
+      return res.status(403).json({ error: 'Cannot change credentials for a user who belongs to multiple stores' });
+    }
     if (pin !== null && String(pin).trim() !== '') {
       const pinIssue = pinProblem(pin);
       if (pinIssue) {
@@ -810,6 +924,10 @@ router.post('/sellers/:id/pin', requireAuth, requireAdmin, async (req, res) => {
   const sellerId = parsePositiveInt(req.params.id);
   if (!sellerId) return res.status(400).json({ error: 'Invalid staff member ID' });
 
+  if (await hasOtherStoreMembership(pool, sellerId, req.user.store_id)) {
+    return res.status(403).json({ error: 'Cannot reset PIN for a user who belongs to multiple stores' });
+  }
+
   const { pin } = req.body;
   let pinHash = null;
   if (pin !== null && pin !== undefined && String(pin).trim() !== '') {
@@ -840,8 +958,11 @@ router.post('/sellers/:id/pin', requireAuth, requireAdmin, async (req, res) => {
 // POST /api/auth/pin — any signed-in user sets or updates their own PIN
 router.post('/pin', requireAuth, passwordChangeRateLimiter, async (req, res) => {
   if (!req.user?.id) return res.status(401).json({ error: 'User session required' });
+  if (req.user.auth_method === 'seller_session') {
+    return res.status(403).json({ error: 'Sign in with your PIN or password, or ask an administrator to change your PIN.' });
+  }
 
-  const { pin } = req.body;
+  const { pin, current_pin, current_password } = req.body || {};
   let pinHash = null;
   if (pin !== null && pin !== undefined && String(pin).trim() !== '') {
     const pinStr = String(pin).trim();
@@ -850,6 +971,28 @@ router.post('/pin', requireAuth, passwordChangeRateLimiter, async (req, res) => 
       return res.status(400).json({ error: pinIssue });
     }
     pinHash = await bcrypt.hash(pinStr, 10);
+  }
+
+  const currentUserRes = await pool.query('SELECT pin_hash, password_hash, is_passwordless FROM users WHERE id = $1', [
+    req.user.id,
+  ]);
+  const existingUser = currentUserRes.rows[0];
+  if (!existingUser) return res.status(404).json({ error: 'User not found' });
+
+  if (existingUser.pin_hash && current_pin !== undefined && current_pin !== null && String(current_pin).trim() !== '') {
+    const ok = await bcrypt.compare(String(current_pin).trim(), existingUser.pin_hash);
+    if (!ok) return res.status(401).json({ error: 'Current PIN is incorrect' });
+  } else if (
+    existingUser.password_hash &&
+    !existingUser.is_passwordless &&
+    current_password !== undefined &&
+    current_password !== null &&
+    String(current_password) !== ''
+  ) {
+    const ok = await bcrypt.compare(String(current_password), existingUser.password_hash);
+    if (!ok) return res.status(401).json({ error: 'Current password is incorrect' });
+  } else if (existingUser.pin_hash && !req.user.is_guest && req.user.role === 'seller') {
+    return res.status(400).json({ error: 'Current PIN is required to change your PIN' });
   }
 
   const { rows } = await pool.query(
@@ -874,7 +1017,12 @@ router.post('/pin', requireAuth, passwordChangeRateLimiter, async (req, res) => 
   const activeRole = req.user.role || updated.role;
   const payload = tokenPayload({ ...updated, store_id: activeStoreId, role: activeRole, is_guest: req.user.is_guest });
   const expiresIn = activeRole === 'seller' ? '12h' : '30d';
-  const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn });
+  const token = signUserToken(payload, {
+    tokenVersion: updated.token_version,
+    expiresIn,
+    deviceId: req.user.device_id,
+    authMethod: req.user.auth_method,
+  });
 
   res.json({ ok: true, token, user: payload });
 });
@@ -883,6 +1031,10 @@ router.post('/pin', requireAuth, passwordChangeRateLimiter, async (req, res) => 
 router.post('/sellers/:id/password', requireAuth, requireAdmin, async (req, res) => {
   const sellerId = parsePositiveInt(req.params.id);
   if (!sellerId) return res.status(400).json({ error: 'Invalid staff member ID' });
+
+  if (await hasOtherStoreMembership(pool, sellerId, req.user.store_id)) {
+    return res.status(403).json({ error: 'Cannot reset password for a user who belongs to multiple stores' });
+  }
 
   const { password } = req.body;
   if (!password || String(password).trim().length < 6) {
@@ -906,6 +1058,9 @@ router.post('/sellers/:id/password', requireAuth, requireAdmin, async (req, res)
 // POST /api/auth/password — any signed-in user changes or sets their own password
 router.post('/password', requireAuth, passwordChangeRateLimiter, async (req, res) => {
   if (!req.user?.id) return res.status(401).json({ error: 'User session required' });
+  if (req.user.auth_method === 'seller_session') {
+    return res.status(403).json({ error: 'Sign in with your PIN or password, or ask an administrator to change your password.' });
+  }
 
   const { current_password, new_password } = req.body;
   if (!new_password || String(new_password).trim().length < 6) {
@@ -948,7 +1103,12 @@ router.post('/password', requireAuth, passwordChangeRateLimiter, async (req, res
   const activeRole = req.user.role || updated.role;
   const payload = tokenPayload({ ...updated, store_id: activeStoreId, role: activeRole, is_guest: req.user.is_guest });
   const expiresIn = activeRole === 'seller' ? '12h' : '30d';
-  const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn });
+  const token = signUserToken(payload, {
+    tokenVersion: updated.token_version,
+    expiresIn,
+    deviceId: req.user.device_id,
+    authMethod: 'password',
+  });
 
   res.json({ ok: true, token, user: payload });
 });
@@ -1143,6 +1303,16 @@ router.post('/google', googleAuthRateLimiter, async (req, res) => {
       return res.status(403).json({ error: 'Store access has been suspended by platform administrator' });
     }
 
+    const cleanDeviceId = typeof device_id === 'string' && device_id.trim()
+      ? device_id.trim().slice(0, 128)
+      : typeof req.headers['x-device-id'] === 'string' && req.headers['x-device-id'].trim()
+      ? req.headers['x-device-id'].trim().slice(0, 128)
+      : null;
+
+    if (cleanDeviceId && (await isDeviceRevoked(pool, cleanDeviceId, activeStore.id))) {
+      return res.status(403).json({ error: 'Device has been revoked by store administrator' });
+    }
+
     pool
       .query('UPDATE users SET last_login_at = now(), avatar_url = COALESCE(NULLIF(avatar_url, \'\'), $2) WHERE id = $1', [
         user.id,
@@ -1150,17 +1320,22 @@ router.post('/google', googleAuthRateLimiter, async (req, res) => {
       ])
       .catch(() => {});
 
-    if (device_id) {
+    if (cleanDeviceId) {
       pool
         .query('UPDATE devices SET last_seen_at = now() WHERE device_id = $1 AND store_id = $2', [
-          String(device_id),
+          cleanDeviceId,
           activeStore.id,
         ])
         .catch(() => {});
     }
 
     const payload = tokenPayload({ ...user, store_id: activeStore.id, role: activeStore.role, is_guest: false });
-    const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
+    const token = signUserToken(payload, {
+      tokenVersion: user.token_version,
+      expiresIn: '30d',
+      deviceId: cleanDeviceId,
+      authMethod: 'google',
+    });
     const storeList = stores.map((s) => ({ ...s, is_current: Number(s.id) === Number(activeStore.id) }));
 
     res.json({
@@ -1343,7 +1518,8 @@ router.post('/google/link', requireAuth, requireManager, googleAuthRateLimiter, 
        SET google_sub = $1,
            email = $2,
            avatar_url = COALESCE(NULLIF(avatar_url, ''), $3),
-           is_preset = false
+           is_preset = false,
+           token_version = COALESCE(token_version, 1) + 1
        WHERE id = $4
        RETURNING *`,
       [sub, nextEmail, picture, req.user.id]
@@ -1353,6 +1529,11 @@ router.post('/google/link', requireAuth, requireManager, googleAuthRateLimiter, 
     await ensureStoreMembership(client, updated.id, req.user.store_id, req.user.role);
     if (req.user.role === 'admin') {
       await client.query('UPDATE stores SET setup_completed = true WHERE id = $1', [req.user.store_id]);
+      await client.query(
+        `UPDATE users SET active = false, token_version = COALESCE(token_version, 1) + 1
+         WHERE store_id = $1 AND id <> $2 AND (${GUEST_ADMIN_SQL})`,
+        [req.user.store_id, updated.id]
+      );
       await retirePresetAccounts(client, req.user.store_id);
     }
 
@@ -1400,7 +1581,7 @@ router.delete('/google/link', requireAuth, requireManager, passwordChangeRateLim
   }
 
   const updatedRes = await pool.query(
-    'UPDATE users SET google_sub = NULL WHERE id = $1 RETURNING *',
+    'UPDATE users SET google_sub = NULL, token_version = COALESCE(token_version, 1) + 1 WHERE id = $1 RETURNING *',
     [req.user.id]
   );
   const updated = updatedRes.rows[0];
@@ -1412,7 +1593,12 @@ router.delete('/google/link', requireAuth, requireManager, passwordChangeRateLim
     .catch(() => {});
 
   const payload = tokenPayload({ ...updated, store_id: req.user.store_id, role: req.user.role, is_guest: false });
-  const token = signUserToken(payload, { tokenVersion: updated.token_version, expiresIn: '30d' });
+  const token = signUserToken(payload, {
+    tokenVersion: updated.token_version,
+    expiresIn: '30d',
+    deviceId: req.user.device_id,
+    authMethod: req.user.auth_method,
+  });
   res.json({ ok: true, token, user: payload });
 });
 
@@ -1423,8 +1609,11 @@ router.get('/stores', requireAuth, requireManager, async (req, res) => {
   res.json({ stores });
 });
 
-// POST /api/auth/stores — Create an additional store owned by the signed-in user and switch into it
-router.post('/stores', requireAuth, requireManager, googleAuthRateLimiter, async (req, res) => {
+// POST /api/auth/stores — Create an additional store owned by the signed-in owner and switch into it
+router.post('/stores', requireAuth, requireAdmin, googleAuthRateLimiter, async (req, res) => {
+  if (req.user.is_guest) {
+    return res.status(403).json({ error: 'Claim your store account before creating additional stores.' });
+  }
   const { name, currency, phone, address, receipt_footer } = req.body || {};
   const cleanName = typeof name === 'string' ? name.trim().slice(0, 120) : '';
   if (cleanName.length < 2) {
@@ -1434,6 +1623,12 @@ router.post('/stores', requireAuth, requireManager, googleAuthRateLimiter, async
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+
+    const allowed = await areNewRegistrationsAllowed(client);
+    if (!allowed) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'New store registrations are temporarily paused.' });
+    }
 
     // Keep the user's current store membership guaranteed before adding the new store
     await ensureStoreMembership(client, req.user.id, req.user.store_id, req.user.role);
@@ -1545,7 +1740,12 @@ router.post('/stores/switch', requireAuth, requireManager, googleAuthRateLimiter
     .catch(() => {});
 
   const payload = tokenPayload({ ...user, store_id: targetStoreId, role: targetRole, is_guest: false });
-  const token = signUserToken(payload, { tokenVersion: user.token_version, expiresIn: '30d' });
+  const token = signUserToken(payload, {
+    tokenVersion: user.token_version,
+    expiresIn: '30d',
+    deviceId: req.user.device_id,
+    authMethod: req.user.auth_method,
+  });
   const stores = await listUserStores(pool, user.id, targetStoreId);
 
   res.json({

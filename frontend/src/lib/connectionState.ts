@@ -54,10 +54,13 @@ export function subscribeConnectionState(listener: StateListener): () => void {
 
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let lastAutoHealAttempt = 0;
+let autoHealFailures = 0;
+const AUTO_HEAL_COOLDOWNS_MS = [45_000, 120_000, 300_000, 900_000];
 
 export async function checkConnection(): Promise<boolean> {
   const reachable = await isServerReachable();
   if (reachable) {
+    autoHealFailures = 0;
     setConnectionState({
       state: 'ONLINE',
       hubReachable: true,
@@ -68,15 +71,20 @@ export async function checkConnection(): Promise<boolean> {
     return true;
   }
 
-  // Not reachable — try auto-healing discovery in case DHCP changed IP (throttled to at most once per 45s)
+  const isDeviceOnline = typeof navigator !== 'undefined' ? navigator.onLine : false;
+
+  // Not reachable — try quick auto-healing discovery in case DHCP changed IP
+  // Only when network interface is up, with escalating backoff (45s -> 2m -> 5m -> 15m).
   const now = Date.now();
-  if (now - lastAutoHealAttempt > 45000) {
+  const cooldownMs = AUTO_HEAL_COOLDOWNS_MS[Math.min(autoHealFailures, AUTO_HEAL_COOLDOWNS_MS.length - 1)];
+  if (isDeviceOnline && now - lastAutoHealAttempt > cooldownMs) {
     lastAutoHealAttempt = now;
     setConnectionState({ state: 'DISCOVERING' });
-    const healed = await autoHealConnection();
+    const healed = await autoHealConnection({ quickOnly: true });
     if (healed) {
       const verified = await isServerReachable();
       if (verified) {
+        autoHealFailures = 0;
         setConnectionState({
           state: 'ONLINE',
           hubReachable: true,
@@ -87,9 +95,9 @@ export async function checkConnection(): Promise<boolean> {
         return true;
       }
     }
+    autoHealFailures += 1;
   }
 
-  const isDeviceOnline = typeof navigator !== 'undefined' ? navigator.onLine : false;
   setConnectionState({
     state: isDeviceOnline ? 'LOCAL_HUB_OFFLINE' : 'OFFLINE',
     hubReachable: false,

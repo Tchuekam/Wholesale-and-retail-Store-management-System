@@ -444,51 +444,65 @@ CREATE TABLE IF NOT EXISTS customer_campaigns (
 CREATE INDEX IF NOT EXISTS idx_campaigns_store ON customer_campaigns(store_id, created_at DESC);
 
 -- =============================================================================
--- BACKFILL — turn the history the shop already has into profiles it can use
+-- ONE-TIME BACKFILLS — tracked in schema_migrations so they run exactly once
+-- instead of locking tables or resurrecting soft-deleted rows on every boot.
 -- =============================================================================
 
--- Seed suppliers from the legacy free-text column.
-INSERT INTO suppliers (store_id, name)
-SELECT DISTINCT p.store_id, btrim(p.supplier)
-FROM products p
-WHERE p.supplier IS NOT NULL AND btrim(p.supplier) <> '' AND p.store_id IS NOT NULL
-ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  name TEXT PRIMARY KEY,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
-UPDATE products p SET supplier_id = s.id
-FROM suppliers s
-WHERE p.supplier_id IS NULL AND p.supplier IS NOT NULL
-  AND s.store_id = p.store_id AND lower(s.name) = lower(btrim(p.supplier));
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE name = 'backfill_suppliers_and_customers_v1') THEN
+    -- Seed suppliers from the legacy free-text column.
+    INSERT INTO suppliers (store_id, name)
+    SELECT DISTINCT p.store_id, btrim(p.supplier)
+    FROM products p
+    WHERE p.supplier IS NOT NULL AND btrim(p.supplier) <> '' AND p.store_id IS NOT NULL
+    ON CONFLICT DO NOTHING;
 
--- Seed customers from sales that already carry a phone number.
-INSERT INTO customers (store_id, name, phone, first_purchase_at, last_purchase_at)
-SELECT s.store_id,
-       (ARRAY_AGG(s.customer_name ORDER BY s.created_at DESC))[1],
-       s.customer_phone,
-       MIN(s.created_at),
-       MAX(s.created_at)
-FROM sales s
-WHERE s.customer_phone IS NOT NULL AND btrim(s.customer_phone) <> '' AND s.store_id IS NOT NULL
-GROUP BY s.store_id, s.customer_phone
-ON CONFLICT DO NOTHING;
+    UPDATE products p SET supplier_id = s.id
+    FROM suppliers s
+    WHERE p.supplier_id IS NULL AND p.supplier IS NOT NULL
+      AND s.store_id = p.store_id AND lower(s.name) = lower(btrim(p.supplier));
 
-UPDATE sales s SET customer_id = c.id
-FROM customers c
-WHERE s.customer_id IS NULL AND s.customer_phone IS NOT NULL
-  AND c.store_id = s.store_id AND c.phone = s.customer_phone;
+    -- Seed customers from sales that already carry a phone number.
+    INSERT INTO customers (store_id, name, phone, first_purchase_at, last_purchase_at)
+    SELECT s.store_id,
+           (ARRAY_AGG(s.customer_name ORDER BY s.created_at DESC))[1],
+           s.customer_phone,
+           MIN(s.created_at),
+           MAX(s.created_at)
+    FROM sales s
+    WHERE s.customer_phone IS NOT NULL AND btrim(s.customer_phone) <> '' AND s.store_id IS NOT NULL
+    GROUP BY s.store_id, s.customer_phone
+    ON CONFLICT DO NOTHING;
 
--- Recompute the rollups from the linked history, so a freshly migrated database
--- has correct totals rather than zeroes waiting for the next sale.
-UPDATE customers c SET
-  total_spent = agg.total_spent,
-  visit_count = agg.visit_count,
-  first_purchase_at = agg.first_at,
-  last_purchase_at = agg.last_at
-FROM (
-  SELECT customer_id, SUM(total) AS total_spent, COUNT(*) AS visit_count,
-         MIN(created_at) AS first_at, MAX(created_at) AS last_at
-  FROM sales WHERE customer_id IS NOT NULL GROUP BY customer_id
-) agg
-WHERE c.id = agg.customer_id;
+    UPDATE sales s SET customer_id = c.id
+    FROM customers c
+    WHERE s.customer_id IS NULL AND s.customer_phone IS NOT NULL
+      AND c.store_id = s.store_id AND c.phone = s.customer_phone;
+
+    -- Recompute the rollups from the linked history, so a freshly migrated database
+    -- has correct totals rather than zeroes waiting for the next sale.
+    UPDATE customers c SET
+      total_spent = agg.total_spent,
+      visit_count = agg.visit_count,
+      first_purchase_at = agg.first_at,
+      last_purchase_at = agg.last_at
+    FROM (
+      SELECT customer_id, SUM(total) AS total_spent, COUNT(*) AS visit_count,
+             MIN(created_at) AS first_at, MAX(created_at) AS last_at
+      FROM sales WHERE customer_id IS NOT NULL GROUP BY customer_id
+    ) agg
+    WHERE c.id = agg.customer_id;
+
+    INSERT INTO schema_migrations (name) VALUES ('backfill_suppliers_and_customers_v1')
+    ON CONFLICT (name) DO NOTHING;
+  END IF;
+END $$;
 
 -- =============================================================================
 -- 2. SEED
@@ -999,6 +1013,47 @@ CREATE TABLE IF NOT EXISTS proforma_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_proforma_items_proforma ON proforma_items(proforma_id);
+
+-- =============================================================================
+-- PER-STORE IDEMPOTENCY KEYS & MULTI-TENANT LOCAL_ID ISOLATION
+--
+-- Offline retries on due payments, loyalty adjustments, and purchase orders
+-- carry a `local_id` UUID so network timeouts never double-apply mutations.
+-- Scoped per store (`(store_id, local_id)`) so one store's client-generated
+-- identifier can never collide with or leak existence of another store's record.
+-- =============================================================================
+
+ALTER TABLE due_payments ADD COLUMN IF NOT EXISTS local_id TEXT;
+ALTER TABLE loyalty_events ADD COLUMN IF NOT EXISTS local_id TEXT;
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS local_id TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_due_payments_store_local_id
+  ON due_payments(store_id, local_id) WHERE local_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_loyalty_events_store_local_id
+  ON loyalty_events(store_id, local_id) WHERE local_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_po_store_local_id
+  ON purchase_orders(store_id, local_id) WHERE local_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_store_local_id
+  ON sales(store_id, local_id) WHERE local_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_expenses_store_local_id
+  ON expenses(store_id, local_id) WHERE local_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dues_store_local_id
+  ON dues(store_id, local_id) WHERE local_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_proformas_store_local_id
+  ON proformas(store_id, local_id) WHERE local_id IS NOT NULL;
+
+-- Replace legacy global UNIQUE(local_id) constraints with the store-scoped
+-- unique indexes created above so cross-store restores and multi-tenant
+-- client-generated IDs are isolated per store.
+DO $$
+BEGIN
+  ALTER TABLE products DROP CONSTRAINT IF EXISTS products_local_id_key;
+  ALTER TABLE sales DROP CONSTRAINT IF EXISTS sales_local_id_key;
+  ALTER TABLE expenses DROP CONSTRAINT IF EXISTS expenses_local_id_key;
+  ALTER TABLE dues DROP CONSTRAINT IF EXISTS dues_local_id_key;
+  ALTER TABLE proformas DROP CONSTRAINT IF EXISTS proformas_local_id_key;
+END $$;
 
 
 

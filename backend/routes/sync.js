@@ -93,10 +93,10 @@ async function linkCustomer(client, { storeId, saleId, name, phone, total, store
     // ON CONFLICT makes this safe against two tills syncing the same new
     // customer at the same moment.
     const upsert = await client.query(
-      `INSERT INTO customers (store_id, name, phone, first_purchase_at, last_purchase_at)
-       VALUES ($1,$2,$3,$4::timestamptz,$4::timestamptz)
+      `INSERT INTO customers (store_id, name, phone, first_purchase_at, last_purchase_at, active)
+       VALUES ($1,$2,$3,$4::timestamptz,$4::timestamptz,true)
        ON CONFLICT (store_id, phone) WHERE phone IS NOT NULL AND phone <> ''
-       DO UPDATE SET name = COALESCE(EXCLUDED.name, customers.name)
+       DO UPDATE SET name = COALESCE(EXCLUDED.name, customers.name), active = true
        RETURNING id`,
       [storeId, name, phone, purchaseTime]
     );
@@ -158,10 +158,17 @@ router.post('/sales', requireAuth, async (req, res) => {
 
   // A device can be shared between shifts: a sale queued by one seller may only
   // reach the server after a different seller has signed in. Attribute the sale
-  // to whoever actually made it, as long as they belong to this store.
-  const storeStaff = await pool.query('SELECT id, role, max_discount_percent FROM users WHERE store_id = $1', [
-    req.user.store_id,
-  ]);
+  // to whoever actually made it, as long as they belong to this store (including
+  // multi-store owners/managers attached via store_memberships).
+  const storeStaff = await pool.query(
+    `SELECT id, role, max_discount_percent FROM users WHERE store_id = $1
+     UNION
+     SELECT u.id, m.role, CASE WHEN m.role IN ('admin','manager') THEN 100 ELSE u.max_discount_percent END AS max_discount_percent
+     FROM store_memberships m
+     JOIN users u ON u.id = m.user_id
+     WHERE m.store_id = $1`,
+    [req.user.store_id]
+  );
   const staffMap = new Map(storeStaff.rows.map((r) => [r.id, r]));
 
   // Loyalty settings are read once per batch rather than per sale — a till
@@ -212,25 +219,41 @@ router.post('/sales', requireAuth, async (req, res) => {
           continue;
         }
 
-        // Sanitized and mathematically validated line items
+        // Sanitized and mathematically validated line items.
+        // Negative quantities are clamped to 0 (never flipped to positive via Math.abs,
+        // which would falsely deduct real inventory on malformed payloads).
         const items = [];
+        let hasSanitizedNegative = false;
         for (const raw of rawItems) {
-          const qty = Math.min(Math.abs(num(raw.quantity, 0)), MAX_QUANTITY);
+          const rawQty = num(raw.quantity, 0);
+          if (rawQty < 0) {
+            hasSanitizedNegative = true;
+            items.push({
+              ...raw,
+              quantity: 0,
+              unit_price: clampMoney(raw.unit_price, 0),
+              cost_price: clampMoney(raw.cost_price, 0),
+              _costProvided: raw.cost_price !== undefined && raw.cost_price !== null && raw.cost_price !== '',
+              subtotal: 0,
+            });
+            continue;
+          }
+          const qty = Math.round(Math.min(rawQty, MAX_QUANTITY) * 100) / 100;
           if (qty <= 0) continue;
           const uPrice = clampMoney(raw.unit_price, 0);
           const cPrice = clampMoney(raw.cost_price, 0);
-          const computedSub = Math.round(uPrice * qty * 100) / 100;
-          const sub = uPrice > 0 ? clampMoney(computedSub, 0) : clampMoney(raw.subtotal, 0);
+          const sub = clampMoney(Math.round(uPrice * qty * 100) / 100, 0);
           items.push({
             ...raw,
             quantity: qty,
             unit_price: uPrice,
             cost_price: cPrice,
+            _costProvided: raw.cost_price !== undefined && raw.cost_price !== null && raw.cost_price !== '',
             subtotal: sub,
           });
         }
 
-        if (items.length === 0) {
+        if (items.length === 0 && !hasSanitizedNegative) {
           await client.query('ROLLBACK');
           results.push({ local_id: sale.local_id, status: 'error', permanent: true, error: 'All items had 0 quantity' });
           continue;
@@ -261,7 +284,7 @@ router.post('/sales', requireAuth, async (req, res) => {
         }
 
         const lineTotal = Math.round(items.reduce((sum, i) => sum + i.subtotal, 0) * 100) / 100;
-        const subtotal = lineTotal > 0 ? clampMoney(lineTotal, 0) : clampMoney(sale.subtotal, 0);
+        const subtotal = clampMoney(lineTotal, 0);
         
         // Record the discount the till actually gave. The till enforces the
         // seller's limit when it rings the sale up; if a sale still arrives over
@@ -273,16 +296,25 @@ router.post('/sales', requireAuth, async (req, res) => {
         const maxAuthorizedDiscount = Math.round(((subtotal * maxAllowedDiscountPct) / 100) * 100) / 100;
         const discountOverLimit = discount > maxAuthorizedDiscount + 0.005;
         const total = Math.max(0, Math.round((subtotal - discount) * 100) / 100);
-        const amountPaid = clampMoney(sale.amount_paid, total);
+        const amountPaid =
+          sale.amount_paid === undefined || sale.amount_paid === null || sale.amount_paid === ''
+            ? total
+            : clampMoney(sale.amount_paid, total);
         const paymentMethod = VALID_PAYMENT_METHODS.includes(sale.payment_method) ? sale.payment_method : 'cash';
         const paymentReference = text(sale.payment_reference, 120);
         const paymentVerified = sale.payment_verified === undefined ? true : Boolean(sale.payment_verified);
 
-        // Validate created_at upfront so a malformed client timestamp cannot trigger PG 22007 rollback
-        const parsedCreatedAt = sale.created_at ? new Date(sale.created_at) : new Date();
-        const createdAtIso = Number.isFinite(parsedCreatedAt.getTime())
-          ? parsedCreatedAt.toISOString()
-          : new Date().toISOString();
+        // Validate and bound created_at so malformed or wildly skewed client
+        // clocks cannot break PG timestamptz or pollute future/ancient reports.
+        const nowMs = Date.now();
+        const minValidMs = nowMs - 10 * 365 * 24 * 60 * 60 * 1000;
+        const maxValidMs = nowMs + 24 * 60 * 60 * 1000;
+        const parsedCreatedAt = sale.created_at ? new Date(sale.created_at) : new Date(nowMs);
+        const createdAtMs = parsedCreatedAt.getTime();
+        const createdAtIso =
+          Number.isFinite(createdAtMs) && createdAtMs >= minValidMs && createdAtMs <= maxValidMs
+            ? parsedCreatedAt.toISOString()
+            : new Date(nowMs).toISOString();
 
         const saleInsert = await client.query(
           `INSERT INTO sales
@@ -333,14 +365,18 @@ router.post('/sales', requireAuth, async (req, res) => {
           );
         }
 
-        for (const item of items) {
+        // Sort by product_id before acquiring row locks in applyStockMovement
+        // so concurrent multi-item sales never deadlock in opposite lock order.
+        const sortedItems = [...items].sort((a, b) => (Number(a.product_id) || 0) - (Number(b.product_id) || 0));
+
+        for (const item of sortedItems) {
           const numericId =
             Number.isInteger(Number(item.product_id)) && Number(item.product_id) > 0 ? Number(item.product_id) : null;
           const resolvedProductId = numericId && validProductIds.has(numericId) ? numericId : null;
           const floor = resolvedProductId ? (floors.get(resolvedProductId) ?? null) : null;
           const belowFloor = floor != null && item.unit_price < floor - 0.001;
 
-          if (resolvedProductId) {
+          if (resolvedProductId && item.quantity > 0) {
             try {
               await applyStockMovement(client, {
                 productId: resolvedProductId,
@@ -360,7 +396,7 @@ router.post('/sales', requireAuth, async (req, res) => {
           // A cashier's till is not sent wholesale costs, and its word on them
           // is not taken: for a known product a NULL cost lets the
           // magida_fill_sale_item_cost trigger record the catalog cost.
-          const costPrice = resolvedProductId && !trustClientCost ? null : item.cost_price;
+          const costPrice = resolvedProductId && (!trustClientCost || !item._costProvided) ? null : item.cost_price;
 
           await client.query(
             `INSERT INTO sale_items
@@ -491,4 +527,6 @@ router.get('/catalog', requireAuth, async (req, res) => {
   res.json({ ...catalog, catalog_version: catalogVersion, synced_at: syncedAt });
 });
 
-module.exports = wrapRouter(router);
+const wrappedRouter = wrapRouter(router);
+wrappedRouter.linkCustomer = linkCustomer;
+module.exports = wrappedRouter;

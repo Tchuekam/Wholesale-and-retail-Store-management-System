@@ -49,12 +49,22 @@ router.post('/suppliers', requireAuth, requireManager, async (req, res) => {
         text(req.body?.email, 120),
         text(req.body?.address, 240),
         text(req.body?.notes, 500),
-        Math.max(0, Math.min(num(req.body?.lead_time_days, 3), 365)),
+        Math.round(Math.max(0, Math.min(num(req.body?.lead_time_days, 3), 365))),
       ]
     );
     res.status(201).json(rows[0]);
   } catch (err) {
-    if (err.code === '23505') return res.status(409).json({ error: 'A supplier with that name already exists' });
+    if (err.code === '23505') {
+      // Idempotent offline outbox retries include local_id — return existing supplier cleanly.
+      if (req.body?.local_id) {
+        const existing = await pool.query(
+          'SELECT * FROM suppliers WHERE store_id = $1 AND lower(name) = lower($2) LIMIT 1',
+          [req.user.store_id, name]
+        );
+        if (existing.rows[0]) return res.status(200).json(existing.rows[0]);
+      }
+      return res.status(409).json({ error: 'A supplier with that name already exists' });
+    }
     throw err;
   }
 });
@@ -94,7 +104,7 @@ router.put('/suppliers/:id', requireAuth, requireManager, async (req, res) => {
         hasNotes,
         text(req.body?.notes, 500),
         hasLeadTime,
-        Math.max(0, Math.min(num(req.body?.lead_time_days, 3), 365)),
+        Math.round(Math.max(0, Math.min(num(req.body?.lead_time_days, 3), 365))),
         supId,
         req.user.store_id,
       ]
@@ -282,13 +292,30 @@ router.post('/orders', requireAuth, requireManager, async (req, res) => {
       if (!ok.rows[0]) supplierId = null;
     }
 
+    const poLocalId = text(req.body?.local_id, 128) || text(req.headers['x-idempotency-key'], 128);
+    if (poLocalId) {
+      const existingPo = await client.query(
+        'SELECT * FROM purchase_orders WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+        [req.user.store_id, poLocalId]
+      );
+      if (existingPo.rows[0]) {
+        const existingItems = await client.query(
+          'SELECT * FROM purchase_order_items WHERE purchase_order_id = $1 ORDER BY id ASC',
+          [existingPo.rows[0].id]
+        );
+        await client.query('COMMIT');
+        return res.status(200).json({ ...existingPo.rows[0], items: existingItems.rows });
+      }
+    }
+
     const lines = [];
     for (const raw of items) {
       const product = known.get(Number(raw.product_id));
       if (!product) continue;
-      const qty = Math.abs(num(raw.quantity, 0));
-      if (qty <= 0) continue;
-      const unitCost = Math.max(0, num(raw.unit_cost, Number(product.cost) || 0));
+      const rawQty = Number(raw.quantity);
+      if (!Number.isFinite(rawQty) || rawQty <= 0 || rawQty > 999999) continue;
+      const qty = Math.round(rawQty * 100) / 100;
+      const unitCost = Math.max(0, Math.min(Math.round(num(raw.unit_cost, Number(product.cost) || 0) * 100) / 100, 999999999.99));
       lines.push({ product_id: product.id, product_name: product.name, quantity: qty, unit_cost: unitCost });
     }
     if (lines.length === 0) {
@@ -296,13 +323,14 @@ router.post('/orders', requireAuth, requireManager, async (req, res) => {
       return res.status(400).json({ error: 'No valid lines — check the products and quantities' });
     }
 
-    const expectedTotal = lines.reduce((s, l) => s + l.quantity * l.unit_cost, 0);
+    const expectedTotal = Math.round(lines.reduce((s, l) => s + l.quantity * l.unit_cost, 0) * 100) / 100;
 
     const po = await client.query(
-      `INSERT INTO purchase_orders (store_id, supplier_id, reference, status, note, expected_total, created_by)
-       VALUES ($1,$2,$3,'draft',$4,$5,$6) RETURNING *`,
+      `INSERT INTO purchase_orders (store_id, local_id, supplier_id, reference, status, note, expected_total, created_by)
+       VALUES ($1,$2,$3,$4,'draft',$5,$6,$7) RETURNING *`,
       [
         req.user.store_id,
+        poLocalId,
         supplierId,
         text(req.body?.reference, 40) || `PO-${Date.now().toString(36).toUpperCase()}`,
         text(req.body?.note, 500),
@@ -330,22 +358,49 @@ router.post('/orders', requireAuth, requireManager, async (req, res) => {
   }
 });
 
-const STATUS_FLOW = ['draft', 'sent', 'partial', 'received', 'cancelled'];
+// Allowed manual status transitions. 'partial' and 'received' can ONLY be reached
+// through POST /orders/:id/receive so goods cannot be marked received without stock movements.
+const ALLOWED_STATUS_TRANSITIONS = {
+  draft: new Set(['draft', 'sent', 'cancelled']),
+  sent: new Set(['sent', 'cancelled']),
+  partial: new Set(['partial']),
+  received: new Set([]),
+  cancelled: new Set([]),
+};
 
 router.patch('/orders/:id/status', requireAuth, requireManager, async (req, res) => {
   const orderId = parsePositiveInt(req.params.id);
   if (!orderId) return res.status(400).json({ error: 'Invalid purchase order ID' });
   const status = req.body?.status;
-  if (!STATUS_FLOW.includes(status)) return res.status(400).json({ error: 'Unknown status' });
+  if (!['draft', 'sent', 'cancelled'].includes(status)) {
+    return res.status(400).json({
+      error: status === 'received' || status === 'partial'
+        ? 'Use the delivery receive action to record received goods and update stock.'
+        : 'Unknown status',
+    });
+  }
+
+  const cur = await pool.query('SELECT id, status FROM purchase_orders WHERE id = $1 AND store_id = $2', [
+    orderId,
+    req.user.store_id,
+  ]);
+  if (!cur.rows[0]) return res.status(404).json({ error: 'Purchase order not found' });
+  const allowedNext = ALLOWED_STATUS_TRANSITIONS[cur.rows[0].status] || new Set();
+  if (!allowedNext.has(status)) {
+    return res.status(409).json({
+      error: `Cannot change purchase order status from '${cur.rows[0].status}' to '${status}'`,
+    });
+  }
+
   const { rows } = await pool.query(
     `UPDATE purchase_orders
      SET status = $1,
          sent_at = CASE WHEN $1 = 'sent' AND sent_at IS NULL THEN now() ELSE sent_at END
-     WHERE id = $2 AND store_id = $3 AND status <> 'received'
+     WHERE id = $2 AND store_id = $3 AND status = $4
      RETURNING *`,
-    [status, orderId, req.user.store_id]
+    [status, orderId, req.user.store_id, cur.rows[0].status]
   );
-  if (!rows[0]) return res.status(404).json({ error: 'Purchase order not found, or already received' });
+  if (!rows[0]) return res.status(409).json({ error: 'Purchase order status changed concurrently' });
   res.json(rows[0]);
 });
 
@@ -389,18 +444,37 @@ router.post('/orders/:id/receive', requireAuth, requireManager, async (req, res)
     );
     const byId = new Map(existing.rows.map((r) => [r.id, r]));
 
+    // Sort lines by product_id to prevent multi-row stock lock deadlocks.
+    const normalizedLines = lines
+      .map((raw) => ({ raw, item: byId.get(Number(raw?.item_id)) || null }))
+      .filter((x) => x.item)
+      .sort((a, b) => (Number(a.item.product_id) || 0) - (Number(b.item.product_id) || 0));
+
+    const batchLocalId = text(req.body?.local_id, 96) || text(req.headers['x-idempotency-key'], 96);
+
     const applied = [];
-    for (const raw of lines) {
-      const item = byId.get(Number(raw.item_id));
-      if (!item) continue;
-      const qty = Math.abs(num(raw.quantity_received, 0));
-      if (qty <= 0) continue;
+    for (const { raw, item } of normalizedLines) {
+      const rawQty = Number(raw.quantity_received);
+      if (!Number.isFinite(rawQty) || rawQty <= 0 || rawQty > 999999) continue;
+      const qty = Math.round(rawQty * 100) / 100;
 
       // Never receive more than was ordered — a typo must not silently inflate
       // stock. The remainder is clamped and reported back.
       const outstanding = Number(item.quantity_ordered) - Number(item.quantity_received);
-      const receiving = Math.min(qty, Math.max(0, outstanding));
+      const receiving = Math.round(Math.min(qty, Math.max(0, outstanding)) * 100) / 100;
       if (receiving <= 0) continue;
+
+      const movementLocalId = batchLocalId ? `${batchLocalId}:poitem:${item.id}` : null;
+      if (movementLocalId) {
+        const already = await client.query(
+          'SELECT 1 FROM stock_movements WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+          [req.user.store_id, movementLocalId]
+        );
+        if (already.rows[0]) {
+          applied.push({ item_id: item.id, received: 0, idempotent: true });
+          continue;
+        }
+      }
 
       if (item.product_id) {
         try {
@@ -411,6 +485,7 @@ router.post('/orders/:id/receive', requireAuth, requireManager, async (req, res)
             quantity: receiving,
             note: `PO ${order.rows[0].reference || `#${order.rows[0].id}`}`,
             userId: req.user.id,
+            localId: movementLocalId,
           });
         } catch (stockErr) {
           if (stockErr.status !== 404) throw stockErr;

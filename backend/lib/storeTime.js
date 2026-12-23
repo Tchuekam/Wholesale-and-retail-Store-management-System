@@ -7,8 +7,21 @@
  */
 const RAW_TZ = process.env.REPORT_TZ || 'Africa/Douala';
 
-// Only characters that occur in IANA names, so the value is safe to place in SQL.
-const STORE_TZ = /^[A-Za-z0-9_+\-/]{1,64}$/.test(RAW_TZ) ? RAW_TZ : 'UTC';
+function resolveValidTimeZone(raw) {
+  const candidate = String(raw || '').trim();
+  if (!/^[A-Za-z0-9_+\-/]{1,64}$/.test(candidate)) return 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: candidate }).format(new Date());
+    return candidate;
+  } catch {
+    console.warn(`[storeTime] Invalid REPORT_TZ "${candidate}" — falling back to UTC`);
+    return 'UTC';
+  }
+}
+
+// Validated against IANA runtime zones and strict character allowlist so it is
+// safe for both Intl formatting and PostgreSQL AT TIME ZONE interpolation.
+const STORE_TZ = resolveValidTimeZone(RAW_TZ);
 
 /** SQL for today's date in the store. */
 const sqlStoreToday = () => `(now() AT TIME ZONE '${STORE_TZ}')::date`;

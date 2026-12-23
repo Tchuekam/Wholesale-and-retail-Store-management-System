@@ -21,7 +21,11 @@ function escapeHtml(value) {
 }
 
 function csvCell(value) {
-  const s = String(value ?? '');
+  let s = String(value ?? '');
+  // Neutralize spreadsheet formula injection (=, +, -, @, leading tab/CR)
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
   if (/[",\r\n;]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
