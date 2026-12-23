@@ -6,6 +6,7 @@ const { wrapRouter } = require('../middleware/asyncHandler');
 const { aiPool } = require('../lib/aiFallbackPool');
 const { runAgentTurn, confirmAgentAction, SKILLS_CATALOG } = require('../lib/agentEngine');
 const { listStoreMemories } = require('../lib/agentAdvancedTools');
+const { scanProactiveIntelligence, buildBusinessContextSnapshot } = require('../lib/agentBusinessBrain');
 
 const router = express.Router();
 
@@ -17,7 +18,7 @@ const agentRateLimiter = createRateLimiter({
 
 // POST /api/agent/chat — Autonomous omnipresent AI agent turn (text + optional image/file attachment)
 router.post('/chat', requireAuth, requireManager, agentRateLimiter, async (req, res) => {
-  const { message, history, current_route, language, attachment } = req.body || {};
+  const { message, history, current_route, language, attachment, thread_id, voice_mode } = req.body || {};
 
   // Strictly sanitize optional attachment payload
   let safeAttachment = null;
@@ -44,6 +45,8 @@ router.post('/chat', requireAuth, requireManager, agentRateLimiter, async (req, 
     currentRoute: typeof current_route === 'string' ? current_route.slice(0, 120) : '/admin',
     language: typeof language === 'string' ? language.slice(0, 8) : 'en',
     attachment: safeAttachment,
+    threadId: typeof thread_id === 'string' ? thread_id.slice(0, 64) : 'default',
+    voiceMode: Boolean(voice_mode),
     storeId: req.user.store_id,
     userId: req.user.id,
     role: req.user.role,
@@ -109,6 +112,23 @@ router.post('/confirm', requireAuth, requireManager, agentRateLimiter, async (re
 // GET /api/agent/skills — Full capabilities catalog for the Agent Studio UI
 router.get('/skills', requireAuth, requireManager, (req, res) => {
   res.json({ skills: SKILLS_CATALOG });
+});
+
+// GET /api/agent/proactive — Proactive Business Brain intelligence & anomaly feed
+router.get('/proactive', requireAuth, requireManager, async (req, res) => {
+  const lang = typeof req.query.language === 'string' ? req.query.language.slice(0, 8) : 'en';
+  const force = req.query.refresh === '1' || req.query.refresh === 'true';
+  if (force) {
+    await buildBusinessContextSnapshot(req.user.store_id, { forceRefresh: true });
+  }
+  const report = await scanProactiveIntelligence(req.user.store_id, { language: lang });
+  res.json({
+    snapshot: report.snapshot,
+    alert_count: report.alert_count,
+    critical_count: report.critical_count,
+    high_count: report.high_count,
+    alerts: report.alerts,
+  });
 });
 
 // GET /api/agent/status — Live multi-provider fallback pool health (keys masked)

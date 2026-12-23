@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Sparkles, Send, Loader2, ChevronRight, TrendingUp, TrendingDown,
   PackageX, AlertTriangle, ShieldAlert, CheckCircle2, Users, MessageSquareText,
@@ -97,8 +97,21 @@ const STATUS_BADGE: Record<string, string> = {
 
 export default function Copilot() {
   const t = useT();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [tab, setTab] = useState<'agent' | 'briefing'>('agent');
+  const [externalPrompt, setExternalPrompt] = useState<{ text: string; id: number } | null>(null);
   const [question, setQuestion] = useState('');
+
+  useEffect(() => {
+    const incoming = searchParams.get('prompt');
+    if (incoming && incoming.trim()) {
+      setTab('agent');
+      setExternalPrompt({ text: incoming.trim(), id: Date.now() });
+      const next = new URLSearchParams(searchParams);
+      next.delete('prompt');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -163,7 +176,7 @@ export default function Copilot() {
 
       {tab === 'agent' ? (
         <div className="flex-1 min-h-0 card overflow-hidden flex flex-col">
-          <AgentChatPanel onOpenBriefing={() => setTab('briefing')} />
+          <AgentChatPanel onOpenBriefing={() => setTab('briefing')} externalPrompt={externalPrompt} />
         </div>
       ) : (
         <div className="space-y-6 max-w-4xl">

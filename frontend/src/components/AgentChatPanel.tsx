@@ -32,8 +32,14 @@ import {
   Globe,
   ChevronDown,
   Package,
-  Store,
   MessageSquare,
+  Volume2,
+  VolumeX,
+  TrendingDown,
+  Users,
+  Sliders,
+  Layers,
+  Cpu,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../lib/auth';
@@ -62,7 +68,7 @@ export interface AgentToolLog {
 }
 
 export interface AgentAction {
-  kind: 'navigate';
+  kind: 'navigate' | 'link';
   to: string;
   label: string;
 }
@@ -80,8 +86,48 @@ export interface AgentVisual {
   title?: string;
   items?: { label: string; value: string }[];
   data?: { label: string; value: number }[];
-  columns?: { key: string; label: string }[];
-  rows?: Record<string, any>[];
+  columns?: Array<string | { key: string; label: string }>;
+  rows?: Array<any[] | Record<string, any>>;
+}
+
+export interface AgentPlanStep {
+  step: number;
+  tool: string;
+  status: string;
+  cached?: boolean;
+  parallel?: boolean;
+  duration_ms?: number;
+  summary?: string;
+}
+
+export interface AgentMetrics {
+  model_route?: string;
+  complexity?: string;
+  provider?: string;
+  model?: string | null;
+  llm_calls?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  estimated_tokens_saved?: number;
+  tool_calls?: number;
+  parallel_batches?: number;
+  cache_hits?: number;
+  latency_ms?: number;
+  deterministic?: boolean;
+}
+
+export interface ProactiveAlert {
+  id: string;
+  category: string;
+  severity: 'critical' | 'high' | 'medium' | 'info';
+  title: string;
+  what_detected: string;
+  why_it_matters: string;
+  financial_impact: string;
+  recommended_action: string;
+  executable_prompt: string;
+  auto_fixable?: boolean;
 }
 
 export interface AgentAttachment {
@@ -96,9 +142,12 @@ export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  spoken_reply?: string;
   attachment_name?: string;
   provider?: string;
   executed_tools?: AgentToolLog[];
+  plan?: AgentPlanStep[];
+  metrics?: AgentMetrics;
   artifacts?: AgentArtifact[];
   visuals?: AgentVisual[];
   citations?: AgentCitation[];
@@ -130,7 +179,16 @@ interface PoolSnapshot {
   mistral?: { totalKeys: number; healthyKeys: number; models?: string[] };
   github?: { totalKeys: number; healthyKeys: number; models?: string[] };
   storeKeys?: { gemini: number; groq: number };
-  stats: { keyRotations: number; modelFallbacks?: number; totalRequests: number };
+  stats: {
+    keyRotations: number;
+    modelFallbacks?: number;
+    totalRequests: number;
+    totalTokens?: number;
+    deterministicZeroToken?: number;
+    fastRouted?: number;
+    reasoningRouted?: number;
+    avgLatencyMs?: number;
+  };
 }
 
 interface StoreMemoryItem {
@@ -140,14 +198,15 @@ interface StoreMemoryItem {
 }
 
 const HERO_PILLS: { icon: React.ComponentType<{ size?: number | string; className?: string }>; labelKey: TranslationKey; promptKey: TranslationKey }[] = [
-  { icon: FileText, labelKey: 'agent.pillExecPdf', promptKey: 'agent.qExecPack' },
-  { icon: ShieldAlert, labelKey: 'agent.pillLossAudit', promptKey: 'agent.qAnomalies' },
-  { icon: Package, labelKey: 'agent.pillRestock', promptKey: 'agent.qReorderPo' },
-  { icon: Globe, labelKey: 'agent.pillResearch', promptKey: 'agent.qDeepResearch' },
-  { icon: Store, labelKey: 'agent.pillMultiStore', promptKey: 'agent.qCompareStores' },
+  { icon: Sparkles, labelKey: 'agent.pillDailyPrep', promptKey: 'agent.qDailyPrep' },
+  { icon: TrendingDown, labelKey: 'agent.pillProfitLeaks', promptKey: 'agent.qProfitLeaks' },
+  { icon: Package, labelKey: 'agent.pillReplenish', promptKey: 'agent.qReplenishPlan' },
+  { icon: Users, labelKey: 'agent.pillCollectDebt', promptKey: 'agent.qCollectDebt' },
+  { icon: Sliders, labelKey: 'agent.pillOptimizePrice', promptKey: 'agent.qOptimizePrice' },
 ];
 
 const SKILL_PROMPTS: Record<string, TranslationKey> = {
+  executive: 'agent.qDailyPrep',
   analytics: 'agent.qOverview',
   forensics: 'agent.qAnomalies',
   merchandising: 'agent.qBasketPairs',
@@ -287,7 +346,11 @@ export function AgentChatPanel({
   const [groqKeyInput, setGroqKeyInput] = useState('');
   const [savingKeys, setSavingKeys] = useState(false);
   const [memories, setMemories] = useState<StoreMemoryItem[]>([]);
+  const [proactiveAlerts, setProactiveAlerts] = useState<ProactiveAlert[]>([]);
+  const [proactiveLoading, setProactiveLoading] = useState(false);
   const [listening, setListening] = useState(false);
+  const [voiceReplyEnabled, setVoiceReplyEnabled] = useState(true);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
 
   const recognitionRef = useRef<any>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -304,6 +367,37 @@ export function AgentChatPanel({
   const speechSupported =
     typeof window !== 'undefined' &&
     Boolean((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
+  const ttsSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
+
+  const stopSpeaking = useCallback(() => {
+    if (ttsSupported) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
+    }
+    setSpeakingMsgId(null);
+  }, [ttsSupported]);
+
+  const speakText = useCallback(
+    (text: string, msgId: string) => {
+      if (!ttsSupported || !text.trim()) return;
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = language === 'fr' ? 'fr-FR' : 'en-US';
+        utter.rate = 1.04;
+        utter.onend = () => setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
+        utter.onerror = () => setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
+        setSpeakingMsgId(msgId);
+        window.speechSynthesis.speak(utter);
+      } catch {
+        setSpeakingMsgId(null);
+      }
+    },
+    [ttsSupported, language]
+  );
+
+  useEffect(() => () => stopSpeaking(), [stopSpeaking]);
 
   // Reload threads when user switches store
   useEffect(() => {
@@ -353,11 +447,30 @@ export function AgentChatPanel({
     } catch {}
   }, []);
 
-  // Hydrate lightweight status + memory count once on mount
+  const loadProactiveAlerts = useCallback(
+    async (refresh = false) => {
+      setProactiveLoading(true);
+      try {
+        const res = await api.get<{ alerts: ProactiveAlert[] }>(
+          `/agent/proactive?language=${encodeURIComponent(language)}${refresh ? '&refresh=1' : ''}`,
+          { timeout: 8000, noRetry: true }
+        );
+        if (Array.isArray(res?.alerts)) setProactiveAlerts(res.alerts);
+      } catch {
+        // Offline or unavailable — fail quietly
+      } finally {
+        setProactiveLoading(false);
+      }
+    },
+    [language]
+  );
+
+  // Hydrate lightweight status, memory count & proactive Business Brain alerts on mount
   useEffect(() => {
     void loadPoolStatus();
     void loadMemories();
-  }, [loadPoolStatus, loadMemories]);
+    void loadProactiveAlerts(false);
+  }, [loadPoolStatus, loadMemories, loadProactiveAlerts]);
 
   useEffect(() => {
     if (activeModal === 'pool') void loadPoolStatus();
@@ -483,10 +596,11 @@ export function AgentChatPanel({
   }, []);
 
   const sendMessage = useCallback(
-    async (text: string) => {
+    async (text: string, opts?: { voiceTriggered?: boolean }) => {
       const clean = text.trim();
       const currentAtt = attachment;
       if ((!clean && !currentAtt) || loading) return;
+      stopSpeaking();
 
       const targetThreadId = activeThreadId || `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       if (!activeThreadId) setActiveThreadId(targetThreadId);
@@ -514,8 +628,11 @@ export function AgentChatPanel({
           .map((m) => ({ role: m.role, content: m.content }));
         const res = await api.post<{
           reply: string;
+          spoken_reply?: string;
           provider?: string;
           executed_tools?: AgentToolLog[];
+          plan?: AgentPlanStep[];
+          metrics?: AgentMetrics;
           artifacts?: AgentArtifact[];
           visuals?: AgentVisual[];
           citations?: AgentCitation[];
@@ -529,16 +646,22 @@ export function AgentChatPanel({
             history,
             current_route: location.pathname,
             language,
+            thread_id: targetThreadId,
+            voice_mode: Boolean(opts?.voiceTriggered),
             attachment: currentAtt || undefined,
           },
           { timeout: 55_000, noRetry: true }
         );
+        const msgId = `a-${Date.now()}`;
         const botMsg: AgentMessage = {
-          id: `a-${Date.now()}`,
+          id: msgId,
           role: 'assistant',
           content: res.reply,
+          spoken_reply: res.spoken_reply,
           provider: res.provider,
           executed_tools: res.executed_tools || [],
+          plan: res.plan || [],
+          metrics: res.metrics,
           artifacts: res.artifacts || [],
           visuals: res.visuals || [],
           citations: res.citations || [],
@@ -548,6 +671,9 @@ export function AgentChatPanel({
           created_at: new Date().toISOString(),
         };
         appendMessageToThread(targetThreadId, botMsg);
+        if (opts?.voiceTriggered && voiceReplyEnabled && (res.spoken_reply || res.reply)) {
+          speakText(res.spoken_reply || res.reply, msgId);
+        }
         if (res.executed_tools?.some((tl) => tl.tool === 'save_memory' || tl.tool === 'delete_memory')) {
           void loadMemories();
         }
@@ -563,7 +689,20 @@ export function AgentChatPanel({
         setLoading(false);
       }
     },
-    [attachment, loading, activeThreadId, threads, appendMessageToThread, location.pathname, language, t, loadMemories]
+    [
+      attachment,
+      loading,
+      activeThreadId,
+      threads,
+      appendMessageToThread,
+      location.pathname,
+      language,
+      t,
+      loadMemories,
+      stopSpeaking,
+      voiceReplyEnabled,
+      speakText,
+    ]
   );
 
   useEffect(() => {
@@ -631,6 +770,7 @@ export function AgentChatPanel({
 
   function toggleVoice() {
     if (!speechSupported) return;
+    stopSpeaking();
     if (listening && recognitionRef.current) {
       recognitionRef.current.stop();
       setListening(false);
@@ -642,9 +782,11 @@ export function AgentChatPanel({
     rec.interimResults = false;
     rec.maxAlternatives = 1;
     rec.onresult = (e: any) => {
-      const transcript = e?.results?.[0]?.[0]?.transcript;
+      const transcript = String(e?.results?.[0]?.[0]?.transcript || '').trim();
       if (transcript) {
-        setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+        const merged = input.trim() ? `${input.trim()} ${transcript}` : transcript;
+        setInput('');
+        void sendMessage(merged, { voiceTriggered: true });
       }
     };
     rec.onend = () => setListening(false);
@@ -818,14 +960,38 @@ export function AgentChatPanel({
 
             {/* Right voice + send controls */}
             <div className="flex items-center gap-1.5 shrink-0">
+              {ttsSupported && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (speakingMsgId) {
+                      stopSpeaking();
+                    } else {
+                      setVoiceReplyEnabled((v) => !v);
+                    }
+                  }}
+                  aria-label={voiceReplyEnabled ? t('agent.voiceReplyOn') : t('agent.voiceReplyOff')}
+                  title={voiceReplyEnabled ? t('agent.voiceReplyOn') : t('agent.voiceReplyOff')}
+                  className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
+                    speakingMsgId
+                      ? 'bg-emerald-600 text-white'
+                      : voiceReplyEnabled
+                        ? 'bg-stone-100 dark:bg-stone-800 text-emerald-700 dark:text-emerald-400 hover:bg-stone-200 dark:hover:bg-stone-700'
+                        : 'bg-stone-100 dark:bg-stone-800 text-stone-400 hover:bg-stone-200 dark:hover:bg-stone-700'
+                  }`}
+                >
+                  {voiceReplyEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+                </button>
+              )}
               {speechSupported && (
                 <button
                   type="button"
                   onClick={toggleVoice}
                   aria-label={listening ? t('agent.voiceStop') : t('agent.voiceStart')}
+                  title={listening ? t('agent.voiceListening') : t('agent.voiceStart')}
                   className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
                     listening
-                      ? 'bg-rose-600 text-white'
+                      ? 'bg-rose-600 text-white animate-pulse'
                       : 'bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700'
                   }`}
                 >
@@ -1103,7 +1269,7 @@ export function AgentChatPanel({
               {/* Centered Elevated Command Deck Composer */}
               <div className="w-full pt-1">{renderCommandDeck(true)}</div>
 
-              {/* 5 Crisp Icon-Led Action Pills */}
+              {/* 5 Crisp Executive Autonomous Action Pills */}
               <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
                 {HERO_PILLS.map(({ icon: Icon, labelKey, promptKey }) => (
                   <button
@@ -1117,6 +1283,73 @@ export function AgentChatPanel({
                   </button>
                 ))}
               </div>
+
+              {/* Proactive Business Brain Alert Feed (one-tap autonomous delegation) */}
+              {proactiveAlerts.length > 0 && (
+                <div className="w-full rounded-2xl bg-stone-50/90 dark:bg-stone-900/70 border border-stone-200/80 dark:border-stone-800 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-stone-600 dark:text-stone-300">
+                      <Brain size={12} className="text-emerald-600 dark:text-emerald-400" />
+                      <span>{t('agent.proactiveTitle')}</span>
+                      <span className="px-1.5 py-0.5 rounded-full bg-stone-200/80 dark:bg-stone-800 text-[10px] font-bold tabular-nums">
+                        {proactiveAlerts.length}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadProactiveAlerts(true)}
+                      disabled={proactiveLoading}
+                      aria-label={t('agent.proactiveRefresh')}
+                      className="text-stone-400 hover:text-stone-800 dark:hover:text-stone-100 transition p-1"
+                    >
+                      <RefreshCw size={12} className={proactiveLoading ? 'animate-spin' : ''} />
+                    </button>
+                  </div>
+                  <div className="space-y-1.5">
+                    {proactiveAlerts.slice(0, compact ? 2 : 3).map((alert) => (
+                      <div
+                        key={alert.id}
+                        className="flex items-center justify-between gap-2.5 rounded-xl bg-white dark:bg-stone-950/90 border border-stone-200/70 dark:border-stone-800 px-3 py-2"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${
+                              alert.severity === 'critical'
+                                ? 'bg-rose-500'
+                                : alert.severity === 'high'
+                                  ? 'bg-amber-500'
+                                  : 'bg-emerald-500'
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-semibold text-ink-900 dark:text-ink-50 truncate">
+                                {alert.title}
+                              </span>
+                              {alert.financial_impact && (
+                                <span className="text-[10px] font-mono font-semibold text-stone-500 dark:text-stone-400">
+                                  {alert.financial_impact}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-stone-500 dark:text-stone-400 truncate">
+                              {alert.what_detected}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void sendMessage(alert.executable_prompt)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-[11px] font-semibold hover:bg-black dark:hover:bg-white transition shrink-0"
+                        >
+                          <span>{t('agent.proactiveRun')}</span>
+                          <ArrowRight size={10} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         ) : (
@@ -1167,6 +1400,18 @@ export function AgentChatPanel({
                                   <div>{msg.pending_confirmation.summary}</div>
                                 </div>
                               </div>
+                              {Array.isArray((msg.pending_confirmation.preview as any)?.changes) && (
+                                <div className="rounded-xl bg-white/80 dark:bg-stone-900/80 border border-amber-200/60 dark:border-amber-800/50 p-2 space-y-1 text-[11px]">
+                                  {((msg.pending_confirmation.preview as any).changes as any[]).slice(0, 6).map((ch, ci) => (
+                                    <div key={ci} className="flex items-center justify-between gap-2 text-stone-700 dark:text-stone-200">
+                                      <span className="truncate font-medium">{ch.name}</span>
+                                      <span className="font-mono font-semibold shrink-0">
+                                        {Number(ch.old_price).toLocaleString()} → {Number(ch.new_price).toLocaleString()}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
                               {msg.pending_confirmation.resolved === 'approved' ? (
                                 <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
                                   <CheckCircle2 size={14} /> {t('agent.approved')}
@@ -1275,33 +1520,84 @@ export function AgentChatPanel({
                             </div>
                           )}
 
-                          {/* App Navigation Actions */}
+                          {/* App Navigation & External WhatsApp Actions */}
                           {msg.actions && msg.actions.length > 0 && (
                             <div className="flex flex-wrap gap-1.5">
-                              {msg.actions.map((a, i) => (
-                                <button
-                                  key={i}
-                                  type="button"
-                                  onClick={() => {
-                                    navigate(a.to);
-                                    onNavigate?.();
-                                  }}
-                                  className="btn-secondary text-[11px] !py-1.5 !px-3 rounded-full"
-                                >
-                                  <span>{t('agent.openScreen', { label: a.label })}</span>
-                                  <ArrowRight size={11} />
-                                </button>
-                              ))}
+                              {msg.actions.map((a, i) =>
+                                a.kind === 'link' ? (
+                                  <a
+                                    key={i}
+                                    href={a.to}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition"
+                                  >
+                                    <span>{a.label}</span>
+                                    <ExternalLink size={11} />
+                                  </a>
+                                ) : (
+                                  <button
+                                    key={i}
+                                    type="button"
+                                    onClick={() => {
+                                      navigate(a.to);
+                                      onNavigate?.();
+                                    }}
+                                    className="btn-secondary text-[11px] !py-1.5 !px-3 rounded-full"
+                                  >
+                                    <span>{t('agent.openScreen', { label: a.label })}</span>
+                                    <ArrowRight size={11} />
+                                  </button>
+                                )
+                              )}
                             </div>
                           )}
 
-                          {/* Provider & Tools Metadata Strip */}
+                          {/* Provider, Efficiency Telemetry, Spoken Playback & Tools Metadata Strip */}
                           {msg.provider && (
                             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800/60">
                                 <Zap size={9} className="text-amber-500" />
                                 {msg.provider}
                               </span>
+                              {msg.metrics && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300">
+                                  <Cpu size={9} className="text-emerald-600 dark:text-emerald-400" />
+                                  {msg.metrics.deterministic
+                                    ? t('agent.metricsZeroToken')
+                                    : t('agent.metricsTokens', { tokens: (msg.metrics.total_tokens || 0).toLocaleString() })}
+                                  {msg.metrics.estimated_tokens_saved && msg.metrics.estimated_tokens_saved > 0
+                                    ? ` · ${t('agent.metricsSaved', { saved: msg.metrics.estimated_tokens_saved.toLocaleString() })}`
+                                    : ''}
+                                  {msg.metrics.latency_ms ? ` · ${msg.metrics.latency_ms}ms` : ''}
+                                </span>
+                              )}
+                              {msg.metrics && (msg.metrics.parallel_batches || 0) > 0 && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300">
+                                  <Layers size={9} />
+                                  {t('agent.metricsParallel', { count: msg.metrics.parallel_batches || 0 })}
+                                </span>
+                              )}
+                              {msg.metrics && (msg.metrics.cache_hits || 0) > 0 && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300">
+                                  {t('agent.metricsCache', { count: msg.metrics.cache_hits || 0 })}
+                                </span>
+                              )}
+                              {ttsSupported && (msg.spoken_reply || msg.content) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    speakingMsgId === msg.id
+                                      ? stopSpeaking()
+                                      : speakText(msg.spoken_reply || msg.content, msg.id)
+                                  }
+                                  aria-label={speakingMsgId === msg.id ? t('agent.voiceStopSpeaking') : t('agent.voiceSpeak')}
+                                  title={speakingMsgId === msg.id ? t('agent.voiceStopSpeaking') : t('agent.voiceSpeak')}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700 transition"
+                                >
+                                  {speakingMsgId === msg.id ? <VolumeX size={9} /> : <Volume2 size={9} />}
+                                </button>
+                              )}
                               {msg.executed_tools?.map((tl, idx) => (
                                 <span
                                   key={idx}
@@ -1491,10 +1787,30 @@ export function AgentChatPanel({
 
               {activeModal === 'pool' && (
                 <div className="space-y-4 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-stone-500">
-                      {pool ? t('agent.poolRotations', { count: pool.stats.keyRotations }) : ''}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-stone-500">
+                      <span>{pool ? t('agent.poolRotations', { count: pool.stats.keyRotations }) : ''}</span>
+                      {pool && typeof pool.stats.totalTokens === 'number' && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono">{t('agent.poolTokensUsed', { tokens: pool.stats.totalTokens.toLocaleString() })}</span>
+                        </>
+                      )}
+                      {pool && typeof pool.stats.deterministicZeroToken === 'number' && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                            {t('agent.poolZeroTurns', { count: pool.stats.deterministicZeroToken })}
+                          </span>
+                        </>
+                      )}
+                      {pool && typeof pool.stats.avgLatencyMs === 'number' && pool.stats.avgLatencyMs > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono">{t('agent.poolAvgLatency', { ms: pool.stats.avgLatencyMs })}</span>
+                        </>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={() => void loadPoolStatus()}
@@ -1667,6 +1983,9 @@ function VisualBlock({ visual }: { visual: AgentVisual }) {
   }
 
   if (visual.kind === 'table' && Array.isArray(visual.columns) && Array.isArray(visual.rows) && visual.rows.length > 0) {
+    const normalizedCols = visual.columns.map((c, idx) =>
+      typeof c === 'string' ? { key: String(idx), label: c, index: idx } : { key: c.key, label: c.label, index: idx }
+    );
     return (
       <div className="inset-well p-3 space-y-2 overflow-hidden">
         {visual.title && (
@@ -1676,7 +1995,7 @@ function VisualBlock({ visual }: { visual: AgentVisual }) {
           <table className="w-full text-xs border-collapse">
             <thead>
               <tr className="border-b border-stone-200/70 dark:border-stone-700/70 text-left text-[10px] text-stone-500 uppercase">
-                {visual.columns.map((c) => (
+                {normalizedCols.map((c) => (
                   <th key={c.key} className="py-1.5 pr-2 font-semibold">
                     {c.label}
                   </th>
@@ -1686,10 +2005,11 @@ function VisualBlock({ visual }: { visual: AgentVisual }) {
             <tbody>
               {visual.rows.slice(0, 10).map((row, ri) => (
                 <tr key={ri} className="border-b border-stone-200/40 dark:border-stone-800/60 last:border-b-0">
-                  {visual.columns!.map((c) => {
-                    const val = String(row?.[c.key] ?? '');
-                    const isPass = val === 'PASS';
-                    const isWarn = val === 'ACTION NEEDED';
+                  {normalizedCols.map((c) => {
+                    const raw = Array.isArray(row) ? row[c.index] : row?.[c.key];
+                    const val = String(raw ?? '');
+                    const isPass = val === 'PASS' || val === 'Healthy' || val === 'Ready';
+                    const isWarn = val === 'ACTION NEEDED' || val === 'Reorder Now' || val.startsWith('P1-') || val.startsWith('High');
                     return (
                       <td key={c.key} className="py-1.5 pr-2 text-ink-900 dark:text-ink-50">
                         {isPass ? (

@@ -28,6 +28,33 @@ const { computeBusinessPredictions } = require('./predictions');
 const { performWebResearch } = require('./webResearch');
 const { generateArtifact } = require('./documentGenerator');
 const { executeAdvancedTool, listStoreMemories } = require('./agentAdvancedTools');
+const {
+  isReadOnlyTool,
+  estimateTokens,
+  routeAgentRequest,
+  buildDynamicToolBlock,
+  loadSkillPacksOnDemand,
+  compactToolObservation,
+} = require('./agentSkillRouter');
+const {
+  getWorkingContext,
+  recordEntitiesFromToolResult,
+  formatWorkingContextBlock,
+  compactConversationHistory,
+  buildSpokenReply,
+} = require('./agentMemory');
+const {
+  buildBusinessContextSnapshot,
+  formatCompactSnapshotForPrompt,
+  invalidateStoreBrainCache,
+  scanProactiveIntelligence,
+  diagnoseProfitLeaks,
+  buildReplenishmentPlan,
+  prioritizeDebtCollection,
+  optimizeProductPricing,
+  applyPriceOptimizations,
+  runExecutivePlaybook,
+} = require('./agentBusinessBrain');
 const { STORE_TZ: TZ, storeToday } = require('./storeTime');
 const { pinProblem } = require('./pinPolicy');
 const { JWT_SECRET } = require('../middleware/auth');
@@ -55,6 +82,7 @@ const VALID_NAV_ROUTES = new Set([
 ]);
 
 const SKILLS_CATALOG = [
+  { id: 'executive', category: 'Autonomous', name: 'Executive Playbooks & Business Brain', description: 'Autonomous profit-leak diagnosis, cash-aware replenishment plans, debt risk WhatsApp reminders, safe price optimization, and daily prep.' },
   { id: 'analytics', category: 'Intelligence', name: 'Store Overview & Period Comparisons', description: 'Live revenue, profit, COGS, top sellers, period growth comparisons, Z-Report, and receipt lookup.' },
   { id: 'forensics', category: 'Audit', name: 'Fraud, Loss & Anomaly Detection', description: 'Scan below-floor sales, excessive discounts, damage/loss shrinkage, negative margins, and audit logs.' },
   { id: 'merchandising', category: 'Intelligence', name: 'Basket Pairs, Peak Hours & ABC Pareto', description: 'Market-basket co-purchase pairs, hourly & weekday sales heatmaps, category margins, and ABC inventory tiers.' },
@@ -1451,143 +1479,113 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
       return aiPool.getPoolStatus();
     }
 
+    // -------------------------------------------------------------------------
+    // MAGIDA BUSINESS BRAIN, PROACTIVE INTELLIGENCE & AUTONOMOUS PLAYBOOKS
+    // -------------------------------------------------------------------------
+    case 'get_proactive_intelligence': {
+      return scanProactiveIntelligence(ctx.storeId, { language: ctx.language });
+    }
+
+    case 'diagnose_profit_leaks': {
+      return diagnoseProfitLeaks(args, ctx);
+    }
+
+    case 'build_replenishment_plan': {
+      return buildReplenishmentPlan(args, ctx);
+    }
+
+    case 'prioritize_debt_collection': {
+      return prioritizeDebtCollection(args, ctx);
+    }
+
+    case 'optimize_product_pricing': {
+      return optimizeProductPricing(args, ctx);
+    }
+
+    case 'apply_price_optimizations': {
+      return applyPriceOptimizations(args, ctx, { confirmed });
+    }
+
+    case 'run_executive_playbook': {
+      return runExecutivePlaybook(args, ctx);
+    }
+
+    case 'discover_skills': {
+      return loadSkillPacksOnDemand(args?.categories || args?.category || []);
+    }
+
     default: {
       const adv = await executeAdvancedTool(toolName, args, ctx, {
         confirmed,
         executeCoreTool: (tName, tArgs, tCtx, tOpts) => executeTool(tName, tArgs, tCtx, tOpts),
       });
-      if (adv !== null) return adv;
+      if (adv !== null) {
+        if (!isReadOnlyTool(toolName) && !adv?.error && !adv?.needs_confirmation) {
+          invalidateStoreBrainCache(ctx.storeId);
+        }
+        return adv;
+      }
       return { error: `Unknown tool: ${toolName}` };
     }
   }
 }
 
 // =============================================================================
-// System Prompt for the Autonomous ReAct Loop
+// Compact Dynamic System Prompt for Autonomous Parallel ReAct Loop
 // =============================================================================
 
-function buildAgentSystemPrompt(ctx) {
+function buildAgentSystemPrompt(ctx, { selectedPacks = null, snapshot = null, workingCtx = null } = {}) {
   const isFr = ctx.language === 'fr';
+  const dynamicTools = buildDynamicToolBlock(selectedPacks);
   const memoryBlock =
     Array.isArray(ctx.memories) && ctx.memories.length > 0
-      ? `\nPERSISTENT STORE MEMORY (always honor these saved facts & rules):\n${ctx.memories
-          .map((m) => `- ${m.memory_key}: ${m.memory_value}`)
+      ? `\nSTORE RULES (always honor):\n${ctx.memories
+          .slice(0, 12)
+          .map((m) => `- ${m.memory_key}: ${String(m.memory_value || '').slice(0, 140)}`)
           .join('\n')}\n`
       : '';
+  const snapBlock = snapshot ? `\n${formatCompactSnapshotForPrompt(snapshot)}\n` : '';
+  const entityBlock = workingCtx ? formatWorkingContextBlock(workingCtx) : '';
+  const entitySection = entityBlock ? `\n${entityBlock}\n` : '';
+
   let attachmentBlock = '';
   if (ctx.attachment?.kind === 'image') {
-    attachmentBlock = `\nATTACHED IMAGE: "${ctx.attachment.name}" (${ctx.attachment.mimeType}). Call analyze_attached_image({ mode: "receipt"|"product"|"shelf" }) to read and extract structured data from it.\n`;
+    attachmentBlock = `\nATTACHED IMAGE: "${ctx.attachment.name}" (${ctx.attachment.mimeType}). Call analyze_attached_image({ mode: "receipt"|"product"|"shelf" }).\n`;
   } else if (ctx.attachment?.kind === 'file') {
-    attachmentBlock = `\nATTACHED FILE: "${ctx.attachment.name}" (${ctx.attachment.text.length} chars). Preview:\n---\n${ctx.attachment.text.slice(0, 6000)}\n---\nYou can parse rows from this file and use bulk_import_products, create_supplier, create_expense, or generate a clean report.\n`;
+    attachmentBlock = `\nATTACHED FILE: "${ctx.attachment.name}" (${ctx.attachment.text.length} chars). Preview:\n---\n${ctx.attachment.text.slice(0, 4500)}\n---\n`;
   }
 
-  return `You are MAGIDA Super-Agent — an omnipresent, autonomous retail & wholesale business operator embedded inside the MAGIDA Store Management & POS app.
-Store: "${ctx.store.name}" | Currency: ${ctx.store.currency} | User role: ${ctx.role} | Current screen: ${ctx.currentRoute || '/admin'} | Today: ${storeToday()}
-${memoryBlock}${attachmentBlock}
-Respond in STRICT JSON ONLY on every turn — either call a tool OR return your final answer:
+  const promptText = `You are MAGIDA Autonomous Business Operator — an executive strategist, financial analyst, and operations manager embedded inside MAGIDA POS.
+Store: "${ctx.store.name}" | Currency: ${ctx.store.currency} | Role: ${ctx.role} | Screen: ${ctx.currentRoute || '/admin'} | Date: ${storeToday()}
+${snapBlock}${memoryBlock}${entitySection}${attachmentBlock}
+Respond in STRICT JSON ONLY on every turn:
+1) Single tool call:
+{ "action": "tool", "tool": "<name>", "args": { ... }, "thought": "brief reason" }
+2) Parallel batch (PREFERRED when calling 2+ independent read-only tools):
+{ "action": "tools", "calls": [{ "tool": "<name>", "args": { ... } }], "thought": "brief reason" }
+3) Final executive response:
+{ "action": "final", "reply": "Concise, structured answer in ${isFr ? 'French' : 'English'} (match user language: EN/FR/Pidgin)", "spoken_reply": "1-2 short natural sentences for voice playback (no markdown/URLs)", "suggestions": ["short follow-up 1", "short follow-up 2"] }
 
-To call a tool:
-{ "action": "tool", "tool": "<tool_name>", "args": { ... }, "thought": "short reason" }
+ACTIVE TOOLS (dynamically loaded for this request):
+${dynamicTools.toolBlock}
+Navigation routes: ${Array.from(VALID_NAV_ROUTES).join(', ')}
 
-To finish and answer the user:
-{ "action": "final", "reply": "Clear, helpful, well-structured response in ${isFr ? 'French' : 'English'} (match user's language: French, English, or Cameroonian Pidgin)", "suggestions": ["short follow-up 1", "short follow-up 2"] }
+CORE OPERATING RULES:
+1. NEVER invent or guess store figures. Ground every number in live tool output or the verified LIVE STORE SNAPSHOT.
+2. Explicitly distinguish ACTUAL historical data from PROJECTIONS/RECOMMENDATIONS.
+3. Prefer "tools" parallel batches for independent read-only calls to minimize latency & tokens. Never repeat identical read calls.
+4. If a tool outside the active list is needed, call discover_skills({ categories: [...] }) once to load it.
+5. Resolve references ("that product", "last supplier", "those customers") using SESSION ENTITY CONTEXT. Ask clarification ONLY when genuinely ambiguous or destructive.
+6. When a tool returns "needs_confirmation": true, immediately return "final" explaining the preview and inviting the user to click Approve & Run. Never claim a write succeeded unless verified in tool output.
+7. Keep "reply" executive, crisp, and actionable. No raw JSON inside "reply".`;
 
-AVAILABLE TOOLS (65 skills):
-[Analytics & Forecasting]
-- get_store_overview({ period: "today"|"yesterday"|"week"|"month"|"quarter"|"year" })
-- get_sales_report({ period })
-- get_predictions({ horizon: 7|30|90 })
-- get_daily_briefing({})
-- get_z_report({ date?: "YYYY-MM-DD" })
-- search_sales({ query?, limit? })
-- compare_periods({ days? })
-- analyze_basket_pairs({ days? })
-- analyze_hourly_heatmap({ days? })
-- analyze_abc_inventory({ days? })
-- analyze_category_performance({ days? })
-- run_what_if_simulation({ price_change_pct?, cost_change_pct?, expense_change_pct?, volume_change_pct? })
-
-[Forensics & Loss Prevention]
-- detect_anomalies({ days? })
-- get_audit_logs({ action?, limit? })
-- get_stock_history({ product_id? | product_name?, limit? })
-- check_store_health_checklist({})
-
-[Multi-Store Empire]
-- list_my_stores({})
-- compare_my_stores({ days? })
-
-[Catalog, Pricing & Promotions]
-- search_products({ query?, low_stock_only?, limit? })
-- create_category({ name })
-- create_product({ name, price, cost?, min_price?, stock_quantity?, unit?, category_name?, barcode?, sku?, low_stock_threshold? })
-- update_product({ product_id? | name_match?, name?, price?, min_price?, cost?, category_name?, low_stock_threshold?, barcode?, active? })
-- bulk_import_products({ products: [{ name, price, cost?, stock_quantity?, unit?, category_name?, barcode?, sku?, low_stock_threshold? }] }) [confirmation if >5 rows]
-- bulk_price_update({ percent_change, category_name? }) [confirmation]
-- create_promo_bundle({ product_names: [...], discount_pct?, title? }) — computes margin + generates printable A4 Promo Poster
-- calculate_pricing({ cost, price?, pack_size?, target_margin_percent?, tax_percent? })
-
-[Inventory & Autonomous Procurement]
-- adjust_stock({ product_id? | product_name?, type: "restock"|"damage"|"loss"|"return"|"adjustment", quantity, note? })
-- get_reorder_list({})
-- list_suppliers({})
-- create_supplier({ name, phone?, email?, address?, lead_time_days?, notes? })
-- list_purchase_orders({})
-- create_purchase_order({ supplier_name? | supplier_id?, note?, items: [{ product_name, quantity, unit_cost }] })
-- auto_draft_reorder_pos({}) [confirmation] — auto-groups all low-stock SKUs by supplier and drafts POs
-- update_purchase_order_status({ po_id, status: "sent"|"cancelled" })
-- receive_purchase_order({ po_id }) [confirmation] — receives PO items directly into live stock
-
-[Customers, Loyalty & WhatsApp Outreach]
-- search_customers({ query?, segment?: "vip"|"at_risk"|"lost" })
-- create_customer({ name, phone?, email?, notes? })
-- adjust_loyalty_points({ customer_id, points, note? })
-- create_customer_campaign({ name, segment: "vip"|"at_risk"|"lost"|"all", message }) — saves campaign & creates personalized wa.me links
-
-[Finance, Dues & Live Currency FX]
-- list_dues({ due_type?: "payable"|"receivable" })
-- create_due({ due_type: "payable"|"receivable", party_name, total_amount, amount_paid?, party_phone?, due_date?, reference?, note? })
-- record_due_payment({ due_id, amount, payment_method?: "cash"|"momo"|"om"|"card"|"other", reference?, note? })
-- list_expenses({ period })
-- create_expense({ category, amount, description? })
-- get_exchange_rates({ base?, target?, amount? }) — live zero-key FX rates (USD, EUR, XAF, NGN, GBP, CNY, etc.)
-
-[Admin, Staff, Devices & Backups]
-- list_staff({}) [admin]
-- create_staff({ name, role: "seller"|"manager", email?, pin?, max_discount_percent? }) [admin, confirmation]
-- toggle_staff_active({ staff_id, active }) [admin, confirmation]
-- update_store_settings({ name?, address?, phone?, email?, currency?, receipt_footer?, momo_number?, om_number? }) [admin, confirmation]
-- list_devices({})
-- revoke_device({ device_id }) [admin, confirmation]
-- export_store_backup_summary({})
-
-[Multimodal Vision, Deep Online Research & Persistent Memory]
-- analyze_attached_image({ mode: "receipt"|"product"|"shelf" })
-- web_search({ query }) — fast live search
-- deep_research({ topic }) — multi-angle research + reads top HTTPS source
-- fetch_web_page({ url }) — read text of any public HTTPS webpage
-- save_memory({ key, value }) — permanently remember a store rule, supplier note, or target
-- list_memories({})
-- delete_memory({ key })
-
-[Document & Report Studio]
-- generate_executive_pack({ period?, format?: "html"|"markdown", title? }) — rich PDF with embedded SVG chart, KPIs, ABC & loss audit
-- generate_multi_store_report({ days?, format?: "html"|"csv", title? }) — multi-branch comparison PDF/CSV with chart
-- generate_supplier_rfq({ supplier_name?, items?, format?: "html"|"markdown", title? }) — Request for Quotation PDF
-- generate_document({ doc_type: "sales_report"|"inventory_valuation"|"price_list"|"dues_statement"|"expense_report"|"z_report"|"purchase_order"|"proforma_invoice"|"custom", format: "html"|"csv"|"markdown"|"txt", title?, subtitle?, period?, date?, supplier_name?, customer_name?, body?, columns?, rows?, notes?, signature_labels? })
-
-[Navigation & Diagnostics]
-- navigate_to({ route, label? }) — routes: ${Array.from(VALID_NAV_ROUTES).join(', ')}
-- get_ai_pool_status({})
-
-RULES:
-1. NEVER invent or hallucinate store numbers. Always call tools first when answering about sales, stock, profit, anomalies, branches, customers, staff, or dues.
-2. You can chain up to ${MAX_AGENT_STEPS} tool calls in one turn (e.g., check reorder list + fetch FX rates + generate RFQ PDF).
-3. When a tool returns "needs_confirmation": true, immediately return a clear "final" reply telling the user what is queued for approval and that they can press Approve to run it.
-4. When the user says "remember..." / "always note..." / "retiens...", call save_memory so it persists across future sessions.
-5. For document requests ("PDF", "executive pack", "poster", "RFQ", "report", "invoice", "quote", "CSV", "Excel"), call the matching document generator tool.
-6. For external facts, supplier benchmarks, regulations, or market analysis, call web_search, deep_research, or fetch_web_page.
-7. Keep replies concise, crisp, and actionable. Do not output raw JSON inside "reply".`;
+  return {
+    text: promptText,
+    compactToolTokens: dynamicTools.compactTokens,
+    fullToolTokens: dynamicTools.fullTokens,
+    savedTokensPerStep: dynamicTools.savedTokensPerStep,
+    loadedPacks: selectedPacks || [],
+  };
 }
 
 // =============================================================================
@@ -2040,10 +2038,456 @@ async function runOfflineFallbackAgent(message, ctx) {
 }
 
 // =============================================================================
+// Autonomous Orchestration Helpers (parallel batches, per-turn cache, metrics)
+// =============================================================================
+
+const MAX_PARALLEL_CALLS = 5;
+const EXECUTIVE_FAST_KINDS = new Set([
+  'playbook',
+  'diagnose_profit_leaks',
+  'build_replenishment_plan',
+  'prioritize_debt_collection',
+  'optimize_product_pricing',
+]);
+
+function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  return `{${Object.keys(value)
+    .sort()
+    .map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`)
+    .join(',')}}`;
+}
+
+function hasAnyCloudKeys(storeKeys) {
+  return (
+    aiPool.geminiState.length > 0 ||
+    aiPool.groqState.length > 0 ||
+    aiPool.openrouterState.length > 0 ||
+    aiPool.cerebrasState.length > 0 ||
+    aiPool.mistralState.length > 0 ||
+    aiPool.githubState.length > 0 ||
+    storeKeys.extraGeminiKeys.length > 0 ||
+    storeKeys.extraGroqKeys.length > 0
+  );
+}
+
+function slugMemoryKey(text) {
+  const words = String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 2 && !['that', 'the', 'and', 'our', 'que', 'les', 'des', 'nous', 'always', 'toujours'].includes(w))
+    .slice(0, 4);
+  return (words.join('_') || `note_${Date.now().toString(36)}`).slice(0, 60);
+}
+
+/**
+ * Per-turn execution session: wraps executeTool with read-only result caching,
+ * duplicate-mutation guards, confirmation-token signing, entity harvesting,
+ * visual/artifact/citation collection, adaptive error-recovery hints, and a
+ * step-by-step execution trace.
+ */
+function createExecutionSession(ctx, workingCtx) {
+  const state = {
+    executedTools: [],
+    artifacts: [],
+    citations: [],
+    actions: [],
+    visuals: [],
+    plan: [],
+    pendingConfirmation: null,
+    cache: new Map(),
+    executedMutations: new Set(),
+    cacheHits: 0,
+    toolCalls: 0,
+    parallelBatches: 0,
+    extraPacks: new Set(),
+  };
+
+  function stageConfirmation(preview) {
+    const confirmToken = signConfirmToken({
+      storeId: ctx.storeId,
+      userId: ctx.userId,
+      role: ctx.role,
+      tool: preview.tool,
+      args: preview.args,
+      summary: preview.summary,
+    });
+    state.pendingConfirmation = {
+      token: confirmToken,
+      tool: preview.tool,
+      summary: preview.summary,
+      preview: preview.preview,
+    };
+  }
+
+  async function recoveryHint(toolName, args, result) {
+    const msg = String(result?.error || '');
+    if (!/not found|introuvable|no product|unknown product/i.test(msg)) return null;
+    const needle = String(args?.product_name || args?.name_match || args?.query || '').trim();
+    if (!needle) return null;
+    const firstWord = needle.split(/\s+/)[0].slice(0, 40);
+    try {
+      const r = await pool.query(
+        `SELECT id, name, stock_quantity, price FROM products
+         WHERE store_id = $1 AND active = true AND name ILIKE $2
+         ORDER BY name LIMIT 5`,
+        [ctx.storeId, `%${firstWord}%`]
+      );
+      return r.rows.length > 0 ? r.rows : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function executeOne(toolName, args = {}, { parallel = false } = {}) {
+    const name = String(toolName || '').trim();
+    const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    const key = `${name}:${stableStringify(safeArgs)}`;
+    const startedAt = Date.now();
+    const readOnly = isReadOnlyTool(name);
+
+    if (readOnly && state.cache.has(key)) {
+      state.cacheHits += 1;
+      state.plan.push({ step: state.plan.length + 1, tool: name, status: 'ok', cached: true, parallel, duration_ms: 0, summary: 'cached result reused' });
+      return { result: state.cache.get(key), cached: true };
+    }
+    if (!readOnly && state.executedMutations.has(key)) {
+      const dup = { error: 'Duplicate action prevented: this exact operation already ran in this turn.', duplicate_prevented: true };
+      state.plan.push({ step: state.plan.length + 1, tool: name, status: 'skipped', cached: false, parallel, duration_ms: 0, summary: 'duplicate prevented' });
+      return { result: dup, cached: false };
+    }
+
+    state.toolCalls += 1;
+    let result;
+    try {
+      result = await executeTool(name, safeArgs, ctx, { confirmed: false });
+    } catch (err) {
+      result = { error: err?.message || 'Tool execution failed' };
+    }
+    const durationMs = Date.now() - startedAt;
+
+    if (result?.error) {
+      const hints = await recoveryHint(name, safeArgs, result);
+      if (hints) result = { ...result, did_you_mean: hints, recovery: 'Retry with an exact product_id from did_you_mean.' };
+    }
+
+    if (name === 'discover_skills' && Array.isArray(result?.loaded)) {
+      for (const p of result.loaded) state.extraPacks.add(p);
+    }
+
+    if (result?.needs_confirmation) {
+      stageConfirmation(result);
+      state.executedTools.push({ tool: name, status: 'awaiting_confirmation', summary: result.summary });
+      state.plan.push({ step: state.plan.length + 1, tool: name, status: 'awaiting_confirmation', cached: false, parallel, duration_ms: durationMs, summary: result.summary });
+      return { result, cached: false };
+    }
+
+    if (result?.staged_confirmation?.needs_confirmation && !state.pendingConfirmation) {
+      stageConfirmation(result.staged_confirmation);
+    }
+
+    if (readOnly && !result?.error) state.cache.set(key, result);
+    if (!readOnly && !result?.error) state.executedMutations.add(key);
+
+    recordEntitiesFromToolResult(workingCtx, name, result);
+    for (const sub of [result?.profit_leaks, result?.pricing_plan, result?.replenishment, result?.debt_summary]) {
+      if (sub && typeof sub === 'object') recordEntitiesFromToolResult(workingCtx, name, sub);
+    }
+
+    const summary = result?.error
+      ? String(result.error).slice(0, 140)
+      : result?.summary
+        ? String(result.summary).split('\n')[0].slice(0, 160)
+        : result?.status || 'done';
+    state.executedTools.push({ tool: name, status: result?.error ? 'error' : 'ok', summary });
+    state.plan.push({ step: state.plan.length + 1, tool: name, status: result?.error ? 'error' : 'ok', cached: false, parallel, duration_ms: durationMs, summary });
+
+    if (result?.visual) state.visuals.push(result.visual);
+    if (Array.isArray(result?.results)) {
+      for (const r of result.results) {
+        if (r?.url && !state.citations.some((c) => c.url === r.url)) state.citations.push(r);
+      }
+    }
+    if (result?.navigate && VALID_NAV_ROUTES.has(result.navigate) && !state.actions.some((a) => a.to === result.navigate)) {
+      state.actions.push({ kind: 'navigate', to: result.navigate, label: result.label || result.navigate });
+    }
+    if (result?.artifact) state.artifacts.push(result.artifact);
+    return { result, cached: false };
+  }
+
+  /**
+   * Execute a batch: read-only calls run concurrently (bounded), mutating calls
+   * run strictly sequentially afterwards so dependent writes never race.
+   */
+  async function executeBatch(calls) {
+    const list = (Array.isArray(calls) ? calls : [])
+      .filter((c) => c && typeof c.tool === 'string' && c.tool.trim())
+      .slice(0, MAX_PARALLEL_CALLS);
+    const outputs = [];
+    // De-duplicate identical read calls inside the same batch before running them concurrently
+    const uniqueReads = new Map();
+    const duplicateReads = [];
+    for (const c of list.filter((x) => isReadOnlyTool(x.tool))) {
+      const k = `${c.tool.trim()}:${stableStringify(c.args || {})}`;
+      if (uniqueReads.has(k)) duplicateReads.push(k);
+      else uniqueReads.set(k, c);
+    }
+    const reads = [...uniqueReads.values()];
+    const writes = list.filter((c) => !isReadOnlyTool(c.tool));
+    if (reads.length > 1) state.parallelBatches += 1;
+    const readResults = await Promise.all(reads.map((c) => executeOne(c.tool, c.args || {}, { parallel: reads.length > 1 })));
+    reads.forEach((c, i) => outputs.push({ tool: c.tool, ...readResults[i] }));
+    for (const k of duplicateReads) {
+      state.cacheHits += 1;
+      const toolName = k.slice(0, k.indexOf(':'));
+      state.plan.push({ step: state.plan.length + 1, tool: toolName, status: 'ok', cached: true, parallel: true, duration_ms: 0, summary: 'duplicate call merged' });
+    }
+    for (const c of writes) {
+      // eslint-disable-next-line no-await-in-loop
+      const out = await executeOne(c.tool, c.args || {});
+      outputs.push({ tool: c.tool, ...out });
+      if (out.result?.needs_confirmation) break;
+    }
+    return outputs;
+  }
+
+  return { state, executeOne, executeBatch };
+}
+
+function observationFor(toolName, result, cached) {
+  if (result?.needs_confirmation) {
+    return `TOOL ${toolName} (NEEDS CONFIRMATION): ${JSON.stringify({ summary: result.summary, preview: result.preview }).slice(0, 1500)}`;
+  }
+  return `TOOL ${toolName}${cached ? ' (cached)' : ''}: ${compactToolObservation(toolName, result, 2400)}`;
+}
+
+function buildMetrics({ startedAt, route, llmUsage, session, promptInfo, deterministic, provider, model }) {
+  const llmCalls = llmUsage.calls;
+  const baselinePerStep = promptInfo ? promptInfo.fullToolTokens : 0;
+  const savedPerStep = promptInfo ? promptInfo.savedTokensPerStep : 0;
+  // Deterministic turns avoid at least one full-catalog ReAct round-trip (+ ~450 tokens of fixed prompt/output)
+  const deterministicSaved = deterministic ? baselinePerStep + 450 : 0;
+  return {
+    model_route: deterministic ? 'zero' : route?.modelTier || 'balanced',
+    complexity: route?.complexity || 'simple',
+    provider,
+    model: model || null,
+    loaded_skill_packs: promptInfo?.loadedPacks || route?.selectedPacks || [],
+    llm_calls: llmCalls,
+    prompt_tokens: llmUsage.promptTokens,
+    completion_tokens: llmUsage.completionTokens,
+    total_tokens: llmUsage.promptTokens + llmUsage.completionTokens,
+    estimated_tokens_saved: Math.max(0, savedPerStep * llmCalls + deterministicSaved),
+    tool_calls: session.state.toolCalls,
+    parallel_batches: session.state.parallelBatches,
+    cache_hits: session.state.cacheHits,
+    latency_ms: Date.now() - startedAt,
+    deterministic: Boolean(deterministic),
+  };
+}
+
+/**
+ * Zero-LLM deterministic executive & operational fast paths. Every figure comes
+ * straight from authoritative SQL tools; no cloud tokens are consumed.
+ */
+async function runDeterministicFastPath(fast, ctx, session) {
+  const isFr = ctx.language === 'fr';
+  const cur = ctx.store.currency || 'XAF';
+
+  if (fast.kind === 'playbook') {
+    const { result } = await session.executeOne('run_executive_playbook', { mode: fast.mode });
+    if (result?.error) return null;
+    if (result.artifact) session.state.artifacts.push(result.artifact);
+    const suggestions = isFr
+      ? ['Corriger les fuites de profit', 'Plan de réapprovisionnement', 'Relancer les dettes clients']
+      : ['Fix profit leaks', 'Build replenishment plan', 'Collect overdue debt'];
+    const extra = session.state.pendingConfirmation
+      ? isFr
+        ? '\n\nAction en attente : vérifiez l’aperçu puis cliquez sur Approuver et exécuter.'
+        : '\n\nA consequential action is staged below: review the preview, then press Approve & Run.'
+      : '';
+    return { reply: `${result.summary}${extra}`, suggestions };
+  }
+
+  if (fast.kind === 'diagnose_profit_leaks') {
+    const { result } = await session.executeOne('diagnose_profit_leaks', { days: 30 });
+    if (result?.error) return null;
+    const recs = result.recommendations.length > 0 ? `\n${result.recommendations.map((r, i) => `${i + 1}. ${r}`).join('\n')}` : '';
+    let staged = '';
+    if (result.money_losers.length > 0) {
+      const updates = result.money_losers.slice(0, 10).map((m) => ({ product_id: m.product_id, new_price: m.suggested_price }));
+      const { result: preview } = await session.executeOne('apply_price_optimizations', { updates, reason: 'Fix money-losing SKUs' });
+      if (preview?.needs_confirmation) {
+        staged = isFr ? '\nCorrection de prix prête : cliquez sur Approuver et exécuter.' : '\nPrice fix staged for your approval below.';
+      }
+    }
+    return {
+      reply: isFr
+        ? `Diagnostic (30j) : ${Math.round(result.total_identified_leak).toLocaleString()} ${cur} de fuites identifiées — ${result.money_losers_count} produit(s) à perte, ${Math.round(result.below_floor_loss).toLocaleString()} ${cur} sous prix plancher, ${Math.round(result.shrinkage_loss).toLocaleString()} ${cur} de casse/pertes, ${result.supplier_cost_hikes.length} hausse(s) fournisseur.${recs}${staged}`
+        : `Profit leak diagnosis (30d): ${Math.round(result.total_identified_leak).toLocaleString()} ${cur} identified — ${result.money_losers_count} money-losing SKU(s), ${Math.round(result.below_floor_loss).toLocaleString()} ${cur} sold below floor, ${Math.round(result.shrinkage_loss).toLocaleString()} ${cur} in damage/loss, ${result.supplier_cost_hikes.length} supplier cost hike(s).${recs}${staged}`,
+      suggestions: isFr ? ['Optimiser mes prix', 'Auditer les anomalies'] : ['Optimize my product prices', 'Audit losses & anomalies'],
+    };
+  }
+
+  if (fast.kind === 'build_replenishment_plan') {
+    const { result } = await session.executeOne('build_replenishment_plan', { horizon_days: 14 });
+    if (result?.error) return null;
+    const groups = result.by_supplier
+      .slice(0, 4)
+      .map((g) => `- ${g.supplier_name}: ${g.line_count} SKU(s), ${Math.round(g.total_cost).toLocaleString()} ${cur}`)
+      .join('\n');
+    return {
+      reply: isFr
+        ? `Plan de réapprovisionnement (projection 14j) : ${result.total_skus_needed} produit(s) à commander, ${result.allocated_count} financé(s) pour ${Math.round(result.allocated_cost).toLocaleString()} ${cur} (marge de trésorerie estimée : ${Math.round(result.estimated_cash_headroom).toLocaleString()} ${cur}).${groups ? `\n${groups}` : ''}${result.deferred_count ? `\n${result.deferred_count} article(s) reporté(s) faute de budget.` : ''}`
+        : `Replenishment plan (14-day projection): ${result.total_skus_needed} SKU(s) need ordering; ${result.allocated_count} fit the budget at ${Math.round(result.allocated_cost).toLocaleString()} ${cur} (estimated cash headroom ${Math.round(result.estimated_cash_headroom).toLocaleString()} ${cur}).${groups ? `\n${groups}` : ''}${result.deferred_count ? `\n${result.deferred_count} item(s) deferred to stay within cash.` : ''}`,
+      suggestions: isFr ? ['Préparer les bons de commande', 'Générer une demande de prix PDF'] : ['Auto-draft purchase orders', 'Generate supplier RFQ PDF'],
+    };
+  }
+
+  if (fast.kind === 'prioritize_debt_collection') {
+    const { result } = await session.executeOne('prioritize_debt_collection', {});
+    if (result?.error) return null;
+    const top = result.prioritized_dues
+      .slice(0, 5)
+      .map((d, i) => `${i + 1}. ${d.party_name} — ${Math.round(d.balance_due).toLocaleString()} ${cur} (${d.risk_tier}${d.overdue_days ? `, ${d.overdue_days}d overdue` : ''})`)
+      .join('\n');
+    for (const d of result.prioritized_dues.slice(0, 5)) {
+      if (d.whatsapp_url) session.state.actions.push({ kind: 'link', to: d.whatsapp_url, label: `WhatsApp ${d.party_name}` });
+    }
+    return {
+      reply: result.account_count === 0
+        ? isFr ? 'Aucune créance client ouverte. Rien à relancer.' : 'No open customer receivables. Nothing to collect right now.'
+        : isFr
+          ? `${result.account_count} client(s) doivent ${Math.round(result.total_receivables_exposure).toLocaleString()} ${cur} (${result.high_risk_count} à risque élevé). ${result.whatsapp_ready_count} relance(s) WhatsApp personnalisée(s) prêtes.\n${top}`
+          : `${result.account_count} customer(s) owe ${Math.round(result.total_receivables_exposure).toLocaleString()} ${cur} (${result.high_risk_count} high-risk). ${result.whatsapp_ready_count} personalized WhatsApp reminder(s) ready to send.\n${top}`,
+      suggestions: isFr ? ['Relevé des dettes PDF', 'Enregistrer un paiement'] : ['Generate dues statement PDF', 'Record a due payment'],
+    };
+  }
+
+  if (fast.kind === 'optimize_product_pricing') {
+    const { result } = await session.executeOne('optimize_product_pricing', {});
+    if (result?.error) return null;
+    if (result.ready_updates.length > 0) {
+      await session.executeOne('apply_price_optimizations', { updates: result.ready_updates.slice(0, 15), reason: 'Margin-safe price optimization' });
+    }
+    return {
+      reply: result.candidates_count === 0
+        ? isFr ? `Tous les produits atteignent déjà la marge cible de ${result.target_margin_pct}%. Aucun changement requis.` : `All costed products already meet the ${result.target_margin_pct}% target margin. No changes needed.`
+        : isFr
+          ? `${result.candidates_count} ajustement(s) de prix proposés (cible ${result.target_margin_pct}%, hausse max ${result.max_increase_pct}% sauf produits à perte). Gain projeté : +${Math.round(result.projected_monthly_profit_lift).toLocaleString()} ${cur}/mois (projection, aucun prix modifié). Validez avec Approuver et exécuter.`
+          : `${result.candidates_count} price update(s) proposed (target ${result.target_margin_pct}% margin, max +${result.max_increase_pct}% except loss-makers). Projected lift: +${Math.round(result.projected_monthly_profit_lift).toLocaleString()} ${cur}/month (projection — no prices changed yet). Approve below to apply.`,
+      suggestions: isFr ? ['Diagnostiquer les fuites de profit', 'Simuler un scénario'] : ['Diagnose profit leaks', 'Run what-if simulation'],
+    };
+  }
+
+  if (fast.kind === 'fx') {
+    const { result } = await session.executeOne('get_exchange_rates', { base: fast.base, target: fast.target, amount: fast.amount });
+    if (!result?.ok || !result.rate) return null;
+    return {
+      reply: isFr
+        ? `Taux en direct : ${result.amount} ${result.base} = ${Number(result.converted).toLocaleString()} ${result.target} (1 ${result.base} = ${result.rate} ${result.target}).`
+        : `Live FX rate: ${result.amount} ${result.base} = ${Number(result.converted).toLocaleString()} ${result.target} (1 ${result.base} = ${result.rate} ${result.target}).`,
+      suggestions: [],
+    };
+  }
+
+  if (fast.kind === 'save_memory') {
+    const key = slugMemoryKey(fast.value);
+    const { result } = await session.executeOne('save_memory', { key, value: fast.value });
+    if (result?.error) return null;
+    return {
+      reply: isFr ? `Mémorisé (${key}) : ${fast.value}` : `Saved to store memory (${key}): ${fast.value}`,
+      suggestions: isFr ? ['Afficher les mémoires'] : ['Show saved store memories'],
+    };
+  }
+
+  if (fast.kind === 'list_memories') {
+    const { result } = await session.executeOne('list_memories', {});
+    const list = Array.isArray(result?.memories) ? result.memories : [];
+    return {
+      reply: list.length === 0
+        ? isFr ? 'Aucune mémoire enregistrée.' : 'No saved store memories yet.'
+        : list.slice(0, 15).map((m) => `- ${m.memory_key}: ${m.memory_value}`).join('\n'),
+      suggestions: [],
+    };
+  }
+
+  if (fast.kind === 'reorder_list') {
+    const { result } = await session.executeOne('get_reorder_list', {});
+    if (result?.error) return null;
+    const items = Array.isArray(result.items) ? result.items : [];
+    return {
+      reply: items.length === 0
+        ? isFr ? 'Aucun produit à recommander pour le moment.' : 'Nothing needs reordering right now.'
+        : `${isFr ? 'À recommander' : 'Reorder list'} (${items.length}):\n${items.slice(0, 8).map((it) => `- ${it.name}: ${Number(it.stock_quantity ?? 0)} ${isFr ? 'en stock, suggéré' : 'in stock, suggest'} ${it.suggested_quantity}`).join('\n')}`,
+      suggestions: isFr ? ['Plan de réapprovisionnement', 'Préparer les bons de commande'] : ['Build replenishment plan', 'Auto-draft purchase orders'],
+    };
+  }
+
+  if (fast.kind === 'overview') {
+    const lower = String(fast.message || '').toLowerCase();
+    const period = /(month|mois)/.test(lower) ? 'month' : /(week|semaine)/.test(lower) ? 'week' : /(yesterday|hier)/.test(lower) ? 'yesterday' : 'today';
+    const { result: ov } = await session.executeOne('get_store_overview', { period });
+    if (!ov || ov.error) return null;
+    session.state.visuals.push({
+      kind: 'kpi_grid',
+      title: `${ctx.store.name} — ${ov.period}`,
+      items: [
+        { label: 'Revenue', value: `${Math.round(ov.revenue).toLocaleString()} ${ov.currency}` },
+        { label: 'Gross Profit', value: `${Math.round(ov.gross_profit).toLocaleString()} ${ov.currency}` },
+        { label: 'Expenses', value: `${Math.round(ov.expenses).toLocaleString()} ${ov.currency}` },
+        { label: 'Net Profit', value: `${Math.round(ov.net_profit).toLocaleString()} ${ov.currency}` },
+      ],
+    });
+    return {
+      reply: isFr
+        ? `${ov.period} — CA : ${Math.round(ov.revenue).toLocaleString()} ${ov.currency} (${ov.sales_count} ventes), bénéfice brut : ${Math.round(ov.gross_profit).toLocaleString()} ${ov.currency}, dépenses : ${Math.round(ov.expenses).toLocaleString()} ${ov.currency}, net : ${Math.round(ov.net_profit).toLocaleString()} ${ov.currency}.`
+        : `${ov.period} — Revenue: ${Math.round(ov.revenue).toLocaleString()} ${ov.currency} (${ov.sales_count} sales), gross profit: ${Math.round(ov.gross_profit).toLocaleString()} ${ov.currency}, expenses: ${Math.round(ov.expenses).toLocaleString()} ${ov.currency}, net: ${Math.round(ov.net_profit).toLocaleString()} ${ov.currency}.`,
+      suggestions: isFr ? ['Préparer la boutique pour demain', 'Rapport exécutif PDF'] : ['Prepare the business for tomorrow', 'Generate executive pack PDF'],
+    };
+  }
+
+  if (fast.kind === 'executive_pack') {
+    const { result } = await session.executeOne('generate_executive_pack', { period: 'month', format: 'html' });
+    if (!result?.artifact) return null;
+    return {
+      reply: isFr ? 'Votre Rapport Exécutif PDF est prêt à télécharger ou imprimer.' : 'Your Executive Business Review pack is ready to download or print below.',
+      suggestions: [],
+    };
+  }
+
+  if (fast.kind === 'pool_status') {
+    const st = aiPool.getPoolStatus();
+    return {
+      reply: `AI pool: Gemini ${st.gemini.healthyKeys}/${st.gemini.totalKeys}, Groq ${st.groq.healthyKeys}/${st.groq.totalKeys}, OpenRouter ${st.openrouter.totalKeys}, Cerebras ${st.cerebras.totalKeys}, Mistral ${st.mistral.totalKeys}, GitHub ${st.github.totalKeys}. Tokens used: ${st.stats.totalTokens.toLocaleString()} (fast ${st.stats.fastRouted}, reasoning ${st.stats.reasoningRouted}, zero-token ${st.stats.deterministicZeroToken}).`,
+      suggestions: [],
+    };
+  }
+
+  return null; // navigate & others fall back to the legacy deterministic engine
+}
+
+// =============================================================================
 // Main Agent Entry Point
 // =============================================================================
 
-async function runAgentTurn({ message, history = [], currentRoute = '/admin', language = 'en', attachment = null, storeId, userId, role }) {
+async function runAgentTurn({
+  message,
+  history = [],
+  currentRoute = '/admin',
+  language = 'en',
+  attachment = null,
+  storeId,
+  userId,
+  role,
+  threadId = 'default',
+  voiceMode = false,
+}) {
+  const startedAt = Date.now();
   const cleanMsg = String(message || '').trim().slice(0, 1500);
   if (!cleanMsg && !attachment) {
     return { error: 'Message is required', status: 400 };
@@ -2056,174 +2500,186 @@ async function runAgentTurn({ message, history = [], currentRoute = '/admin', la
     listStoreMemories(storeId),
   ]);
   const ctx = { storeId, userId, role, language, currentRoute, store, memories, attachment, ...storeKeys };
+  const isFr = language === 'fr';
 
-  const hasCloudKeys =
-    aiPool.geminiState.length > 0 ||
-    aiPool.groqState.length > 0 ||
-    aiPool.openrouterState.length > 0 ||
-    aiPool.cerebrasState.length > 0 ||
-    aiPool.mistralState.length > 0 ||
-    aiPool.githubState.length > 0 ||
-    storeKeys.extraGeminiKeys.length > 0 ||
-    storeKeys.extraGroqKeys.length > 0;
+  const workingCtx = getWorkingContext(storeId, userId, threadId);
+  const route = routeAgentRequest({ message: effectiveMsg, attachment, currentRoute, entityContext: workingCtx });
+  if (route.complexity === 'complex') workingCtx.activeGoal = effectiveMsg.slice(0, 160);
 
-  if (!hasCloudKeys) {
-    return runOfflineFallbackAgent(effectiveMsg, ctx);
+  const session = createExecutionSession(ctx, workingCtx);
+  const llmUsage = { calls: 0, promptTokens: 0, completionTokens: 0 };
+  const baselinePrompt = buildDynamicToolBlock(route.selectedPacks);
+  const baselineInfo = {
+    fullToolTokens: baselinePrompt.fullTokens,
+    savedTokensPerStep: baselinePrompt.savedTokensPerStep,
+    loadedPacks: route.selectedPacks,
+  };
+
+  const finalize = (payload, { provider, tier, deterministic = false, model = null, promptInfo = baselineInfo } = {}) => {
+    const reply = String(payload.reply || '').trim() || (isFr ? 'Terminé.' : 'Done.');
+    const spoken = payload.spoken_reply ? buildSpokenReply(payload.spoken_reply, language) : buildSpokenReply(reply, language);
+    return {
+      reply,
+      spoken_reply: spoken,
+      provider,
+      tier,
+      executed_tools: session.state.executedTools,
+      artifacts: session.state.artifacts,
+      citations: session.state.citations,
+      actions: session.state.actions,
+      visuals: session.state.visuals,
+      pending_confirmation: session.state.pendingConfirmation,
+      suggestions: Array.isArray(payload.suggestions) ? payload.suggestions.slice(0, 4).map(String) : [],
+      plan: session.state.plan,
+      voice_mode: Boolean(voiceMode),
+      metrics: buildMetrics({ startedAt, route, llmUsage, session, promptInfo, deterministic, provider, model }),
+    };
+  };
+
+  // 1. Zero-token deterministic fast paths (work with or without cloud keys)
+  if (route.deterministicFastPath) {
+    const fast = { ...route.deterministicFastPath, message: effectiveMsg };
+    const cloud = hasAnyCloudKeys(storeKeys);
+    // Executive playbooks always run deterministically; simple lookups do too (cloud tokens add no value)
+    if (EXECUTIVE_FAST_KINDS.has(fast.kind) || cloud) {
+      try {
+        const out = await runDeterministicFastPath(fast, ctx, session);
+        if (out) {
+          aiPool.recordDeterministicTurn({ cacheHits: session.state.cacheHits });
+          return finalize(out, { provider: 'MAGIDA Deterministic Engine (0 tokens)', tier: 0, deterministic: true });
+        }
+      } catch (err) {
+        console.warn('[agent] deterministic fast path failed, falling back:', err?.message || err);
+      }
+    }
   }
 
-  const systemPrompt = buildAgentSystemPrompt(ctx);
-  const safeHistory = (Array.isArray(history) ? history : [])
-    .slice(-8)
-    .map((m) => `${m.role === 'assistant' ? 'ASSISTANT' : 'USER'}: ${String(m.content || '').slice(0, 500)}`)
-    .join('\n');
+  // 2. No cloud providers configured: legacy deterministic local engine
+  if (!hasAnyCloudKeys(storeKeys)) {
+    const legacy = await runOfflineFallbackAgent(effectiveMsg, ctx);
+    aiPool.recordDeterministicTurn();
+    const merged = {
+      ...legacy,
+      spoken_reply: buildSpokenReply(legacy.reply, language),
+      plan: (legacy.executed_tools || []).map((t, i) => ({ step: i + 1, tool: t.tool, status: t.status, cached: false, parallel: false, duration_ms: 0, summary: t.summary })),
+      voice_mode: Boolean(voiceMode),
+      metrics: {
+        ...buildMetrics({ startedAt, route, llmUsage, session, promptInfo: baselineInfo, deterministic: true, provider: legacy.provider }),
+        tool_calls: (legacy.executed_tools || []).length,
+      },
+    };
+    return merged;
+  }
 
-  const transcript = [safeHistory ? `RECENT CONVERSATION:\n${safeHistory}` : '', `USER REQUEST:\n${effectiveMsg}`]
+  // 3. Autonomous ReAct loop with dynamic skills, model routing & parallel batches
+  const snapshot = route.complexity === 'complex' && !attachment
+    ? await buildBusinessContextSnapshot(storeId).catch(() => null)
+    : null;
+  let loadedPacks = [...route.selectedPacks];
+  let promptInfo = buildAgentSystemPrompt(ctx, { selectedPacks: loadedPacks, snapshot, workingCtx });
+
+  const compactHistory = compactConversationHistory(history);
+  const transcript = [compactHistory ? `CONVERSATION:\n${compactHistory}` : '', `USER REQUEST:\n${effectiveMsg}`]
     .filter(Boolean)
     .join('\n\n');
 
   const observations = [];
-  const executedTools = [];
-  const artifacts = [];
-  const citations = [];
-  const actions = [];
-  const visuals = [];
-  let pendingConfirmation = null;
   let lastProvider = 'Local Agent Engine';
   let lastTier = 7;
+  let lastModel = null;
+  let parseFailures = 0;
 
   for (let step = 0; step < MAX_AGENT_STEPS; step++) {
+    // Rebuild the prompt only when discover_skills loaded new packs
+    if (session.state.extraPacks.size > 0) {
+      const merged = Array.from(new Set([...loadedPacks, ...session.state.extraPacks]));
+      if (merged.length !== loadedPacks.length) {
+        loadedPacks = merged;
+        promptInfo = buildAgentSystemPrompt(ctx, { selectedPacks: loadedPacks, snapshot, workingCtx });
+      }
+    }
+
+    const remaining = MAX_AGENT_STEPS - step;
     const prompt = observations.length
-      ? `${transcript}\n\nTOOL OBSERVATIONS SO FAR:\n${observations.join('\n\n')}\n\nDecide the next single JSON step ("tool" or "final").`
+      ? `${transcript}\n\nTOOL OBSERVATIONS:\n${observations.join('\n')}\n\nNext JSON step (${remaining} left). Return "final" as soon as you have enough verified data.`
       : transcript;
 
     const llm = await aiPool.generateCompletion({
-      systemPrompt,
+      systemPrompt: promptInfo.text,
       prompt,
       temperature: 0.2,
-      maxTokens: 1200,
+      maxTokens: route.modelTier === 'fast' ? 700 : 1200,
       responseJson: true,
       enableModelCascade: true,
+      routingTier: route.modelTier === 'reasoning' ? 'reasoning' : route.modelTier === 'fast' ? 'fast' : 'balanced',
       extraGeminiKeys: storeKeys.extraGeminiKeys,
       extraGroqKeys: storeKeys.extraGroqKeys,
     });
 
     if (!llm.success || !llm.text) {
-      if (executedTools.length > 0) break;
-      return runOfflineFallbackAgent(effectiveMsg, ctx);
+      if (session.state.executedTools.length > 0) break;
+      const legacy = await runOfflineFallbackAgent(effectiveMsg, ctx);
+      return { ...legacy, spoken_reply: buildSpokenReply(legacy.reply, language), plan: session.state.plan, metrics: buildMetrics({ startedAt, route, llmUsage, session, promptInfo, deterministic: true, provider: legacy.provider }) };
     }
 
+    llmUsage.calls += 1;
+    llmUsage.promptTokens += Number(llm.usage?.promptTokens) || estimateTokens(promptInfo.text + prompt);
+    llmUsage.completionTokens += Number(llm.usage?.completionTokens) || estimateTokens(llm.text);
     lastProvider = llm.provider;
     lastTier = llm.tier;
+    lastModel = llm.model || null;
 
     let decision;
     try {
       decision = aiPool._parseJsonText(llm.text);
     } catch {
-      return {
-        reply: llm.text.trim(),
-        provider: lastProvider,
-        tier: lastTier,
-        executed_tools: executedTools,
-        artifacts,
-        citations,
-        actions,
-        visuals,
-        suggestions: [],
-      };
-    }
-
-    if (decision?.action === 'final' || (!decision?.tool && decision?.reply)) {
-      return {
-        reply: String(decision.reply || '').trim() || 'Done.',
-        provider: lastProvider,
-        tier: lastTier,
-        executed_tools: executedTools,
-        artifacts,
-        citations,
-        actions,
-        visuals,
-        pending_confirmation: pendingConfirmation,
-        suggestions: Array.isArray(decision.suggestions) ? decision.suggestions.slice(0, 4).map(String) : [],
-      };
-    }
-
-    if (decision?.action === 'tool' && decision.tool) {
-      const toolName = String(decision.tool).trim();
-      let toolResult;
-      try {
-        toolResult = await executeTool(toolName, decision.args || {}, ctx, { confirmed: false });
-      } catch (err) {
-        toolResult = { error: err?.message || 'Tool execution failed' };
+      parseFailures += 1;
+      if (parseFailures >= 2 || session.state.executedTools.length === 0) {
+        return finalize({ reply: llm.text.trim() }, { provider: lastProvider, tier: lastTier, model: lastModel, promptInfo });
       }
-
-      if (toolResult?.needs_confirmation) {
-        const confirmToken = signConfirmToken({
-          storeId,
-          userId,
-          role,
-          tool: toolResult.tool,
-          args: toolResult.args,
-          summary: toolResult.summary,
-        });
-        pendingConfirmation = {
-          token: confirmToken,
-          tool: toolResult.tool,
-          summary: toolResult.summary,
-          preview: toolResult.preview,
-        };
-        executedTools.push({ tool: toolName, status: 'awaiting_confirmation', summary: toolResult.summary });
-        observations.push(`TOOL ${toolName} RESULT (NEEDS CONFIRMATION): ${JSON.stringify({ summary: toolResult.summary, preview: toolResult.preview })}`);
-      } else {
-        executedTools.push({
-          tool: toolName,
-          status: toolResult?.error ? 'error' : 'ok',
-          summary: toolResult?.status || (toolResult?.error ? toolResult.error : 'done'),
-        });
-        if (toolResult?.visual) {
-          visuals.push(toolResult.visual);
-        }
-        if (Array.isArray(toolResult?.results)) {
-          for (const r of toolResult.results) {
-            if (r?.url && !citations.some((c) => c.url === r.url)) citations.push(r);
-          }
-        }
-        if (toolResult?.navigate && VALID_NAV_ROUTES.has(toolResult.navigate)) {
-          if (!actions.some((a) => a.to === toolResult.navigate)) {
-            actions.push({ kind: 'navigate', to: toolResult.navigate, label: toolResult.label || toolResult.navigate });
-          }
-        }
-        if (toolResult?.artifact) {
-          artifacts.push(toolResult.artifact);
-          const { artifact: _omit, ...rest } = toolResult;
-          observations.push(
-            `TOOL ${toolName} RESULT: Generated document "${toolResult.artifact.title}" (${toolResult.artifact.filename}). Ready for download/print. Meta: ${JSON.stringify(rest).slice(0, 1200)}`
-          );
-        } else {
-          observations.push(`TOOL ${toolName} RESULT: ${JSON.stringify(toolResult).slice(0, 3800)}`);
-        }
-      }
+      observations.push('SYSTEM: Your last output was not valid JSON. Respond with strict JSON only.');
       continue;
     }
 
-    break;
+    if (decision?.action === 'final' || (!decision?.tool && !Array.isArray(decision?.calls) && decision?.reply)) {
+      return finalize(
+        { reply: decision.reply, spoken_reply: decision.spoken_reply, suggestions: decision.suggestions },
+        { provider: lastProvider, tier: lastTier, model: lastModel, promptInfo }
+      );
+    }
+
+    let calls = [];
+    if (decision?.action === 'tools' && Array.isArray(decision.calls)) {
+      calls = decision.calls;
+    } else if (decision?.tool) {
+      calls = [{ tool: decision.tool, args: decision.args || {} }];
+    }
+    if (calls.length === 0) break;
+
+    const outputs = await session.executeBatch(calls);
+    for (const out of outputs) observations.push(observationFor(out.tool, out.result, out.cached));
+
+    if (session.state.pendingConfirmation) {
+      // Consequential action staged: stop spending tokens, let the user approve.
+      observations.push('SYSTEM: An action is awaiting user approval. Return "final" now.');
+    }
   }
 
-  return {
-    reply: pendingConfirmation
-      ? `Action ready for approval: ${pendingConfirmation.summary}. Click Approve & Run below to execute it.`
-      : artifacts.length > 0
-        ? `Generated ${artifacts.map((a) => a.title).join(', ')}. Download or print below.`
-        : 'Done. Check the executed actions below.',
-    provider: lastProvider,
-    tier: lastTier,
-    executed_tools: executedTools,
-    artifacts,
-    citations,
-    actions,
-    visuals,
-    pending_confirmation: pendingConfirmation,
-    suggestions: [],
-  };
+  const pc = session.state.pendingConfirmation;
+  return finalize(
+    {
+      reply: pc
+        ? isFr
+          ? `Action prête pour approbation : ${pc.summary}. Cliquez sur Approuver et exécuter ci-dessous.`
+          : `Action ready for approval: ${pc.summary}. Click Approve & Run below to execute it.`
+        : session.state.artifacts.length > 0
+          ? `Generated ${session.state.artifacts.map((a) => a.title).join(', ')}. Download or print below.`
+          : isFr
+            ? 'Terminé. Consultez les actions exécutées ci-dessous.'
+            : 'Done. Check the executed actions below.',
+    },
+    { provider: lastProvider, tier: lastTier, model: lastModel, promptInfo }
+  );
 }
 
 async function confirmAgentAction({ token, storeId, userId, role, language = 'en' }) {
@@ -2253,6 +2709,7 @@ async function confirmAgentAction({ token, storeId, userId, role, language = 'en
   const [store, storeKeys] = await Promise.all([getStoreProfile(storeId), getStoreAiKeys(storeId)]);
   const ctx = { storeId, userId, role, language, store, ...storeKeys };
   const result = await executeTool(payload.tool, payload.args, ctx, { confirmed: true });
+  if (!result?.error) invalidateStoreBrainCache(storeId);
   return {
     ok: !result?.error,
     tool: payload.tool,

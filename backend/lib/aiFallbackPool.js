@@ -233,7 +233,103 @@ class AIFallbackPool {
       keyRotations: 0,
       modelFallbacks: 0,
       webSearchGroundings: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      fastRouted: 0,
+      reasoningRouted: 0,
+      balancedRouted: 0,
+      deterministicZeroToken: 0,
+      toolCacheHits: 0,
+      totalLatencyMs: 0,
+      avgLatencyMs: 0,
     };
+  }
+
+  _rankModelsForTier(models, routingTier = 'balanced') {
+    if (!Array.isArray(models) || models.length <= 1 || !routingTier || routingTier === 'balanced') {
+      return models;
+    }
+    const isFastModel = (m) =>
+      /(flash-lite|2\.0-flash|(?:^|[-_./])lite(?:$|[-_./])|(?:^|[-_./])8b(?:$|[-_./])|nemo|(?:^|[-_./])mini(?:$|[-_./])|scout|gemma)/i.test(
+        String(m || '')
+      );
+    const isReasoningModel = (m) =>
+      /(hydrogen|2\.5-flash(?!-lite)|(?:^|[-_./])70b(?:$|[-_./])|(?:^|[-_./])32b(?:$|[-_./])|mistral-small|(?:^|[-_./])pro(?:$|[-_./])|sonnet|opus)/i.test(
+        String(m || '')
+      );
+    const copy = [...models];
+    if (routingTier === 'fast') {
+      copy.sort((a, b) => (isFastModel(b) ? 1 : 0) - (isFastModel(a) ? 1 : 0));
+    } else if (routingTier === 'reasoning') {
+      copy.sort((a, b) => (isReasoningModel(b) ? 1 : 0) - (isReasoningModel(a) ? 1 : 0));
+    }
+    return copy;
+  }
+
+  reloadFromEnv() {
+    const fresh = new AIFallbackPool();
+    this.geminiKeys = fresh.geminiKeys;
+    this.groqKeys = fresh.groqKeys;
+    this.openrouterKeys = fresh.openrouterKeys;
+    this.cerebrasKeys = fresh.cerebrasKeys;
+    this.mistralKeys = fresh.mistralKeys;
+    this.githubKeys = fresh.githubKeys;
+    this.geminiModel = fresh.geminiModel;
+    this.geminiVisionModel = fresh.geminiVisionModel;
+    this.geminiModels = fresh.geminiModels;
+    this.geminiVisionModels = fresh.geminiVisionModels;
+    this.groqModel = fresh.groqModel;
+    this.groqVisionModel = fresh.groqVisionModel;
+    this.groqModels = fresh.groqModels;
+    this.groqVisionModels = fresh.groqVisionModels;
+    this.openrouterModels = fresh.openrouterModels;
+    this.openrouterVisionModels = fresh.openrouterVisionModels;
+    this.cerebrasModels = fresh.cerebrasModels;
+    this.mistralModels = fresh.mistralModels;
+    this.mistralVisionModels = fresh.mistralVisionModels;
+    this.githubModels = fresh.githubModels;
+    this.githubVisionModels = fresh.githubVisionModels;
+    this.geminiState = fresh.geminiState;
+    this.groqState = fresh.groqState;
+    this.openrouterState = fresh.openrouterState;
+    this.cerebrasState = fresh.cerebrasState;
+    this.mistralState = fresh.mistralState;
+    this.githubState = fresh.githubState;
+    this.modelCooldowns.clear();
+  }
+
+  _recordTelemetry({ usage = null, latencyMs = 0, routingTier = 'balanced', promptChars = 0, outputChars = 0 }) {
+    const promptTokens = Number(usage?.promptTokens) || Math.max(1, Math.ceil(promptChars / 4));
+    const completionTokens = Number(usage?.completionTokens) || Math.max(1, Math.ceil(outputChars / 4));
+    const totalTokens = Number(usage?.totalTokens) || (promptTokens + completionTokens);
+    this.stats.promptTokens += promptTokens;
+    this.stats.completionTokens += completionTokens;
+    this.stats.totalTokens += totalTokens;
+    this.stats.totalLatencyMs += Math.max(0, Number(latencyMs) || 0);
+    const completed = Math.max(
+      1,
+      this.stats.geminiSuccess +
+        this.stats.groqSuccess +
+        this.stats.openrouterSuccess +
+        this.stats.cerebrasSuccess +
+        this.stats.mistralSuccess +
+        this.stats.githubSuccess
+    );
+    this.stats.avgLatencyMs = Math.round(this.stats.totalLatencyMs / completed);
+    if (routingTier === 'fast') this.stats.fastRouted += 1;
+    else if (routingTier === 'reasoning') this.stats.reasoningRouted += 1;
+    else this.stats.balancedRouted += 1;
+    return { promptTokens, completionTokens, totalTokens, latencyMs };
+  }
+
+  recordDeterministicTurn({ cacheHits = 0 } = {}) {
+    this.stats.deterministicZeroToken += 1;
+    if (cacheHits > 0) this.stats.toolCacheHits += cacheHits;
+  }
+
+  recordToolCacheHits(count = 1) {
+    if (count > 0) this.stats.toolCacheHits += count;
   }
 
   _modelSlotKey(provider, keyState, model) {
@@ -366,6 +462,16 @@ class AIFallbackPool {
       .join('')
       .trim();
 
+    if (data?.usageMetadata) {
+      this._lastCallUsage = {
+        promptTokens: Number(data.usageMetadata.promptTokenCount) || 0,
+        completionTokens: Number(data.usageMetadata.candidatesTokenCount) || 0,
+        totalTokens: Number(data.usageMetadata.totalTokenCount) || 0,
+      };
+    } else {
+      this._lastCallUsage = null;
+    }
+
     if (googleSearch) {
       const chunks = candidate?.groundingMetadata?.groundingChunks || [];
       const sources = chunks
@@ -420,6 +526,15 @@ class AIFallbackPool {
     }
 
     const text = data?.choices?.[0]?.message?.content || '';
+    if (data?.usage) {
+      this._lastCallUsage = {
+        promptTokens: Number(data.usage.prompt_tokens) || 0,
+        completionTokens: Number(data.usage.completion_tokens) || 0,
+        totalTokens: Number(data.usage.total_tokens) || 0,
+      };
+    } else {
+      this._lastCallUsage = null;
+    }
     return text.trim();
   }
 
@@ -475,11 +590,21 @@ class AIFallbackPool {
     this.stats.totalRequests += 1;
     const errors = [];
     const enableModelCascade = Boolean(options?.enableModelCascade);
+    const routingTier = options?.routingTier === 'fast' || options?.routingTier === 'reasoning' ? options.routingTier : 'balanced';
+    const promptChars = String(options?.systemPrompt || '').length + String(options?.prompt || '').length;
 
     const storeGemini = this._buildExtraStates(options?.extraGeminiKeys, 'gemini', 8);
     const storeGroq = this._buildExtraStates(options?.extraGroqKeys, 'groq', 7);
-    const geminiModelsToTry = enableModelCascade ? this.geminiModels : [this.geminiModel];
-    const groqModelsToTry = enableModelCascade ? this.groqModels : [this.groqModel];
+    const geminiModelsToTry = enableModelCascade
+      ? this._rankModelsForTier(this.geminiModels, routingTier)
+      : [this.geminiModel];
+    const groqModelsToTry = enableModelCascade
+      ? this._rankModelsForTier(this.groqModels, routingTier)
+      : [this.groqModel];
+    const openrouterModelsToTry = this._rankModelsForTier(this.openrouterModels, routingTier);
+    const cerebrasModelsToTry = this._rankModelsForTier(this.cerebrasModels, routingTier);
+    const mistralModelsToTry = this._rankModelsForTier(this.mistralModels, routingTier);
+    const githubModelsToTry = this._rankModelsForTier(this.githubModels, routingTier);
 
     // --- Tier 1: Google Gemini Pool (keys × models) ---
     for (const model of geminiModelsToTry) {
@@ -490,13 +615,27 @@ class AIFallbackPool {
       if (candidates.length === 0) break;
       for (const keyState of candidates) {
         try {
+          const startedAt = Date.now();
+          this._lastCallUsage = null;
           const result = await this._callGemini(keyState, { ...options, model });
+          const latencyMs = Date.now() - startedAt;
           if (!keyState.ephemeral) this._recordSuccess(keyState, model);
           this.stats.geminiSuccess += 1;
+          const usage = this._recordTelemetry({
+            usage: this._lastCallUsage,
+            latencyMs,
+            routingTier,
+            promptChars,
+            outputChars: String(result || '').length,
+          });
           return {
             success: true,
             text: result,
             provider: `Gemini (${model}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
+            model,
+            routingTier,
+            usage,
+            latencyMs,
             tier: 1,
           };
         } catch (err) {
@@ -519,13 +658,27 @@ class AIFallbackPool {
       if (candidates.length === 0) break;
       for (const keyState of candidates) {
         try {
+          const startedAt = Date.now();
+          this._lastCallUsage = null;
           const result = await this._callGroq(keyState, { ...options, model });
+          const latencyMs = Date.now() - startedAt;
           if (!keyState.ephemeral) this._recordSuccess(keyState, model);
           this.stats.groqSuccess += 1;
+          const usage = this._recordTelemetry({
+            usage: this._lastCallUsage,
+            latencyMs,
+            routingTier,
+            promptChars,
+            outputChars: String(result || '').length,
+          });
           return {
             success: true,
             text: result,
             provider: `Groq (${model}) [${keyState.ephemeral ? 'Store Key' : `Key #${keyState.index}`}]`,
+            model,
+            routingTier,
+            usage,
+            latencyMs,
             tier: 2,
           };
         } catch (err) {
@@ -537,16 +690,30 @@ class AIFallbackPool {
 
     // --- Tier 3: OpenRouter Free Models (optional) ---
     if (this.openrouterState.length > 0) {
-      for (const model of this.openrouterModels) {
+      for (const model of openrouterModelsToTry) {
         for (const keyState of this._sortCandidates(this.openrouterState, 'openrouter', model)) {
           try {
+            const startedAt = Date.now();
+            this._lastCallUsage = null;
             const result = await this._callOpenRouter(keyState, { ...options, model });
+            const latencyMs = Date.now() - startedAt;
             this._recordSuccess(keyState, model);
             this.stats.openrouterSuccess += 1;
+            const usage = this._recordTelemetry({
+              usage: this._lastCallUsage,
+              latencyMs,
+              routingTier,
+              promptChars,
+              outputChars: String(result || '').length,
+            });
             return {
               success: true,
               text: result,
               provider: `OpenRouter (${model}) [Key #${keyState.index}]`,
+              model,
+              routingTier,
+              usage,
+              latencyMs,
               tier: 3,
             };
           } catch (err) {
@@ -559,16 +726,30 @@ class AIFallbackPool {
 
     // --- Tier 4: Cerebras Free Models (optional) ---
     if (this.cerebrasState.length > 0) {
-      for (const model of this.cerebrasModels) {
+      for (const model of cerebrasModelsToTry) {
         for (const keyState of this._sortCandidates(this.cerebrasState, 'cerebras', model)) {
           try {
+            const startedAt = Date.now();
+            this._lastCallUsage = null;
             const result = await this._callCerebras(keyState, { ...options, model });
+            const latencyMs = Date.now() - startedAt;
             this._recordSuccess(keyState, model);
             this.stats.cerebrasSuccess += 1;
+            const usage = this._recordTelemetry({
+              usage: this._lastCallUsage,
+              latencyMs,
+              routingTier,
+              promptChars,
+              outputChars: String(result || '').length,
+            });
             return {
               success: true,
               text: result,
               provider: `Cerebras (${model}) [Key #${keyState.index}]`,
+              model,
+              routingTier,
+              usage,
+              latencyMs,
               tier: 4,
             };
           } catch (err) {
@@ -581,16 +762,30 @@ class AIFallbackPool {
 
     // --- Tier 5: Mistral Free Tier (optional) ---
     if (this.mistralState.length > 0) {
-      for (const model of this.mistralModels) {
+      for (const model of mistralModelsToTry) {
         for (const keyState of this._sortCandidates(this.mistralState, 'mistral', model)) {
           try {
+            const startedAt = Date.now();
+            this._lastCallUsage = null;
             const result = await this._callMistral(keyState, { ...options, model });
+            const latencyMs = Date.now() - startedAt;
             this._recordSuccess(keyState, model);
             this.stats.mistralSuccess += 1;
+            const usage = this._recordTelemetry({
+              usage: this._lastCallUsage,
+              latencyMs,
+              routingTier,
+              promptChars,
+              outputChars: String(result || '').length,
+            });
             return {
               success: true,
               text: result,
               provider: `Mistral (${model}) [Key #${keyState.index}]`,
+              model,
+              routingTier,
+              usage,
+              latencyMs,
               tier: 5,
             };
           } catch (err) {
@@ -603,16 +798,30 @@ class AIFallbackPool {
 
     // --- Tier 6: GitHub Models Free Tier (optional) ---
     if (this.githubState.length > 0) {
-      for (const model of this.githubModels) {
+      for (const model of githubModelsToTry) {
         for (const keyState of this._sortCandidates(this.githubState, 'github', model)) {
           try {
+            const startedAt = Date.now();
+            this._lastCallUsage = null;
             const result = await this._callGitHubModels(keyState, { ...options, model });
+            const latencyMs = Date.now() - startedAt;
             this._recordSuccess(keyState, model);
             this.stats.githubSuccess += 1;
+            const usage = this._recordTelemetry({
+              usage: this._lastCallUsage,
+              latencyMs,
+              routingTier,
+              promptChars,
+              outputChars: String(result || '').length,
+            });
             return {
               success: true,
               text: result,
               provider: `GitHub Models (${model}) [Key #${keyState.index}]`,
+              model,
+              routingTier,
+              usage,
+              latencyMs,
               tier: 6,
             };
           } catch (err) {

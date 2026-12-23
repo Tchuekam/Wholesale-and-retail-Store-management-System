@@ -42,6 +42,15 @@ const ACTION_LABEL: Record<string, TranslationKey> = {
   review_customers: 'insights.actionReviewCustomers',
 };
 
+const AGENT_PROMPT_BY_TYPE: Record<string, TranslationKey> = {
+  stockout_risk: 'agent.qReplenishPlan',
+  dead_stock: 'agent.qDailyPrep',
+  sales_down: 'agent.qProfitLeaks',
+  below_floor: 'agent.qAnomalies',
+  inactive_customers: 'agent.qCollectDebt',
+  margin_drop: 'agent.qOptimizePrice',
+};
+
 function weekdayName(dow: number): string {
   const d = new Date(Date.UTC(2023, 0, 1 + dow));
   return new Intl.DateTimeFormat(getLocale(), { weekday: 'long', timeZone: 'UTC' }).format(d);
@@ -134,15 +143,26 @@ export function MagidaBrain() {
                 </p>
               </div>
 
-              {it.action && actionKey && (
-                <Link
-                  to={it.action.to}
-                  className="pill-action text-[11px] !py-1.5 !px-3 shrink-0 self-end sm:self-auto"
-                >
-                  <span>{t(actionKey)}</span>
-                  <ChevronRight size={12} />
-                </Link>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-auto">
+                {AGENT_PROMPT_BY_TYPE[it.type] && (
+                  <Link
+                    to={`/admin/copilot?prompt=${encodeURIComponent(t(AGENT_PROMPT_BY_TYPE[it.type]))}`}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/70 text-[11px] font-semibold transition"
+                  >
+                    <Sparkles size={11} />
+                    <span>{t('insights.askAgent')}</span>
+                  </Link>
+                )}
+                {it.action && actionKey && (
+                  <Link
+                    to={it.action.to}
+                    className="pill-action text-[11px] !py-1.5 !px-3"
+                  >
+                    <span>{t(actionKey)}</span>
+                    <ChevronRight size={12} />
+                  </Link>
+                )}
+              </div>
             </div>
           );
         })}
