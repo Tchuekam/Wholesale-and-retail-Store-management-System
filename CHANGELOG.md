@@ -4,7 +4,21 @@ All notable changes to the MAGIDA Supermarket Management System and Point of Sal
 
 ---
 
-## [1.6.0] - 2026-12-15
+## [Unreleased]
+
+### Live sync between the web app and the Android app
+
+#### Added
+- **Live change feed (`GET /api/live/events`)**: every successful write publishes the topics it touched to all open devices of the store over Server-Sent Events. One middleware covers every route, so no endpoint can forget to announce a change. Events carry topics, never data.
+- **Instant sync on every device** (`frontend/src/lib/liveSync.ts`): a change triggers an immediate sync cycle (till catalog in Dexie updates by itself) and a quiet refresh of matching admin screens through `useLiveRefresh`. Local edits queued while online are pushed within about a second instead of at the next 30-second tick.
+- Green live dot beside **Synced** in the sync pill when the stream is open.
+- `backend/test-live-sync.mjs`: end-to-end check with two devices on the feed.
+
+#### Changed
+- Admin screens refresh without the loading skeleton when the change came from another device.
+- The compression middleware skips the live stream so events are not held back.
+
+ - 2026-12-15
 
 ### 🚀 Business Predictions, Visual Counter Camera Rubric & Public Distribution Launch
 

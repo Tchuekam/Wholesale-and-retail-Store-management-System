@@ -7,6 +7,7 @@ import { ToastProvider } from './components/ui/Toast';
 import { ConfirmProvider } from './components/ui/ConfirmDialog';
 import { I18nProvider, useI18n, localeTag } from './lib/i18n';
 import { startAutoSync, stopAutoSync } from './lib/sync';
+import { startLiveSync, stopLiveSync } from './lib/liveSync';
 import { startConnectionMonitoring } from './lib/connectionState';
 import { setCurrency, setLocale } from './lib/format';
 import { initTelemetry, track } from './lib/telemetry';
@@ -169,6 +170,14 @@ function SessionEffects() {
     startAutoSync();
     return () => stopAutoSync();
   }, [userId]);
+
+  // Live feed from the hub: other devices' changes show here within a second.
+  // Reopened per user and store, since the stream is bound to the token's store.
+  useEffect(() => {
+    if (userId == null) return;
+    startLiveSync();
+    return () => stopLiveSync();
+  }, [userId, storeId]);
 
   return null;
 }

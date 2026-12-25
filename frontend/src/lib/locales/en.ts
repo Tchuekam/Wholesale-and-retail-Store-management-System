@@ -185,6 +185,8 @@ export const en = {
   'sync.pendingHint': 'Sales waiting to reach the server. Tap to try now.',
   'sync.lastSynced': 'Last synced {time}',
   'sync.upToDate': 'Up to date',
+  'sync.live': 'Live',
+  'sync.liveHint': 'Live: changes from your other devices appear here instantly.',
 
   // --- App updates (Android only; the web app updates itself) ---
   'update.available': 'MAGIDA {version} is available',

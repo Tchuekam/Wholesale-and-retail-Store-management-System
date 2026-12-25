@@ -25,6 +25,7 @@ import { ImageUploader } from '../../components/ImageUploader';
 import { ProductCsvModal } from '../../components/ProductCsvModal';
 import { ProductDigitalizer } from '../../components/ProductDigitalizer';
 import { useT, type Translate } from '../../lib/i18n';
+import { useLiveRefresh } from '../../lib/liveSync';
 
 export interface ProductRow {
   id: number;
@@ -69,8 +70,8 @@ export default function Products() {
   const [csvOpen, setCsvOpen] = useState(false);
   const [digitizerOpen, setDigitizerOpen] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (opts?: { quiet?: boolean }) => {
+    if (opts?.quiet !== true) setLoading(true);
     setError(null);
     try {
       const [p, c] = await Promise.all([
@@ -120,6 +121,8 @@ export default function Products() {
   useEffect(() => {
     load();
   }, [load]);
+
+  useLiveRefresh(['catalog', 'inventory'], () => load({ quiet: true }));
 
   const deferredSearch = useDeferredValue(search);
 
@@ -254,7 +257,7 @@ export default function Products() {
         <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
           <WifiOff size={14} className="shrink-0 text-amber-600" />
           <span className="flex-1">{t('products.offlineNotice')}</span>
-          <button onClick={load} className="shrink-0 font-bold underline">
+          <button onClick={() => load()} className="shrink-0 font-bold underline">
             {t('common.retry')}
           </button>
         </div>
@@ -324,7 +327,7 @@ export default function Products() {
         <div className="card p-8 text-center" role="alert">
           <div className="font-semibold mb-1">{t('products.loadFailed')}</div>
           <p className="text-sm text-ink/50 mb-4">{error}</p>
-          <button onClick={load} className="btn-primary mx-auto">
+          <button onClick={() => load()} className="btn-primary mx-auto">
             {t('common.retry')}
           </button>
         </div>

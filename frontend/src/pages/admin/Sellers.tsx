@@ -13,6 +13,7 @@ import type { ReceiptData } from '../../lib/receipt';
 import { useT, type Translate } from '../../lib/i18n';
 import { pinRejectionKey, validatePin } from '../../lib/adminPin';
 import { visibleEmail } from '../../lib/people';
+import { useLiveRefresh } from '../../lib/liveSync';
 
 interface Staff {
   id: number;
@@ -121,6 +122,8 @@ export default function Sellers() {
     }, 20000);
     return () => clearInterval(timer);
   }, [load]);
+
+  useLiveRefresh(['staff', 'sales', 'devices'], () => load(true));
 
   async function toggleActive(s: Staff) {
     if (s.active) {

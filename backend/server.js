@@ -11,6 +11,8 @@ const { runMigrations } = require('./lib/migrate');
 const { startHubDiscovery, stopHubDiscovery, getHubInfo, getLocalIPv4Addresses } = require('./lib/discovery');
 const { assertProductionSecrets } = require('./middleware/auth');
 const { resolveTrustProxy } = require('./lib/trustProxy');
+const { publishWritesMiddleware, openStream, closeAllStreams } = require('./lib/liveEvents');
+const { requireAuth } = require('./middleware/auth');
 
 const authRoutes = require('./routes/auth');
 const productRoutes = require('./routes/products');
@@ -44,8 +46,14 @@ app.set('trust proxy', resolveTrustProxy());
 
 // Compress text responses: the app bundle on a phone's first visit, and API
 // JSON such as the catalog sync, which grows with the product list. Nothing
-// here streams, and already-compressed downloads (APKs, images) are skipped.
-app.use(compression());
+// here streams except the live change feed, which must reach the device the
+// moment it is written and is skipped; already-compressed downloads (APKs,
+// images) are skipped too.
+app.use(
+  compression({
+    filter: (req, res) => (req.path === '/api/live/events' ? false : compression.filter(req, res)),
+  })
+);
 
 // Standard HTTP security headers (compatible with LAN POS, PWA, and Capacitor WebViews)
 app.use((req, res, next) => {
@@ -206,6 +214,15 @@ app.get('/api/discovery/info', async (req, res) => {
   res.json(info);
 });
 
+// Live change feed. Every successful write publishes the topics it touched to
+// the store's open devices, which then refresh at once (see lib/liveEvents.js).
+app.use(publishWritesMiddleware);
+app.get(
+  '/api/live/events',
+  (req, res, next) => Promise.resolve(requireAuth(req, res, next)).catch(next),
+  openStream
+);
+
 app.use('/api/setup', setupRoutes);
 app.use('/api/devices', deviceRoutes);
 app.use('/api/backup', backupRoutes);
@@ -365,6 +382,7 @@ async function startServer() {
     isShuttingDown = true;
     console.log(`[server] Received ${signal}, shutting down gracefully...`);
     stopHubDiscovery();
+    closeAllStreams();
     httpServer.close(() => {
       pool.end().catch(() => {}).finally(() => process.exit(0));
     });

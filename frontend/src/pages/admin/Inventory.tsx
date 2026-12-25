@@ -18,6 +18,7 @@ import { useToast } from '../../components/ui/Toast';
 import { Skeleton, SkeletonStats, SkeletonList } from '../../components/ui/Skeleton';
 import type { ProductRow } from './Products';
 import { useT, type TranslationKey } from '../../lib/i18n';
+import { useLiveRefresh } from '../../lib/liveSync';
 
 interface Movement {
   id: number;
@@ -80,8 +81,8 @@ export default function Inventory() {
   const [adjusting, setAdjusting] = useState<ProductRow | null>(null);
   const [picking, setPicking] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (opts?: { quiet?: boolean }) => {
+    if (opts?.quiet !== true) setLoading(true);
     setError(null);
     try {
       const [s, p] = await Promise.all([
@@ -182,6 +183,11 @@ export default function Inventory() {
     if (tab === 'history') loadHistory();
   }, [tab, loadHistory]);
 
+  useLiveRefresh(['catalog', 'inventory', 'sales', 'purchasing'], () => {
+    load({ quiet: true });
+    if (tab === 'history') loadHistory();
+  });
+
   if (loading) {
     return (
       <div className="space-y-4 max-w-5xl">
@@ -197,7 +203,7 @@ export default function Inventory() {
       <div className="card p-8 text-center max-w-md mx-auto mt-6" role="alert">
         <div className="font-semibold mb-1">{t('inv.loadFailed')}</div>
         <p className="text-sm text-ink/50 mb-4">{error}</p>
-        <button onClick={load} className="btn-primary mx-auto">
+        <button onClick={() => load()} className="btn-primary mx-auto">
           {t('common.retry')}
         </button>
       </div>
@@ -234,7 +240,7 @@ export default function Inventory() {
         <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
           <AlertTriangle size={14} className="shrink-0 text-amber-600" />
           <span className="flex-1">{t('inv.offlineNotice')}</span>
-          <button onClick={load} className="shrink-0 font-bold underline">
+          <button onClick={() => load()} className="shrink-0 font-bold underline">
             {t('common.retry')}
           </button>
         </div>

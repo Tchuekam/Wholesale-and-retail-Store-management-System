@@ -37,6 +37,7 @@ import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { useToast } from '../../components/ui/Toast';
 import { useT, type Translate, type TranslationKey } from '../../lib/i18n';
 import { ReceiptScanner } from '../../components/ReceiptScanner';
+import { useLiveRefresh } from '../../lib/liveSync';
 
 interface DueRow {
   id: number;
@@ -172,9 +173,9 @@ export default function Dues() {
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  const loadDues = useCallback(async () => {
+  const loadDues = useCallback(async (opts?: { quiet?: boolean }) => {
     const seq = ++requestSeq.current;
-    setLoading(true);
+    if (opts?.quiet !== true) setLoading(true);
     setLoadError(null);
     try {
       const qs = new URLSearchParams();
@@ -236,6 +237,8 @@ export default function Dues() {
   useEffect(() => {
     loadReceipts();
   }, [loadReceipts]);
+
+  useLiveRefresh(['dues', 'sales', 'customers'], () => loadDues({ quiet: true }));
 
   const refreshAll = () => {
     loadDues();

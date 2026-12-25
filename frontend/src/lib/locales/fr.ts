@@ -199,6 +199,8 @@ export const fr: Record<keyof typeof en, string> = {
   'sync.pendingHint': 'Ventes en attente d’envoi au serveur. Touchez pour réessayer maintenant.',
   'sync.lastSynced': 'Dernière synchronisation {time}',
   'sync.upToDate': 'À jour',
+  'sync.live': 'En direct',
+  'sync.liveHint': 'En direct : les changements de vos autres appareils s’affichent ici instantanément.',
 
   // --- POS ---
   'pos.searchPlaceholder': 'Scanner un code-barres ou rechercher…',

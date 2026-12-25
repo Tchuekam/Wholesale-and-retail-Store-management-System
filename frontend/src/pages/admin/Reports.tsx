@@ -9,6 +9,7 @@ import { BusinessPredictions } from '../../components/BusinessPredictions';
 import { ZReportExpenses } from '../../components/ZReportExpenses';
 import { downloadCsv } from '../../lib/offlinePredictions';
 import { useT } from '../../lib/i18n';
+import { useLiveRefresh } from '../../lib/liveSync';
 
 type Group = 'day' | 'week' | 'month';
 
@@ -67,8 +68,8 @@ export default function Reports() {
     { key: 'payment', label: t('reports.tabPayments') },
   ] as const;
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (opts?: { quiet?: boolean }) => {
+    if (opts?.quiet !== true) setLoading(true);
     setError(null);
     try {
       const query = `from=${from}&to=${to}`;
@@ -98,6 +99,8 @@ export default function Reports() {
   useEffect(() => {
     load();
   }, [load]);
+
+  useLiveRefresh(['sales', 'expenses', 'catalog'], () => load({ quiet: true }));
 
   function applyPreset(key: string) {
     const p = presets.find((x) => x.key === key);
@@ -177,7 +180,7 @@ export default function Reports() {
             <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
               <WifiOff size={14} className="shrink-0 text-amber-600" />
               <span className="flex-1">{t('dash.offlineNotice')}</span>
-              <button onClick={load} className="shrink-0 font-bold underline">
+              <button onClick={() => load()} className="shrink-0 font-bold underline">
                 {t('common.retry')}
               </button>
             </div>
@@ -263,7 +266,7 @@ export default function Reports() {
         <div className="card p-8 text-center">
           <div className="font-semibold mb-1">Could not load reports</div>
           <p className="text-sm text-ink/50 mb-4">{error}</p>
-          <button onClick={load} className="btn-primary mx-auto">
+          <button onClick={() => load()} className="btn-primary mx-auto">
             Retry
           </button>
         </div>

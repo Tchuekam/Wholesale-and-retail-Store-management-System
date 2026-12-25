@@ -135,6 +135,21 @@ function isCredentialCheckFailure(path: string, errorMessage?: string): boolean 
   return false;
 }
 
+/**
+ * The identity headers every request carries. Exported for the live change
+ * feed (lib/liveSync.ts), which streams with fetch and so builds its own.
+ */
+export function buildIdentityHeaders(): Record<string, string> {
+  const token = getToken();
+  const deviceId = getHeaderDeviceId();
+  const installId = getInstallId();
+  return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(deviceId ? { 'x-device-id': deviceId } : {}),
+    ...(installId ? { 'x-install-id': installId } : {}),
+  };
+}
+
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { timeout = DEFAULT_TIMEOUT, noRetry, ...init } = options;
   const token = getToken();

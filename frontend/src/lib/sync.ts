@@ -1242,6 +1242,11 @@ export function runSync(opts?: { force?: boolean }): Promise<void> {
   return activeSyncPromise;
 }
 
+/** True while a sync cycle is running (live sync uses it to avoid missing a change). */
+export function isSyncInFlight(): boolean {
+  return activeSyncPromise !== null;
+}
+
 let intervalHandle: ReturnType<typeof setInterval> | null = null;
 let started = false;
 

@@ -18,6 +18,7 @@ import { PageHeader, EmptyState } from '../../components/ui/Surface';
 import { SkeletonList } from '../../components/ui/Skeleton';
 import { useToast } from '../../components/ui/Toast';
 import { useT, type TranslationKey } from '../../lib/i18n';
+import { useLiveRefresh } from '../../lib/liveSync';
 
 /**
  * CUSTOMERS & RETENTION — who buys, who stopped, and what to do about it.
@@ -97,8 +98,8 @@ export default function Customers() {
   const [campaign, setCampaign] = useState<Recipient[] | null>(null);
   const [adding, setAdding] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (opts?: { quiet?: boolean }) => {
+    if (opts?.quiet !== true) setLoading(true);
     try {
       const qs = new URLSearchParams({ segment });
       if (query.trim()) qs.set('q', query.trim());
@@ -194,6 +195,8 @@ export default function Customers() {
     return () => clearTimeout(timer);
   }, [load, query]);
 
+  useLiveRefresh(['customers', 'sales'], () => load({ quiet: true }));
+
   const setSegment = (id: string) => {
     const next = new URLSearchParams(params);
     if (id === 'all') next.delete('segment');
@@ -257,7 +260,7 @@ export default function Customers() {
             <button onClick={() => setAdding(true)} className="btn-secondary !py-2 !px-3 !min-h-[40px] text-xs">
               <UserPlus size={14} /> <span className="hidden sm:inline">{t('customers.add')}</span>
             </button>
-            <button onClick={load} disabled={loading} className="btn-ghost !py-2 !px-3 !min-h-[40px] text-xs">
+            <button onClick={() => load()} disabled={loading} className="btn-ghost !py-2 !px-3 !min-h-[40px] text-xs">
               <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
             </button>
           </>
@@ -269,7 +272,7 @@ export default function Customers() {
         <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
           <WifiOff size={14} className="shrink-0 text-amber-600" />
           <span className="flex-1">{t('dash.offlineNotice')}</span>
-          <button onClick={load} className="shrink-0 font-bold underline">
+          <button onClick={() => load()} className="shrink-0 font-bold underline">
             {t('common.retry')}
           </button>
         </div>

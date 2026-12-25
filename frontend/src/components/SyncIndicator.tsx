@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CloudOff, CloudUpload, RefreshCw, CheckCircle2, AlertTriangle, Lock } from 'lucide-react';
 import { subscribeSyncStatus, runSync, retryFailedSyncItems, type SyncStatus } from '../lib/sync';
+import { subscribeLiveStatus } from '../lib/liveSync';
 import { useT } from '../lib/i18n';
 
 /**
@@ -11,7 +12,10 @@ export function SyncIndicator() {
   const t = useT();
   const [status, setStatus] = useState<SyncStatus | null>(null);
 
+  const [live, setLive] = useState(false);
+
   useEffect(() => subscribeSyncStatus(setStatus), []);
+  useEffect(() => subscribeLiveStatus((s) => setLive(s.connected)), []);
 
   if (!status) return null;
 
@@ -103,15 +107,24 @@ export function SyncIndicator() {
     <button
       onClick={() => runSync({ force: true })}
       className={`${base} bg-royal-100 text-royal-600`}
-      title={
+      title={[
         status.lastSyncedAt
           ? t('sync.lastSynced', { time: new Date(status.lastSyncedAt).toLocaleTimeString() })
-          : t('sync.upToDate')
-      }
-      aria-label={t('sync.synced')}
+          : t('sync.upToDate'),
+        live ? t('sync.liveHint') : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')}
+      aria-label={live ? `${t('sync.synced')} · ${t('sync.live')}` : t('sync.synced')}
     >
       <CheckCircle2 size={14} />
       <span className="hidden sm:inline">{t('sync.synced')}</span>
+      {live && (
+        <span className="relative flex h-2 w-2" aria-hidden="true" data-testid="live-dot">
+          <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60 animate-ping" />
+          <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+        </span>
+      )}
     </button>
   );
 }

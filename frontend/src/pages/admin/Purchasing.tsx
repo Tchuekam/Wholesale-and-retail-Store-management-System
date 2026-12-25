@@ -16,6 +16,7 @@ import { SkeletonList } from '../../components/ui/Skeleton';
 import { useToast } from '../../components/ui/Toast';
 import { useT, type TranslationKey } from '../../lib/i18n';
 import { ReceiptScanner } from '../../components/ReceiptScanner';
+import { useLiveRefresh } from '../../lib/liveSync';
 
 /**
  * PROCUREMENT — from "you are running out" to a purchase order that has been
@@ -128,8 +129,8 @@ export default function Purchasing() {
   // Quantities the merchant has overridden on the suggestions tab.
   const [edits, setEdits] = useState<Record<number, number>>({});
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (opts?: { quiet?: boolean }) => {
+    if (opts?.quiet !== true) setLoading(true);
     setLoadError(null);
     try {
       const [s, o, sup] = await Promise.all([
@@ -167,6 +168,8 @@ export default function Purchasing() {
   useEffect(() => {
     load();
   }, [load]);
+
+  useLiveRefresh(['purchasing', 'catalog', 'inventory'], () => load({ quiet: true }));
 
   const qtyFor = (line: Line) => edits[line.product_id] ?? line.suggested_quantity;
 
@@ -211,7 +214,7 @@ export default function Purchasing() {
               <Camera size={14} />
               {t('dues.snapReceipt')}
             </button>
-            <button onClick={load} disabled={loading} className="btn-ghost !py-2 !px-3 !min-h-[40px] text-xs">
+            <button onClick={() => load()} disabled={loading} className="btn-ghost !py-2 !px-3 !min-h-[40px] text-xs">
               <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
               {t('common.refresh')}
             </button>
@@ -224,7 +227,7 @@ export default function Purchasing() {
         <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-2 text-xs text-amber-900 font-medium">
           <WifiOff size={14} className="shrink-0 text-amber-600" />
           <span className="flex-1">{t('dash.offlineNotice')}</span>
-          <button onClick={load} className="shrink-0 font-bold underline">
+          <button onClick={() => load()} className="shrink-0 font-bold underline">
             {t('common.retry')}
           </button>
         </div>
@@ -254,7 +257,7 @@ export default function Purchasing() {
         <div className="card p-8 text-center max-w-md mx-auto">
           <div className="font-semibold mb-1">{t('purchasing.loadFailed')}</div>
           <p className="text-sm text-ink/50 mb-4">{loadError}</p>
-          <button onClick={load} className="btn-primary mx-auto">
+          <button onClick={() => load()} className="btn-primary mx-auto">
             <RefreshCw size={14} /> {t('common.retry')}
           </button>
         </div>

@@ -202,6 +202,19 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
+
+    # Live sync stream (see "Live sync"): never buffer it. The hub pings it
+    # every 25 seconds, well inside nginx's default 60-second read timeout.
+    location = /api/live/events {
+        proxy_pass http://localhost:4000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+    }
 }
 ```
 
@@ -405,6 +418,34 @@ disabled account is rejected on its very next sync.
   after the next shift signs in is still credited to the right person.
 
 The sync pill in the top bar always shows Offline / Syncing / N pending / Synced.
+
+### Live sync between the web app and the Android app
+
+Every device of a store, whether a browser tab, the installed PWA or the
+Android app, holds one open stream to the hub (`GET /api/live/events`,
+Server-Sent Events). After every successful write the hub sends that stream
+the topics that changed (`catalog`, `sales`, `customers`, `dues`...), never the
+data itself. Each device then:
+
+1. runs a sync cycle at once: it pushes anything it has queued and pulls the
+   catalog into Dexie, so the till updates without being touched;
+2. quietly refreshes any open admin screen that shows those topics (dashboard,
+   products, inventory, sales, customers, dues, purchasing, reports, staff).
+
+A product edited on the web reaches a phone's till, and a sale rung up on a
+phone reaches the web dashboard, in well under a second. A green dot beside
+**Synced** in the sync pill means the stream is open.
+
+The stream is read with `fetch`, so the token travels in the `Authorization`
+header and never in a URL. Streams close after 15 minutes and reconnect with a
+fresh check of the token. A phone whose screen stays off for a minute closes its
+stream to save battery and reopens it on wake. The 30-second sync timer still
+runs underneath, so if the stream is down (an older hub, or a proxy that buffers
+it) devices fall back to it. A missed event costs speed, never data.
+
+The hub's event bus is in-process, so it reaches every device connected to
+that one backend. Running more than one backend instance behind a load
+balancer would need a shared channel (for example Postgres `LISTEN/NOTIFY`).
 
 ---
 
@@ -687,6 +728,10 @@ node test-security-regressions.mjs   # creates and drops its own database: built
                                      # sync integrity, backups, rate limits, catalog versions
 node test-auth-qr-production-audit.mjs
 node test-v160-live-e2e.mjs
+MAGIDA_ADMIN_EMAIL=... MAGIDA_ADMIN_PASSWORD=... node test-live-sync.mjs [baseUrl]
+                                     # two devices on the live feed: each change reaches
+                                     # the other within a second; reads, rejected writes
+                                     # and sign-ins stay silent; stream is uncompressed
 ```
 
 The auth suite transpiles and executes the real `lib/session.ts`, `lib/adminPin.ts`,

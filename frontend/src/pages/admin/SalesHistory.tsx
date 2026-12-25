@@ -38,6 +38,7 @@ import { BlockingSpinner } from '../../components/ui/ConfirmDialog';
 import { useToast } from '../../components/ui/Toast';
 import type { ReceiptData } from '../../lib/receipt';
 import { useT } from '../../lib/i18n';
+import { useLiveRefresh } from '../../lib/liveSync';
 
 interface SaleRow {
   id: number;
@@ -176,9 +177,9 @@ export default function SalesHistory() {
     return () => clearTimeout(timer);
   }, [query]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (opts?: { quiet?: boolean }) => {
     const seq = ++requestSeq.current;
-    setLoading(true);
+    if (opts?.quiet !== true) setLoading(true);
     setError(null);
     try {
       const from = ranges.find((r) => r.key === range)!.from();
@@ -276,6 +277,11 @@ export default function SalesHistory() {
       void loadProformas();
     }
   }, [activeTab, loadProformas]);
+
+  useLiveRefresh(['sales', 'proformas'], () => {
+    if (activeTab === 'proformas') void loadProformas();
+    else void load({ quiet: true });
+  });
 
   const openProforma = useCallback(
     async (id: number) => {
@@ -628,7 +634,7 @@ export default function SalesHistory() {
         <div className="card p-8 text-center" role="alert">
           <div className="font-semibold mb-1">{t('sales.loadFailed')}</div>
           <p className="text-sm text-ink/50 mb-4">{error}</p>
-          <button onClick={load} className="btn-primary mx-auto">
+          <button onClick={() => load()} className="btn-primary mx-auto">
             {t('common.retry')}
           </button>
         </div>

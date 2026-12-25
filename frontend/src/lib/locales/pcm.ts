@@ -99,6 +99,8 @@ export const pcm: Record<keyof typeof en, string> = {
   'sync.pendingHint': 'Sales dey saved on machine — go upload when online',
   'sync.lastSynced': 'Last synced: {time}',
   'sync.upToDate': 'All sales up to date with server',
+  'sync.live': 'Live',
+  'sync.liveHint': 'Live: anything wey your other phones or computer change go show here sharp sharp.',
   'pos.searchPlaceholder': 'Search product, code, barcode (F2)…',
   'pos.cart': 'Market Basket',
   'pos.cartEmpty': 'Basket empty — touch product for add-am for cart',

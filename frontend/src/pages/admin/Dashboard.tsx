@@ -12,6 +12,7 @@ import { MagidaBrain } from '../../components/MagidaBrain';
 import { PromoBanner } from '../../components/PromoBanner';
 import { LaunchChecklist } from '../../components/LaunchChecklist';
 import { useT } from '../../lib/i18n';
+import { useLiveRefresh } from '../../lib/liveSync';
 
 interface HourlyBucket {
   slot: number;
@@ -264,6 +265,9 @@ export default function Dashboard() {
       document.removeEventListener('visibilitychange', refreshIfVisible);
     };
   }, [load]);
+
+  // Any change on another device (a sale on a phone, a price edit on the web).
+  useLiveRefresh(['all'], () => load('background'));
 
   if (loading) {
     return (
