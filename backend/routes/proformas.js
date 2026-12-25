@@ -102,8 +102,8 @@ router.get('/', requireAuth, requireUserSession, async (req, res) => {
   const storeId = req.user.store_id;
   const status = String(req.query.status || 'all').toLowerCase();
   const q = cleanStr(String(req.query.q || ''), 80);
-  const limit = Math.max(1, Math.min(Number(req.query.limit) || 25, 100));
-  const offset = Math.max(0, Number(req.query.offset) || 0);
+  const limit = Math.max(1, Math.min(Math.floor(Number(req.query.limit) || 25), 100));
+  const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
 
   const filters = ['p.store_id = $1'];
   const params = [storeId];
@@ -313,6 +313,16 @@ router.put('/:id', requireAuth, requireUserSession, proformaWriteLimiter, async 
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Converted proformas cannot be edited. Edit the resulting receipt instead.' });
     }
+    if (req.user.role === 'seller') {
+      if (current.status === 'cancelled') {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ error: 'Cancelled proformas can only be reopened by a manager.' });
+      }
+      if (current.valid_until && new Date(current.valid_until).getTime() < Date.now()) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ error: 'Expired proformas can only be extended or edited by a manager.' });
+      }
+    }
 
     const prodMap = await resolveValidProductIds(client, storeId, items);
     const subtotal = clampMoney(items.reduce((s, i) => s + i.subtotal, 0), 0);
@@ -320,9 +330,13 @@ router.put('/:id', requireAuth, requireUserSession, proformaWriteLimiter, async 
     const total = clampMoney(Math.max(0, subtotal - discount), 0);
     const customerName = body.customer_name !== undefined ? cleanStr(body.customer_name, 120) : current.customer_name;
     const customerPhone = body.customer_phone !== undefined ? cleanStr(body.customer_phone, 40) : current.customer_phone;
-    const validUntil = body.valid_until !== undefined ? parseValidUntil(body.valid_until) : current.valid_until;
+    const validUntil =
+      body.valid_until !== undefined && req.user.role !== 'seller'
+        ? parseValidUntil(body.valid_until)
+        : current.valid_until;
     const note = body.note !== undefined ? cleanStr(body.note, 400) : current.note;
-    const nextStatus = ['open', 'cancelled'].includes(body.status) ? body.status : current.status;
+    const nextStatus =
+      req.user.role !== 'seller' && ['open', 'cancelled'].includes(body.status) ? body.status : current.status;
 
     const upd = await client.query(
       `UPDATE proformas
@@ -591,36 +605,58 @@ router.post('/:id/mark-converted', requireAuth, requireUserSession, proformaWrit
   const isManagerOrAdmin = req.user.role === 'admin' || req.user.role === 'manager';
   const saleLocalId = cleanStr(req.body?.sale_local_id, 128);
 
-  const curRes = await pool.query(
-    'SELECT * FROM proformas WHERE id = $1 AND store_id = $2',
-    [proformaId, storeId]
-  );
-  const proforma = curRes.rows[0];
-  if (!proforma) return res.status(404).json({ error: 'Proforma not found' });
-  if (!isManagerOrAdmin && Number(proforma.seller_id) !== Number(userId)) {
-    return res.status(403).json({ error: 'You can only update your own proformas' });
-  }
-
-  let saleId = proforma.converted_sale_id || null;
-  if (!saleId && saleLocalId) {
-    const saleRes = await pool.query(
-      'SELECT id FROM sales WHERE store_id = $1 AND local_id = $2 LIMIT 1',
-      [storeId, saleLocalId]
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const curRes = await client.query(
+      'SELECT * FROM proformas WHERE id = $1 AND store_id = $2 FOR UPDATE',
+      [proformaId, storeId]
     );
-    saleId = saleRes.rows[0]?.id ?? null;
-  }
+    const proforma = curRes.rows[0];
+    if (!proforma) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Proforma not found' });
+    }
+    if (!isManagerOrAdmin && Number(proforma.seller_id) !== Number(userId)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'You can only update your own proformas' });
+    }
+    if (proforma.status === 'cancelled') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Cancelled proformas cannot be marked converted' });
+    }
 
-  const upd = await pool.query(
-    `UPDATE proformas
-     SET status = 'converted',
-         converted_sale_id = COALESCE($1, converted_sale_id),
-         updated_at = now(),
-         edited_by = $2
-     WHERE id = $3 AND store_id = $4
-     RETURNING *`,
-    [saleId, userId, proformaId, storeId]
-  );
-  res.json({ ok: true, proforma: upd.rows[0] });
+    let saleId = proforma.converted_sale_id || null;
+    if (!saleId && saleLocalId) {
+      const saleRes = await client.query(
+        'SELECT id FROM sales WHERE store_id = $1 AND local_id = $2 LIMIT 1',
+        [storeId, saleLocalId]
+      );
+      saleId = saleRes.rows[0]?.id ?? null;
+    }
+    if (proforma.status === 'open' && !saleId && !isManagerOrAdmin) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'A synced sale matching sale_local_id is required to mark this proforma converted' });
+    }
+
+    const upd = await client.query(
+      `UPDATE proformas
+       SET status = 'converted',
+           converted_sale_id = COALESCE($1, converted_sale_id),
+           updated_at = now(),
+           edited_by = $2
+       WHERE id = $3 AND store_id = $4
+       RETURNING *`,
+      [saleId, userId, proformaId, storeId]
+    );
+    await client.query('COMMIT');
+    res.json({ ok: true, proforma: upd.rows[0] });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 });
 
 // DELETE /api/proformas/:id — Remove an unconverted proforma (manager/admin)
@@ -635,7 +671,13 @@ router.delete('/:id', requireAuth, requireManager, async (req, res) => {
   if (existing.rows[0].status === 'converted') {
     return res.status(409).json({ error: 'Converted proformas cannot be deleted because they are linked to a completed sale.' });
   }
-  await pool.query(`DELETE FROM proformas WHERE id = $1 AND store_id = $2`, [proformaId, req.user.store_id]);
+  const del = await pool.query(
+    `DELETE FROM proformas WHERE id = $1 AND store_id = $2 AND status <> 'converted' RETURNING id`,
+    [proformaId, req.user.store_id]
+  );
+  if (!del.rows[0]) {
+    return res.status(409).json({ error: 'Converted proformas cannot be deleted because they are linked to a completed sale.' });
+  }
   pool
     .query(
       `INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, 'proforma_deleted', $3)`,

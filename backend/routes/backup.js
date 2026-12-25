@@ -29,13 +29,27 @@ function localBackupDate() {
 
 const DUE_STATUSES = new Set(['unpaid', 'partial', 'paid', 'cancelled']);
 const DUE_PAYMENT_METHODS = new Set(['cash', 'momo', 'om', 'card', 'other']);
+const STOCK_MOVEMENT_TYPES = new Set(['initial', 'sale', 'restock', 'damage', 'loss', 'adjustment', 'return']);
 const MAX_MONEY = 999999999.99;
+const MAX_QTY = 999999;
 
 /** A money amount from a backup file: a number, never negative, two decimals. */
 function backupMoney(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return 0;
   return Math.max(0, Math.min(Math.round(n * 100) / 100, MAX_MONEY));
+}
+
+function backupQty(value, fallback = 0) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(Math.round(n * 100) / 100, MAX_QTY));
+}
+
+function backupSignedQty(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-MAX_QTY, Math.min(Math.round(n * 100) / 100, MAX_QTY));
 }
 
 function safeIsoTimestamp(value) {
@@ -81,7 +95,14 @@ router.get('/status', requireAuth, requireAdmin, async (req, res) => {
 });
 
 /** Store columns that never leave the server in a backup file. */
-const STORE_FIELDS_NOT_EXPORTED = ['vision_gemini_key', 'vision_groq_key', 'notes', 'suspended_reason'];
+const STORE_FIELDS_NOT_EXPORTED = [
+  'vision_gemini_key',
+  'vision_groq_key',
+  'mercy_pay_api_key',
+  'mercy_pay_webhook_secret',
+  'notes',
+  'suspended_reason',
+];
 
 /**
  * Everything a store owns, as one restorable snapshot: what the 1-click export
@@ -517,8 +538,13 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
       const mappedSupplierId = prod.supplier_id ? (supplierMap.get(prod.supplier_id) ?? null) : null;
       const safeProdImage =
         prod.image_url !== undefined && isSafeImageUrl(prod.image_url) ? prod.image_url || null : null;
-      const resolvedMinPrice = prod.min_price ?? prod.price ?? 0;
-      const resolvedUnitsPerPack = Math.max(1, Math.round(Number(prod.units_per_pack) || 1));
+      const safePrice = backupMoney(prod.price);
+      const safeCost = backupMoney(prod.cost);
+      const resolvedMinPrice = Math.min(backupMoney(prod.min_price ?? safePrice), safePrice);
+      const safeStockQty = backupQty(prod.stock_quantity, 0);
+      const safeLowStock = Math.max(0, Math.min(Math.round(Number(prod.low_stock_threshold ?? 5) || 0), 999999999));
+      const safeWholesale = prod.wholesale_price != null ? backupMoney(prod.wholesale_price) : null;
+      const resolvedUnitsPerPack = Math.max(1, Math.min(10000, Math.round(Number(prod.units_per_pack) || 1)));
 
       if (existingProd) {
         await client.query(
@@ -551,21 +577,21 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
             prod.barcode || null,
             prod.sku || null,
             catId,
-            prod.price ?? 0,
+            safePrice,
             resolvedMinPrice,
-            prod.cost ?? 0,
-            prod.stock_quantity ?? 0,
+            safeCost,
+            safeStockQty,
             prod.unit || 'pcs',
-            prod.low_stock_threshold ?? 5,
+            safeLowStock,
             prod.supplier || null,
             mappedSupplierId,
             safeProdImage,
-            prod.reorder_point ?? null,
-            prod.reorder_quantity ?? null,
+            prod.reorder_point != null ? backupQty(prod.reorder_point, 0) : null,
+            prod.reorder_quantity != null ? backupQty(prod.reorder_quantity, 0) : null,
             prod.brand || null,
             prod.size_label || null,
             prod.description || null,
-            prod.wholesale_price ?? null,
+            safeWholesale,
             resolvedUnitsPerPack,
             prod.active !== false,
             existingProd.id,
@@ -589,21 +615,21 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
             prod.barcode || null,
             prod.sku || null,
             catId,
-            prod.price ?? 0,
+            safePrice,
             resolvedMinPrice,
-            prod.cost ?? 0,
-            prod.stock_quantity ?? 0,
+            safeCost,
+            safeStockQty,
             prod.unit || 'pcs',
-            prod.low_stock_threshold ?? 5,
+            safeLowStock,
             prod.supplier || null,
             mappedSupplierId,
             safeProdImage,
-            prod.reorder_point ?? null,
-            prod.reorder_quantity ?? null,
+            prod.reorder_point != null ? backupQty(prod.reorder_point, 0) : null,
+            prod.reorder_quantity != null ? backupQty(prod.reorder_quantity, 0) : null,
             prod.brand || null,
             prod.size_label || null,
             prod.description || null,
-            prod.wholesale_price ?? null,
+            safeWholesale,
             resolvedUnitsPerPack,
             prod.active !== false,
           ]
@@ -669,14 +695,14 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
           storeId,
           resolveRestoredSeller(sale.seller_id),
           mappedCustId,
-          sale.subtotal ?? sale.total,
-          sale.discount ?? 0,
-          sale.total,
+          backupMoney(sale.subtotal ?? sale.total),
+          backupMoney(sale.discount),
+          backupMoney(sale.total),
           sale.payment_method || 'cash',
-          sale.amount_paid ?? sale.total,
+          backupMoney(sale.amount_paid ?? sale.total),
           sale.payment_reference || null,
           sale.payment_verified !== false,
-          sale.status || 'completed',
+          ['completed', 'voided', 'pending'].includes(sale.status) ? sale.status : 'completed',
           safeIsoTimestamp(sale.created_at),
           sale.receipt_number || null,
           sale.device_id || null,
@@ -704,13 +730,13 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
           [
             newSaleId,
             newProductId,
-            item.product_name,
-            item.category_name || null,
-            item.quantity,
-            item.unit_price,
-            item.cost_price ?? 0,
-            item.subtotal,
-            item.min_price ?? null,
+            String(item.product_name || 'Item').slice(0, 200),
+            item.category_name ? String(item.category_name).slice(0, 100) : null,
+            Math.max(0.01, backupQty(item.quantity, 1)),
+            backupMoney(item.unit_price),
+            backupMoney(item.cost_price),
+            backupMoney(item.subtotal),
+            item.min_price != null ? backupMoney(item.min_price) : null,
             item.below_min_price === true,
           ]
         );
@@ -725,8 +751,8 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
       if (!mappedProdId) continue;
       processedMovementsCount++;
 
-      const movType = mov.type || 'adjustment';
-      const movQty = Number(mov.quantity) || 0;
+      const movType = STOCK_MOVEMENT_TYPES.has(mov.type) ? mov.type : 'adjustment';
+      const movQty = backupSignedQty(mov.quantity);
       const movCreatedAt = safeIsoTimestamp(mov.created_at);
       const movLocalId = mov.local_id ? String(mov.local_id) : null;
       const mappedSaleId = mov.sale_id ? (saleMap.get(mov.sale_id) ?? null) : null;
@@ -844,10 +870,26 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
       }
     }
 
-    // Restore expenses (store-scoped local_id)
+    // Restore expenses (store-scoped local_id; legacy backups without local_id deduplicated by fingerprint)
     let restoredExpensesCount = 0;
     for (const exp of expenses) {
-      const expLocalId = exp.local_id ? String(exp.local_id) : crypto.randomUUID();
+      const expCategory = String(exp.category || 'General').slice(0, 80);
+      const expAmount = backupMoney(exp.amount);
+      const expCreatedAt = safeIsoTimestamp(exp.created_at);
+      const expDesc = exp.description ? String(exp.description).slice(0, 300) : null;
+      let expLocalId = exp.local_id ? String(exp.local_id) : null;
+      if (!expLocalId) {
+        const dup = await client.query(
+          `SELECT id FROM expenses
+           WHERE store_id = $1 AND category = $2 AND amount = $3
+             AND COALESCE(description, '') = COALESCE($4, '')
+             AND date_trunc('milliseconds', created_at) = date_trunc('milliseconds', $5::timestamptz)
+           LIMIT 1`,
+          [storeId, expCategory, expAmount, expDesc, expCreatedAt]
+        );
+        if (dup.rows[0]) continue;
+        expLocalId = crypto.randomUUID();
+      }
       await client.query(
         `INSERT INTO expenses
            (local_id, store_id, category, amount, description, seller_id, created_at, synced_at)
@@ -859,11 +901,11 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
         [
           expLocalId,
           storeId,
-          exp.category || 'General',
-          exp.amount || 0,
-          exp.description || null,
+          expCategory,
+          expAmount,
+          expDesc,
           resolveRestoredSeller(exp.seller_id),
-          safeIsoTimestamp(exp.created_at),
+          expCreatedAt,
         ]
       );
       restoredExpensesCount++;
@@ -992,12 +1034,26 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
     let restoredProformasCount = 0;
     for (const pf of proformas) {
       if (!pf?.proforma_number) continue;
-      const pfLocalId = pf.local_id ? String(pf.local_id) : crypto.randomUUID();
-      const existing = await client.query('SELECT id FROM proformas WHERE store_id = $1 AND local_id = $2', [
-        storeId,
-        pfLocalId,
-      ]);
-      if (existing.rows[0]) continue;
+      const pfNumber = String(pf.proforma_number).slice(0, 64);
+      const pfCreatedAt = safeIsoTimestamp(pf.created_at);
+      let pfLocalId = pf.local_id ? String(pf.local_id) : null;
+      if (pfLocalId) {
+        const existing = await client.query('SELECT id FROM proformas WHERE store_id = $1 AND local_id = $2', [
+          storeId,
+          pfLocalId,
+        ]);
+        if (existing.rows[0]) continue;
+      } else {
+        const existingByNum = await client.query(
+          `SELECT id FROM proformas
+           WHERE store_id = $1 AND proforma_number = $2
+             AND date_trunc('milliseconds', created_at) = date_trunc('milliseconds', $3::timestamptz)
+           LIMIT 1`,
+          [storeId, pfNumber, pfCreatedAt]
+        );
+        if (existingByNum.rows[0]) continue;
+        pfLocalId = crypto.randomUUID();
+      }
       const pfStatus = ['open', 'converted', 'cancelled'].includes(pf.status) ? pf.status : 'open';
       const insPf = await client.query(
         `INSERT INTO proformas
@@ -1008,7 +1064,7 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
         [
           pfLocalId,
           storeId,
-          String(pf.proforma_number).slice(0, 64),
+          pfNumber,
           resolveRestoredSeller(pf.seller_id),
           pf.customer_name ? String(pf.customer_name).slice(0, 120) : null,
           pf.customer_phone ? String(pf.customer_phone).slice(0, 40) : null,
@@ -1019,7 +1075,7 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
           pf.note ? String(pf.note).slice(0, 400) : null,
           pfStatus,
           pf.converted_sale_id ? (saleMap.get(pf.converted_sale_id) ?? null) : null,
-          safeIsoTimestamp(pf.created_at),
+          pfCreatedAt,
           pf.updated_at ? safeIsoTimestamp(pf.updated_at) : null,
         ]
       );

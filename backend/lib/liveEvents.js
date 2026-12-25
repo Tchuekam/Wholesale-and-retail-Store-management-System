@@ -40,6 +40,7 @@ const TOPICS_BY_SEGMENT = {
   expenses: ['expenses'],
   proformas: ['proformas', 'sales', 'catalog'],
   purchasing: ['purchasing', 'catalog'],
+  payments: ['dues', 'sales'],
   auth: ['staff', 'store'],
   devices: ['devices'],
   // These can write to several tables at once.
@@ -57,7 +58,8 @@ const SKIP_PATHS = [
   /^\/api\/command-center\//,
   /^\/api\/devices\/pairing\//,
   /^\/api\/vision\/(analyze|inspect|receipt\/scan|signatures)(\/|$)/,
-  /^\/api\/agent\/(keys|memories)(\/|$)/,
+  /^\/api\/agent\/(chat|chat\/stream|keys|memories|providers|credentials|preferences|conversations)(\/|$)/,
+  /^\/api\/payments\/(config|status|account)(\/|$)/,
   /^\/api\/backup\/auto(\/|$)/,
 ];
 

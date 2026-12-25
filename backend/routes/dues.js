@@ -42,7 +42,7 @@ router.get('/', requireAuth, requireManager, async (req, res) => {
   const type = String(req.query.type || 'all').toLowerCase();
   const status = String(req.query.status || 'all').toLowerCase();
   const q = cleanStr(String(req.query.q || ''), 80);
-  const limit = Math.max(1, Math.min(Number(req.query.limit) || 100, 250));
+  const limit = Math.max(1, Math.min(Math.floor(Number(req.query.limit) || 100), 250));
 
   const filters = ['d.store_id = $1', `d.status <> 'cancelled'`];
   const params = [storeId];
@@ -405,9 +405,12 @@ router.delete('/:id', requireAuth, requireManager, async (req, res) => {
     return res.status(409).json({ error: 'Settled dues cannot be cancelled.' });
   }
   const { rows } = await pool.query(
-    `UPDATE dues SET status = 'cancelled', updated_at = now() WHERE id = $1 AND store_id = $2 RETURNING id`,
+    `UPDATE dues SET status = 'cancelled', updated_at = now() WHERE id = $1 AND store_id = $2 AND status <> 'paid' RETURNING id`,
     [dueId, req.user.store_id]
   );
+  if (!rows[0]) {
+    return res.status(409).json({ error: 'Settled dues cannot be cancelled.' });
+  }
   pool
     .query(
       `INSERT INTO audit_logs (store_id, user_id, action, details) VALUES ($1, $2, 'due_cancelled', $3)`,

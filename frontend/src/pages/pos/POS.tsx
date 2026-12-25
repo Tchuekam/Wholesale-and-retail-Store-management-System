@@ -116,7 +116,7 @@ export default function POS() {
   const [priceEdit, setPriceEdit] = useState<PriceEdit | null>(null);
   const [qtyDrafts, setQtyDrafts] = useState<Record<number, string>>({});
   const [maxDiscountPercent, setMaxDiscountPercent] = useState(user?.max_discount_percent ?? 0);
-  const [qrModal, setQrModal] = useState<'momo' | 'om' | null>(null);
+  const [qrModal, setQrModal] = useState<'momo' | 'om' | 'card' | null>(null);
 
   const checkoutLockRef = useRef(false);
   const quoteLockRef = useRef(false);
@@ -1129,6 +1129,24 @@ export default function POS() {
                 </div>
               )}
 
+              {payment === 'card' && (
+                <div className="inset-well !p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-medium text-stone-700 dark:text-stone-300">
+                    <span>{t('mercy.title')}</span>
+                    <button
+                      type="button"
+                      onClick={() => setQrModal('card')}
+                      disabled={cart.length === 0 || total < 100}
+                      className="text-xs font-bold text-emerald-700 hover:underline flex items-center gap-1.5
+                                 min-h-[44px] px-1 -my-1.5 disabled:opacity-40"
+                    >
+                      <QrCode size={14} className="shrink-0" />
+                      {t('mercy.cardGatewayBtn')}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {payment === 'cash' && (
                 <div>
                   <label className="label">{t('pos.amountReceived')}</label>
@@ -1377,8 +1395,11 @@ export default function POS() {
         <MoMoQRCode
           provider={qrModal}
           amount={total}
-          merchantNumber={qrModal === 'momo' ? store?.momo_number : store?.om_number}
+          merchantNumber={qrModal === 'momo' ? store?.momo_number : qrModal === 'om' ? store?.om_number : undefined}
           storeName={store?.name}
+          currency={store?.currency || 'XAF'}
+          customerPhone={customerPhone}
+          customerName={customerName}
           onClose={() => setQrModal(null)}
           onConfirmPayment={(ref) => {
             setQrModal(null);

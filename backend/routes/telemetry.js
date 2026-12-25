@@ -218,8 +218,12 @@ router.post('/heartbeat', telemetryRateLimiter, async (req, res) => {
   const authedUser = await resolveOptionalAuth(req);
   const cleanInstallId = String(install_id).trim().slice(0, 128);
   const verifiedStoreId = authedUser?.store_id ? Number(authedUser.store_id) : null;
-  const parsedStoreId = verifiedStoreId ?? parsePositiveInt(store_id);
-  const parsedUserId = authedUser?.id ? Number(authedUser.id) : parsePositiveInt(user_id);
+  // Never trust caller-supplied store_id, user_id, user_name, or user_role on
+  // unauthenticated heartbeats (prevents cross-tenant session spoofing/poisoning).
+  const parsedStoreId = verifiedStoreId;
+  const parsedUserId = authedUser?.id ? Number(authedUser.id) : null;
+  const verifiedUserName = authedUser?.name ? String(authedUser.name).slice(0, 120) : null;
+  const verifiedUserRole = authedUser?.role ? String(authedUser.role).slice(0, 40) : null;
   const cleanPlatform = normalizePlatform(platform);
   const cleanDeviceId = device_id ? String(device_id).trim().slice(0, 128) : null;
   const cleanAppVersion = app_version ? String(app_version).trim().slice(0, 30) : null;
@@ -266,26 +270,26 @@ router.post('/heartbeat', telemetryRateLimiter, async (req, res) => {
        )
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,now(),now())
        ON CONFLICT (install_id) DO UPDATE SET
-         device_id = COALESCE(EXCLUDED.device_id, client_sessions.device_id),
-         session_id = COALESCE(EXCLUDED.session_id, client_sessions.session_id),
+         device_id = CASE WHEN EXCLUDED.store_id IS NOT NULL THEN COALESCE(EXCLUDED.device_id, client_sessions.device_id) ELSE client_sessions.device_id END,
+         session_id = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN COALESCE(EXCLUDED.session_id, client_sessions.session_id) ELSE client_sessions.session_id END,
          store_id = COALESCE(EXCLUDED.store_id, client_sessions.store_id),
          user_id = COALESCE(EXCLUDED.user_id, client_sessions.user_id),
          user_name = COALESCE(EXCLUDED.user_name, client_sessions.user_name),
          user_role = COALESCE(EXCLUDED.user_role, client_sessions.user_role),
-         platform = EXCLUDED.platform,
-         app_version = COALESCE(EXCLUDED.app_version, client_sessions.app_version),
-         commit_hash = COALESCE(EXCLUDED.commit_hash, client_sessions.commit_hash),
-         current_screen = COALESCE(EXCLUDED.current_screen, client_sessions.current_screen),
-         language = COALESCE(EXCLUDED.language, client_sessions.language),
-         timezone = COALESCE(EXCLUDED.timezone, client_sessions.timezone),
-         screen_resolution = COALESCE(EXCLUDED.screen_resolution, client_sessions.screen_resolution),
-         user_agent = COALESCE(EXCLUDED.user_agent, client_sessions.user_agent),
-         ip_address = COALESCE(EXCLUDED.ip_address, client_sessions.ip_address),
-         online = EXCLUDED.online,
-         pending_sync_count = EXCLUDED.pending_sync_count,
-         error_count_24h = EXCLUDED.error_count_24h,
-         health_score = EXCLUDED.health_score,
-         last_seen_at = now()
+         platform = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN EXCLUDED.platform ELSE client_sessions.platform END,
+         app_version = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN COALESCE(EXCLUDED.app_version, client_sessions.app_version) ELSE client_sessions.app_version END,
+         commit_hash = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN COALESCE(EXCLUDED.commit_hash, client_sessions.commit_hash) ELSE client_sessions.commit_hash END,
+         current_screen = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN COALESCE(EXCLUDED.current_screen, client_sessions.current_screen) ELSE client_sessions.current_screen END,
+         language = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN COALESCE(EXCLUDED.language, client_sessions.language) ELSE client_sessions.language END,
+         timezone = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN COALESCE(EXCLUDED.timezone, client_sessions.timezone) ELSE client_sessions.timezone END,
+         screen_resolution = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN COALESCE(EXCLUDED.screen_resolution, client_sessions.screen_resolution) ELSE client_sessions.screen_resolution END,
+         user_agent = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN COALESCE(EXCLUDED.user_agent, client_sessions.user_agent) ELSE client_sessions.user_agent END,
+         ip_address = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN COALESCE(EXCLUDED.ip_address, client_sessions.ip_address) ELSE client_sessions.ip_address END,
+         online = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN EXCLUDED.online ELSE client_sessions.online END,
+         pending_sync_count = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN EXCLUDED.pending_sync_count ELSE client_sessions.pending_sync_count END,
+         error_count_24h = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN EXCLUDED.error_count_24h ELSE client_sessions.error_count_24h END,
+         health_score = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN EXCLUDED.health_score ELSE client_sessions.health_score END,
+         last_seen_at = CASE WHEN EXCLUDED.store_id IS NOT NULL OR client_sessions.store_id IS NULL THEN now() ELSE client_sessions.last_seen_at END
        RETURNING blocked, blocked_reason, store_id`,
       [
         cleanInstallId,
@@ -293,8 +297,8 @@ router.post('/heartbeat', telemetryRateLimiter, async (req, res) => {
         session_id ? String(session_id).slice(0, 128) : null,
         parsedStoreId,
         parsedUserId,
-        user_name ? String(user_name).slice(0, 120) : null,
-        user_role ? String(user_role).slice(0, 40) : null,
+        verifiedUserName,
+        verifiedUserRole,
         cleanPlatform,
         cleanAppVersion,
         commit_hash ? String(commit_hash).slice(0, 40) : null,

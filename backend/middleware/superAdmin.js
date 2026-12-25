@@ -37,6 +37,11 @@ function recordKeyFailure(ip) {
     for (const [k, v] of failedKeyAttempts) {
       if (v.resetAt <= now) failedKeyAttempts.delete(k);
     }
+    while (failedKeyAttempts.size > 5000) {
+      const oldestKey = failedKeyAttempts.keys().next().value;
+      if (oldestKey === undefined) break;
+      failedKeyAttempts.delete(oldestKey);
+    }
   }
 }
 

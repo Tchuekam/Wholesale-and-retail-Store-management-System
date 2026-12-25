@@ -35,6 +35,7 @@ import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { setCurrency } from '../../lib/format';
 import { ReceiptSheet } from '../../components/Receipt';
 import { LanguageCard } from '../../components/LanguageCard';
+import { MercyPaySettingsCard } from '../../components/MercyPaySettingsCard';
 import { ImageUploader } from '../../components/ImageUploader';
 import { GoogleSignInButton } from '../../components/GoogleSignInButton';
 import { GoogleCreateStoreModal } from '../../components/GoogleCreateStoreModal';
@@ -113,6 +114,9 @@ export default function Settings() {
 
       {/* 3. Language Selection */}
       <LanguageCard />
+
+      {/* 3b. Mercy Pay Payment Gateway */}
+      <MercyPaySettingsCard />
 
       {/* 4. Store Details on Receipt */}
       <StoreForm store={store} onSaved={refreshStore} toast={toast} />

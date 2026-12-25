@@ -147,13 +147,13 @@ async function loadProductAnalytics(storeId, windowDays) {
      LEFT JOIN (
        SELECT si.product_id, SUM(si.quantity) AS units
        FROM sale_items si JOIN sales s ON s.id = si.sale_id
-       WHERE s.store_id = $1 AND ${localDate('s.created_at')} > ${today()} - $2::int
+       WHERE s.store_id = $1 AND s.status <> 'voided' AND ${localDate('s.created_at')} > ${today()} - $2::int
        GROUP BY si.product_id
      ) w ON w.product_id = p.id
      LEFT JOIN (
        SELECT si.product_id, MAX(s.created_at) AS last_sold_at
        FROM sale_items si JOIN sales s ON s.id = si.sale_id
-       WHERE s.store_id = $1 GROUP BY si.product_id
+       WHERE s.store_id = $1 AND s.status <> 'voided' GROUP BY si.product_id
      ) last ON last.product_id = p.id
      WHERE p.store_id = $1 AND p.active = true`,
     [storeId, windowDays]
@@ -180,7 +180,7 @@ async function loadProductAnalytics(storeId, windowDays) {
  * that can actually be placed.
  */
 router.get('/suggestions', requireAuth, requireManager, async (req, res) => {
-  const windowDays = Math.max(1, Math.min(num(req.query.window, forecast.DEFAULTS.windowDays), 180));
+  const windowDays = Math.max(1, Math.min(Math.floor(num(req.query.window, forecast.DEFAULTS.windowDays)), 180));
   const products = await loadProductAnalytics(req.user.store_id, windowDays);
   const lines = forecast.reorderList(products, { windowDays });
   const groups = forecast.groupBySupplier(lines);
@@ -199,7 +199,7 @@ router.get('/suggestions', requireAuth, requireManager, async (req, res) => {
 
 /** GET /api/purchasing/analysis — the full per-product picture, for the UI table. */
 router.get('/analysis', requireAuth, requireManager, async (req, res) => {
-  const windowDays = Math.max(1, Math.min(num(req.query.window, forecast.DEFAULTS.windowDays), 180));
+  const windowDays = Math.max(1, Math.min(Math.floor(num(req.query.window, forecast.DEFAULTS.windowDays)), 180));
   const products = await loadProductAnalytics(req.user.store_id, windowDays);
   res.json({
     window_days: windowDays,

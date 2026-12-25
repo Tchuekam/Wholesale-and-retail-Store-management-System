@@ -544,14 +544,14 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
     }
     const currentProd = current.rows[0];
 
-    const newName = name !== undefined ? cleanText(name) : currentProd.name;
+    const newName = name !== undefined ? cleanText(name)?.slice(0, 120) : currentProd.name;
     if (!newName) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Product name cannot be empty' });
     }
 
-    const newSku = sku !== undefined ? cleanText(sku) : currentProd.sku;
-    const newBarcode = barcode !== undefined ? cleanText(barcode) : currentProd.barcode;
+    const newSku = sku !== undefined ? (cleanText(sku)?.slice(0, 60) || null) : currentProd.sku;
+    const newBarcode = barcode !== undefined ? (cleanText(barcode)?.slice(0, 80) || null) : currentProd.barcode;
     
     let newCatId = currentProd.category_id;
     if (category_id !== undefined) {
@@ -590,10 +590,11 @@ router.put('/:id', requireAuth, requireManager, async (req, res) => {
     }
     newMinPrice = Math.min(newMinPrice, newPrice);
 
-    const newUnit = unit !== undefined ? (cleanText(unit) || 'pcs') : currentProd.unit;
-    const newThreshold = low_stock_threshold !== undefined ? Number(low_stock_threshold) || 0 : currentProd.low_stock_threshold;
-    const newSupplier = supplier !== undefined ? cleanText(supplier) : currentProd.supplier;
-    const newImage = image_url !== undefined ? cleanText(image_url) : currentProd.image_url;
+    const newUnit = unit !== undefined ? ((cleanText(unit) || 'pcs').slice(0, 20)) : currentProd.unit;
+    const rawThreshold = low_stock_threshold !== undefined ? Number(low_stock_threshold) : Number(currentProd.low_stock_threshold);
+    const newThreshold = Number.isFinite(rawThreshold) ? Math.max(0, Math.min(Math.round(rawThreshold), 999999999)) : 0;
+    const newSupplier = supplier !== undefined ? (cleanText(supplier)?.slice(0, 120) || null) : currentProd.supplier;
+    const newImage = image_url !== undefined ? (cleanText(image_url)?.slice(0, 500000) || null) : currentProd.image_url;
     const newActive = active !== undefined ? Boolean(active) : currentProd.active;
 
     const { rows } = await client.query(

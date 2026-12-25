@@ -7,8 +7,15 @@ const { retirePresetAccounts } = require('../lib/presetAccounts');
 const { isStoreClaimed, GUEST_ADMIN_SQL } = require('../lib/storeClaim');
 const { pinProblem } = require('../lib/pinPolicy');
 const { wrapRouter } = require('../middleware/asyncHandler');
+const { createRateLimiter } = require('../middleware/rateLimit');
 
 const router = express.Router();
+
+const setupInitLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: 'Too many setup attempts. Please wait a few minutes before trying again.',
+});
 
 function tokenPayload(user) {
   // "Guest" means nobody has claimed this store yet, not "has no password".
@@ -82,7 +89,7 @@ function conflict(res, message) {
 // database, so an upsert keyed on email alone would let this route overwrite an
 // account that belongs to a different store; a conflicting email in another
 // store, or one held by an account this route must not repurpose, is a 409.
-router.post('/init', async (req, res) => {
+router.post('/init', setupInitLimiter, async (req, res) => {
   const { store: storeData, owner: ownerData, staff } = req.body || {};
 
   if (!storeData?.name || !String(storeData.name).trim() || !ownerData?.name || !String(ownerData.name).trim()) {
@@ -278,6 +285,14 @@ router.post('/init', async (req, res) => {
          WHERE store_id = $1 AND id <> $2 AND role = 'admin' AND ${GUEST_ADMIN_SQL}`,
         [storeId, owner.id]
       );
+    } else if (hasPassword || Boolean(ownerPinHash)) {
+      // Re-configuring credentials on an already-claimed store rotates token_version
+      // so any previously issued sessions are invalidated immediately.
+      const rotated = await client.query(
+        'UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = $1 RETURNING token_version',
+        [owner.id]
+      );
+      owner.token_version = rotated.rows[0].token_version;
     }
 
     // 3. Staff. Only what the request lists: setup no longer creates accounts the

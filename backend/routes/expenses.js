@@ -22,8 +22,8 @@ const MAX_MONEY = 999999999.99;
 // GET /api/expenses?from=&to=&limit=&offset=
 router.get('/', requireAuth, requireManager, async (req, res) => {
   try {
-    const limit = Math.max(1, Math.min(num(req.query.limit, 50), 200));
-    const offset = Math.max(0, num(req.query.offset, 0));
+    const limit = Math.max(1, Math.min(Math.floor(num(req.query.limit, 50)), 200));
+    const offset = Math.max(0, Math.floor(num(req.query.offset, 0)));
 
     const filters = ['e.store_id = $1'];
     const params = [req.user.store_id];

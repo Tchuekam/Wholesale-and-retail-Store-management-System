@@ -39,13 +39,13 @@ async function buildBriefing(storeId, options = {}) {
        LEFT JOIN (
          SELECT si.product_id, SUM(si.quantity) AS units
          FROM sale_items si JOIN sales s ON s.id = si.sale_id
-         WHERE s.store_id = $1 AND ${localDate('s.created_at')} > ${today()} - $2::int
+         WHERE s.store_id = $1 AND s.status <> 'voided' AND ${localDate('s.created_at')} > ${today()} - $2::int
          GROUP BY si.product_id
        ) w ON w.product_id = p.id
        LEFT JOIN (
          SELECT si.product_id, MAX(s.created_at) AS last_sold_at
          FROM sale_items si JOIN sales s ON s.id = si.sale_id
-         WHERE s.store_id = $1 GROUP BY si.product_id
+         WHERE s.store_id = $1 AND s.status <> 'voided' GROUP BY si.product_id
        ) last ON last.product_id = p.id
        WHERE p.store_id = $1 AND p.active = true`,
       [storeId, cfg.windowDays]
@@ -56,7 +56,7 @@ async function buildBriefing(storeId, options = {}) {
        WHERE p.store_id = $1 AND p.active = true AND p.stock_quantity > 0
          AND NOT EXISTS (
            SELECT 1 FROM sale_items si JOIN sales s ON s.id = si.sale_id
-           WHERE si.product_id = p.id AND s.store_id = p.store_id
+           WHERE si.product_id = p.id AND s.store_id = p.store_id AND s.status <> 'voided'
              AND ${localDate('s.created_at')} > ${today()} - $2::int
          )`,
       [storeId, cfg.deadDays]
@@ -67,7 +67,7 @@ async function buildBriefing(storeId, options = {}) {
       `WITH days AS (
          SELECT ${localDate('s.created_at')} AS d, SUM(s.total) AS revenue
          FROM sales s
-         WHERE s.store_id = $1
+         WHERE s.store_id = $1 AND s.status <> 'voided'
            AND ${localDate('s.created_at')} < ${today()}
            AND ${localDate('s.created_at')} >= ${today()} - 28
          GROUP BY 1
@@ -81,7 +81,7 @@ async function buildBriefing(storeId, options = {}) {
     pool.query(
       `SELECT COUNT(*) AS count
        FROM sale_items si JOIN sales s ON s.id = si.sale_id
-       WHERE s.store_id = $1 AND si.below_min_price = true
+       WHERE s.store_id = $1 AND s.status <> 'voided' AND si.below_min_price = true
          AND ${localDate('s.created_at')} > ${today()} - 7`,
       [storeId]
     ),
@@ -100,7 +100,7 @@ async function buildBriefing(storeId, options = {}) {
          COALESCE(SUM(si.subtotal) FILTER (WHERE ${localDate('s.created_at')} <= ${today()} - 7), 0) AS rev_before,
          COALESCE(SUM(si.cost_price*si.quantity) FILTER (WHERE ${localDate('s.created_at')} <= ${today()} - 7), 0) AS cogs_before
        FROM sale_items si JOIN sales s ON s.id = si.sale_id
-       WHERE s.store_id = $1 AND ${localDate('s.created_at')} > ${today()} - 35`,
+       WHERE s.store_id = $1 AND s.status <> 'voided' AND ${localDate('s.created_at')} > ${today()} - 35`,
       [storeId]
     ),
   ]);

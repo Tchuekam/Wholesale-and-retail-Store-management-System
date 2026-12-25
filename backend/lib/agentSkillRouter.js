@@ -379,6 +379,7 @@ function routeAgentRequest({ message, attachment = null, currentRoute = '/admin'
   for (const m of PACK_MATCHERS) {
     if (m.re.test(clean)) matched.add(m.pack);
   }
+  const directMatchedCount = matched.size;
 
   // 3. Entity-reference continuation ("that product", "those customers", "last supplier")
   const hasEntityRef = /(that product|this product|those products|ce produit|ces produits|the last supplier|that supplier|ce fournisseur|those customers|that customer|ces clients|the po|that order|cette commande|those items|these items|them|those|celui-l[àa])/i.test(clean);
@@ -450,6 +451,7 @@ function routeAgentRequest({ message, attachment = null, currentRoute = '/admin'
     modelTier,
     deterministicFastPath,
     hasEntityRef,
+    directMatchedCount,
   };
 }
 

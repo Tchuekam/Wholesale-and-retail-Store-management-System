@@ -117,6 +117,7 @@ export default function Copilot() {
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const loadingRef = useRef(false);
+  const briefingLoadedRef = useRef(false);
 
   const ask = useCallback(
     async (text: string) => {
@@ -138,10 +139,13 @@ export default function Copilot() {
     [t]
   );
 
+  // Lazy-load Quick Briefing only when the user actually switches to the Briefing tab
   useEffect(() => {
-    ask(t('copilot.qBriefing'));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (tab === 'briefing' && !briefingLoadedRef.current) {
+      briefingLoadedRef.current = true;
+      void ask(t('copilot.qBriefing'));
+    }
+  }, [tab, ask, t]);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();

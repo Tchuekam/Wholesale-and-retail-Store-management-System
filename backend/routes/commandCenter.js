@@ -26,6 +26,26 @@ const router = express.Router();
 const ALL_ROLES = ['admin', 'manager', 'seller'];
 const { pinProblem } = require('../lib/pinPolicy');
 
+const SENSITIVE_STORE_KEYS = [
+  'vision_gemini_key',
+  'vision_groq_key',
+  'mercy_pay_api_key',
+  'mercy_pay_webhook_secret',
+];
+
+function sanitizeStoreForPlatform(row) {
+  if (!row || typeof row !== 'object') return row;
+  const clean = { ...row };
+  clean.vision_gemini_configured = Boolean(row.vision_gemini_key);
+  clean.vision_groq_configured = Boolean(row.vision_groq_key);
+  clean.mercy_pay_configured = Boolean(row.mercy_pay_api_key);
+  clean.mercy_pay_webhook_configured = Boolean(row.mercy_pay_webhook_secret);
+  for (const field of SENSITIVE_STORE_KEYS) {
+    delete clean[field];
+  }
+  return clean;
+}
+
 function clampPagination(query, defaultLimit = 50, maxLimit = 200) {
   const page = Math.max(1, parseInt(query.page, 10) || 1);
   const limit = Math.max(1, Math.min(parseInt(query.limit, 10) || defaultLimit, maxLimit));
@@ -493,6 +513,12 @@ router.post('/stores', requireSuperAdmin, async (req, res) => {
         [store.id, String(owner.name).trim().slice(0, 120), ownerEmail, passHash, pinHash, !hasPass]
       );
       createdOwner = userRes.rows[0];
+      await client.query(
+        `INSERT INTO store_memberships (user_id, store_id, role)
+         VALUES ($1, $2, 'admin')
+         ON CONFLICT (user_id, store_id) DO UPDATE SET role = 'admin'`,
+        [createdOwner.id, store.id]
+      );
     }
 
     await client.query('COMMIT');
@@ -506,7 +532,7 @@ router.post('/stores', requireSuperAdmin, async (req, res) => {
       req
     );
 
-    res.status(201).json({ store, owner: createdOwner });
+    res.status(201).json({ store: sanitizeStoreForPlatform(store), owner: createdOwner });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     if (err?.code === '23505') {
@@ -524,7 +550,7 @@ router.get('/stores/:id', requireSuperAdmin, async (req, res) => {
   if (!storeId) return res.status(400).json({ error: 'Invalid store ID' });
 
   const storeRes = await pool.query('SELECT * FROM stores WHERE id = $1', [storeId]);
-  const store = storeRes.rows[0];
+  const store = sanitizeStoreForPlatform(storeRes.rows[0]);
   if (!store) return res.status(404).json({ error: 'Store not found' });
 
   const [
@@ -967,7 +993,7 @@ router.get('/stores/:id/export', requireSuperAdmin, async (req, res) => {
   res.json({
     exported_at: new Date().toISOString(),
     exported_by: req.superAdmin.email,
-    store: storeRes.rows[0],
+    store: sanitizeStoreForPlatform(storeRes.rows[0]),
     users: users.rows,
     devices: devices.rows,
     categories: categories.rows,
@@ -1042,7 +1068,7 @@ router.patch('/stores/:id', requireSuperAdmin, async (req, res) => {
     req
   );
 
-  res.json({ store: rows[0] });
+  res.json({ store: sanitizeStoreForPlatform(rows[0]) });
 });
 
 // ============================================================================
@@ -1704,7 +1730,17 @@ router.post('/broadcasts', requireSuperAdmin, async (req, res) => {
 
   const cleanType = ['banner', 'modal', 'ticker'].includes(type) ? type : 'banner';
   const cleanPlatform = ['all', 'web', 'mobile'].includes(target_platform) ? target_platform : 'all';
-  const cleanStoreId = parsePositiveInt(target_store_id);
+  let cleanStoreId = null;
+  if (target_store_id !== undefined && target_store_id !== null && String(target_store_id).trim() !== '') {
+    cleanStoreId = parsePositiveInt(target_store_id);
+    if (!cleanStoreId) {
+      return res.status(400).json({ error: 'Invalid target_store_id' });
+    }
+    const storeCheck = await pool.query('SELECT id FROM stores WHERE id = $1', [cleanStoreId]);
+    if (!storeCheck.rows[0]) {
+      return res.status(404).json({ error: 'Target store not found' });
+    }
+  }
   const expDate = expires_at ? new Date(expires_at) : new Date(Date.now() + 30 * 86400 * 1000);
   if (Number.isNaN(expDate.getTime())) {
     return res.status(400).json({ error: 'Invalid expires_at date' });

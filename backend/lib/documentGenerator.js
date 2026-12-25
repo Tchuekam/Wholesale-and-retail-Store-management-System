@@ -21,9 +21,13 @@ function escapeHtml(value) {
 }
 
 function csvCell(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
   let s = String(value ?? '');
-  // Neutralize spreadsheet formula injection (=, +, -, @, leading tab/CR)
-  if (/^[=+\-@\t\r]/.test(s)) {
+  const isPlainSignedNumber = /^[-+]?\d+(?:\.\d+)?$/.test(s.trim());
+  // Neutralize spreadsheet formula injection (=, +, -, @, leading tab/CR) without mangling valid negative numbers
+  if (!isPlainSignedNumber && /^[=+\-@\t\r]/.test(s)) {
     s = `'${s}`;
   }
   if (/[",\r\n;]/.test(s)) {
@@ -171,6 +175,7 @@ function buildHtmlDocument({
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'self' data:;"/>
 <title>${escapeHtml(title)}</title>
 <style>
   @page { size: A4; margin: 16mm; }
@@ -240,7 +245,7 @@ function buildCsvDocument({ columns = [], rows = [] }) {
   return bom + [header, ...lines].join('\r\n');
 }
 
-function buildMarkdownDocument({ title, subtitle = '', summaryCards = [], columns = [], rows = [], bodyText = '', notes = [], store = {} }) {
+function buildMarkdownDocument({ title, subtitle = '', summaryCards = [], sections = [], columns = [], rows = [], bodyText = '', notes = [], store = {} }) {
   const currency = store.currency || 'XAF';
   const out = [`# ${title}`];
   if (subtitle) out.push(`*${subtitle}*`);
@@ -257,6 +262,21 @@ function buildMarkdownDocument({ title, subtitle = '', summaryCards = [], column
     out.push('| ' + columns.map((c) => (c.align === 'right' ? '---:' : '---')).join(' | ') + ' |');
     for (const row of rows) {
       out.push('| ' + columns.map((c) => String(c.money ? fmtNum(row[c.key], currency) : row[c.key] ?? '').replace(/\|/g, '/')).join(' | ') + ' |');
+    }
+  }
+  if (Array.isArray(sections) && sections.length > 0) {
+    for (const sec of sections) {
+      if (sec.title) out.push(`\n## ${sec.title}`);
+      if (sec.body) out.push('\n' + sec.body);
+      const secCols = Array.isArray(sec.columns) ? sec.columns : [];
+      const secRows = Array.isArray(sec.rows) ? sec.rows : [];
+      if (secCols.length && secRows.length) {
+        out.push('\n| ' + secCols.map((c) => c.label).join(' | ') + ' |');
+        out.push('| ' + secCols.map((c) => (c.align === 'right' ? '---:' : '---')).join(' | ') + ' |');
+        for (const row of secRows) {
+          out.push('| ' + secCols.map((c) => String(c.money ? fmtNum(row[c.key], currency) : row[c.key] ?? '').replace(/\|/g, '/')).join(' | ') + ' |');
+        }
+      }
     }
   }
   if (notes.length) {
@@ -309,12 +329,12 @@ function generateArtifact({
       mime_type: 'text/markdown;charset=utf-8',
       format: 'markdown',
       title,
-      content: buildMarkdownDocument({ title, subtitle, summaryCards, columns, rows, bodyText, notes, store }),
+      content: buildMarkdownDocument({ title, subtitle, summaryCards, sections, columns, rows, bodyText, notes, store }),
     };
   }
 
   if (fmt === 'txt') {
-    const text = buildMarkdownDocument({ title, subtitle, summaryCards, columns, rows, bodyText, notes, store })
+    const text = buildMarkdownDocument({ title, subtitle, summaryCards, sections, columns, rows, bodyText, notes, store })
       .replace(/^#+\s*/gm, '')
       .replace(/\*\*/g, '');
     return {

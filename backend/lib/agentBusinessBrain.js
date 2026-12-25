@@ -43,12 +43,28 @@ const localDate = (col) => `(${col} AT TIME ZONE '${TZ}')::date`;
 const todaySql = () => `(now() AT TIME ZONE '${TZ}')::date`;
 
 const SNAPSHOT_TTL_MS = 60_000;
+const MAX_SNAPSHOT_CACHE = 200;
 const snapshotCache = new Map();
 
 function invalidateStoreBrainCache(storeId) {
   if (storeId !== undefined && storeId !== null) {
     snapshotCache.delete(Number(storeId));
   }
+}
+
+function setSnapshotCache(storeId, data) {
+  const now = Date.now();
+  if (snapshotCache.size >= MAX_SNAPSHOT_CACHE) {
+    for (const [k, v] of snapshotCache) {
+      if (now - v.at > SNAPSHOT_TTL_MS) snapshotCache.delete(k);
+    }
+    while (snapshotCache.size >= MAX_SNAPSHOT_CACHE) {
+      const oldest = snapshotCache.keys().next().value;
+      if (oldest === undefined) break;
+      snapshotCache.delete(oldest);
+    }
+  }
+  snapshotCache.set(Number(storeId), { at: now, data });
 }
 
 function roundMoney(n) {
@@ -175,13 +191,13 @@ async function buildBusinessContextSnapshot(storeId, { forceRefresh = false } = 
     receivables_overdue_count: Number(d.receivables_overdue_count || 0),
     payables_open: roundMoney(d.payables_open),
     payables_due_7d: roundMoney(d.payables_due_7d),
-    estimated_cash_headroom: roundMoney(Math.max(0, rev30d - exp30d - Number(d.payables_due_7d || 0))),
+    estimated_cash_headroom: roundMoney(Math.max(0, netProfit30d - Number(d.payables_due_7d || 0))),
     supplier_count: Number(supR.rows[0]?.supplier_count || 0),
     customer_count: Number(custR.rows[0]?.customer_count || 0),
     computed_at: new Date().toISOString(),
   };
 
-  snapshotCache.set(sid, { at: Date.now(), data });
+  setSnapshotCache(sid, data);
   return { ...data, cache_hit: false };
 }
 
@@ -213,16 +229,23 @@ async function scanProactiveIntelligence(storeId, { language = 'en' } = {}) {
     vipChurnR,
     marginOppsR,
   ] = await Promise.all([
-    // A. Negative or zero margin SKUs
+    // A. Negative or zero margin SKUs (strictly window-scoped completed sales only)
     pool.query(
       `SELECT p.id, p.name, p.price, p.cost, p.stock_quantity,
-              COALESCE(SUM(si.quantity), 0) AS qty_30d,
-              COALESCE(SUM(si.quantity * (si.unit_price - si.cost_price)), 0) AS realized_profit_30d
+              COALESCE(sa.qty_30d, 0) AS qty_30d,
+              COALESCE(sa.realized_profit_30d, 0) AS realized_profit_30d
        FROM products p
-       LEFT JOIN sale_items si ON si.product_id = p.id
-       LEFT JOIN sales s ON s.id = si.sale_id AND s.status = 'completed' AND ${localDate('s.created_at')} > ${todaySql()} - 30
+       LEFT JOIN (
+         SELECT si.product_id,
+                SUM(si.quantity) AS qty_30d,
+                SUM(si.subtotal - (si.quantity * si.cost_price)) AS realized_profit_30d
+         FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id
+         WHERE s.store_id = $1 AND s.status = 'completed' AND ${localDate('s.created_at')} > ${todaySql()} - 30
+           AND si.product_id IS NOT NULL
+         GROUP BY si.product_id
+       ) sa ON sa.product_id = p.id
        WHERE p.store_id = $1 AND p.active = true AND p.cost > 0 AND p.price <= p.cost
-       GROUP BY p.id
        ORDER BY qty_30d DESC, (p.cost - p.price) DESC
        LIMIT 10`,
       [sid]
@@ -642,20 +665,29 @@ async function diagnoseProfitLeaks(args, ctx) {
   const isFr = ctx.language === 'fr';
 
   const [moneyLosersR, belowFloorR, costHikesR, shrinkageR, expenseSpikesR] = await Promise.all([
-    // Products priced <= cost OR sold at a realized net loss in period
+    // Products priced <= cost OR sold at a realized net loss in period (strictly window-scoped completed sales)
     pool.query(
       `SELECT p.id AS product_id, p.name AS product_name, p.price, p.cost, p.min_price, p.stock_quantity,
-              COALESCE(SUM(si.quantity), 0) AS qty_sold,
-              COALESCE(SUM(si.subtotal), 0) AS revenue,
-              COALESCE(SUM(si.quantity * si.cost_price), 0) AS cogs,
-              COALESCE(SUM(si.subtotal - (si.quantity * si.cost_price)), 0) AS realized_profit
+              COALESCE(sa.qty_sold, 0) AS qty_sold,
+              COALESCE(sa.revenue, 0) AS revenue,
+              COALESCE(sa.cogs, 0) AS cogs,
+              COALESCE(sa.realized_profit, 0) AS realized_profit
        FROM products p
-       LEFT JOIN sale_items si ON si.product_id = p.id
-       LEFT JOIN sales s ON s.id = si.sale_id AND s.status = 'completed' AND ${localDate('s.created_at')} > ${todaySql()} - $2::int
+       LEFT JOIN (
+         SELECT si.product_id,
+                SUM(si.quantity) AS qty_sold,
+                SUM(si.subtotal) AS revenue,
+                SUM(si.quantity * si.cost_price) AS cogs,
+                SUM(si.subtotal - (si.quantity * si.cost_price)) AS realized_profit
+         FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id
+         WHERE s.store_id = $1 AND s.status = 'completed' AND ${localDate('s.created_at')} > ${todaySql()} - $2::int
+           AND si.product_id IS NOT NULL
+         GROUP BY si.product_id
+       ) sa ON sa.product_id = p.id
        WHERE p.store_id = $1 AND p.active = true AND p.cost > 0
-       GROUP BY p.id
-       HAVING p.price <= p.cost OR COALESCE(SUM(si.subtotal - (si.quantity * si.cost_price)), 0) < 0
-       ORDER BY realized_profit ASC, (p.price - p.cost) ASC
+         AND (p.price <= p.cost OR COALESCE(sa.realized_profit, 0) < 0)
+       ORDER BY COALESCE(sa.realized_profit, 0) ASC, (p.price - p.cost) ASC
        LIMIT 20`,
       [sid, days]
     ),
@@ -849,8 +881,14 @@ async function buildReplenishmentPlan(args, ctx) {
        LEFT JOIN suppliers sup ON sup.id = p.supplier_id
        LEFT JOIN last_po_cost lpc ON lpc.product_id = p.id
        WHERE p.store_id = $1 AND p.active = true
-       ORDER BY p.stock_quantity ASC, COALESCE(v.daily_rev, 0) DESC
-       LIMIT 150`,
+       ORDER BY
+         CASE
+           WHEN COALESCE(v.daily_qty, 0) > 0 THEN p.stock_quantity / v.daily_qty
+           WHEN p.stock_quantity <= COALESCE(p.reorder_point, p.low_stock_threshold, 5) THEN 5
+           ELSE 9999
+         END ASC,
+         COALESCE(v.daily_rev, 0) DESC
+       LIMIT 400`,
       [sid]
     ),
     pool.query(
@@ -871,7 +909,8 @@ async function buildReplenishmentPlan(args, ctx) {
     const effectiveStock = stock + onOrder;
     const vel = Number(r.daily_velocity || 0);
     const lead = Math.max(1, Number(r.lead_time_days || 3));
-    const threshold = Number(r.reorder_point || r.low_stock_threshold || 5);
+    const rawThreshold = r.reorder_point ?? r.low_stock_threshold ?? 5;
+    const threshold = Math.max(0, Number(rawThreshold));
     const daysLeft = vel > 0 ? roundMoney(effectiveStock / vel) : null;
 
     const needsReorder =
@@ -1137,7 +1176,6 @@ async function optimizeProductPricing(args, ctx) {
     const qty30d = Number(row.qty_30d || 0);
     // Conservative 5% elasticity haircut for projection honesty
     const estMonthlyLift = roundMoney((suggestedPrice - price) * qty30d * 0.95);
-    projectedMonthlyProfitLift = roundMoney(projectedMonthlyProfitLift + estMonthlyLift);
 
     candidates.push({
       product_id: row.product_id,
@@ -1158,6 +1196,7 @@ async function optimizeProductPricing(args, ctx) {
 
   candidates.sort((a, b) => (a.current_price <= a.cost ? -1 : 0) - (b.current_price <= b.cost ? -1 : 0) || b.projected_monthly_lift - a.projected_monthly_lift);
   const topCandidates = candidates.slice(0, 15);
+  projectedMonthlyProfitLift = roundMoney(topCandidates.reduce((s, c) => s + Number(c.projected_monthly_lift || 0), 0));
 
   const visual = {
     kind: 'table',
@@ -1253,8 +1292,15 @@ async function applyPriceOptimizations(args, ctx, { confirmed = false } = {}) {
   const applied = [];
   try {
     await client.query('BEGIN');
-    for (const u of sanitized) {
-      const curRow = byId.get(u.product_id);
+    const sortedSanitized = [...sanitized].sort((a, b) => a.product_id - b.product_id);
+    const lockedRes = await client.query(
+      'SELECT id, name, price, cost, min_price FROM products WHERE store_id = $1 AND id = ANY($2::int[]) ORDER BY id ASC FOR UPDATE',
+      [ctx.storeId, sortedSanitized.map((u) => u.product_id)]
+    );
+    const lockedById = new Map(lockedRes.rows.map((r) => [Number(r.id), r]));
+    for (const u of sortedSanitized) {
+      const curRow = lockedById.get(u.product_id);
+      if (!curRow) continue;
       const nextMin = u.new_min_price ?? Math.min(u.new_price, roundMoney(curRow.min_price ?? curRow.price));
       const upd = await client.query(
         `UPDATE products

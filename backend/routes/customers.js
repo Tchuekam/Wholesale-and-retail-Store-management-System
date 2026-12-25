@@ -50,8 +50,8 @@ router.get('/', requireAuth, requireManager, async (req, res) => {
 
   filtered.sort((a, b) => b.total_spent - a.total_spent);
 
-  const limit = Math.min(num(req.query.limit, 50), 200);
-  const offset = num(req.query.offset, 0);
+  const limit = Math.max(1, Math.min(Math.floor(num(req.query.limit, 50)), 200));
+  const offset = Math.max(0, Math.floor(num(req.query.offset, 0)));
 
   // Counts are over the whole base, not the filtered page, so the segment chips
   // keep showing the real size of each group while a filter is applied.

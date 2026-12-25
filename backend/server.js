@@ -33,6 +33,7 @@ const telemetryRoutes = require('./routes/telemetry');
 const visionRoutes = require('./routes/vision');
 const duesRoutes = require('./routes/dues');
 const proformaRoutes = require('./routes/proformas');
+const paymentRoutes = require('./routes/payments');
 const commandCenterRoutes = require('./routes/commandCenter');
 
 const pool = require('./db');
@@ -52,7 +53,16 @@ app.set('trust proxy', resolveTrustProxy());
 // images) are skipped too.
 app.use(
   compression({
-    filter: (req, res) => (req.path === '/api/live/events' ? false : compression.filter(req, res)),
+    filter: (req, res) => {
+      if (
+        req.path === '/api/live/events' ||
+        req.path === '/api/agent/chat/stream' ||
+        String(req.headers.accept || '').toLowerCase().includes('text/event-stream')
+      ) {
+        return false;
+      }
+      return compression.filter(req, res);
+    },
   })
 );
 
@@ -132,7 +142,17 @@ app.use((req, res, next) => {
 // admin-only restore endpoint gets the larger allowance; this parser runs first
 // and the general one below then skips the already-parsed body.
 app.use('/api/backup/import', express.json({ limit: process.env.BACKUP_IMPORT_LIMIT || '100mb' }));
-app.use(express.json({ limit: '20mb' }));
+app.use(
+  express.json({
+    limit: '20mb',
+    verify: (req, _res, buf) => {
+      // Preserve exact raw bytes for cryptographic webhook HMAC verification (e.g., Mercy Pay)
+      if (req.originalUrl && req.originalUrl.toLowerCase().startsWith('/api/payments/webhook')) {
+        req.rawBody = buf.toString('utf8');
+      }
+    },
+  })
+);
 
 app.get('/api/health', async (req, res) => {
   if (isShuttingDown) {
@@ -209,10 +229,14 @@ app.get('/api/mobile/version', (req, res) => {
 });
 
 // Local discovery info endpoint for LAN subnet scanner
-app.get('/api/discovery/info', async (req, res) => {
-  const port = process.env.PORT || 4000;
-  const info = await getHubInfo(port);
-  res.json(info);
+app.get('/api/discovery/info', async (req, res, next) => {
+  try {
+    const port = process.env.PORT || 4000;
+    const info = await getHubInfo(port);
+    res.json(info);
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Live change feed. Every successful write publishes the topics it touched to
@@ -242,6 +266,7 @@ app.use('/api/telemetry', telemetryRoutes);
 app.use('/api/vision', visionRoutes);
 app.use('/api/dues', duesRoutes);
 app.use('/api/proformas', proformaRoutes);
+app.use('/api/payments', paymentRoutes);
 app.use('/api/command-center', commandCenterRoutes);
 
 // Serve the built Super-Admin Private Command Center at /command-center when present
@@ -366,11 +391,14 @@ async function startServer() {
     // 3. Start local network discovery beacon
     startHubDiscovery(PORT);
 
-    // 4. Periodically prune expired revoked_tokens & stale unclaimed pairing sessions
+    // 4. Periodically prune expired revoked_tokens, stale pairing sessions, and expired confirmations
     const pruneExpiredSecurityRows = () => {
       pool.query('DELETE FROM revoked_tokens WHERE expires_at < now()').catch(() => {});
       pool
         .query("DELETE FROM pairing_sessions WHERE expires_at < now() - interval '24 hours' AND claimed_at IS NULL")
+        .catch(() => {});
+      pool
+        .query("DELETE FROM agent_pending_confirmations WHERE expires_at < now() - interval '24 hours'")
         .catch(() => {});
     };
     pruneExpiredSecurityRows();

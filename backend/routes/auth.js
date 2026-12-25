@@ -861,10 +861,13 @@ router.patch('/sellers/:id', requireAuth, requireAdmin, async (req, res) => {
     max_discount_percent === undefined ? null : Math.min(100, Math.max(0, Number(max_discount_percent) || 0));
 
   let pinHash = undefined;
+  const touchesGlobalAccount = pin !== undefined || active === false || role === 'seller';
+  if (touchesGlobalAccount && (await hasOtherStoreMembership(pool, sellerId, req.user.store_id))) {
+    return res.status(403).json({
+      error: 'Cannot deactivate, demote, or change credentials for a user who belongs to multiple stores',
+    });
+  }
   if (pin !== undefined) {
-    if (await hasOtherStoreMembership(pool, sellerId, req.user.store_id)) {
-      return res.status(403).json({ error: 'Cannot change credentials for a user who belongs to multiple stores' });
-    }
     if (pin !== null && String(pin).trim() !== '') {
       const pinIssue = pinProblem(pin);
       if (pinIssue) {

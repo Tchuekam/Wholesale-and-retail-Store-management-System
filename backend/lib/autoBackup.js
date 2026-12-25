@@ -36,7 +36,7 @@ let timer = null;
 let firstTimer = null;
 let running = null;
 let buildSnapshot = null;
-const state = { lastRunAt: null, lastError: null, lastWritten: [] };
+const state = { lastRunAt: null, lastError: null, lastWritten: [], errorsByStore: new Map() };
 
 function isEnabled() {
   const flag = String(process.env.AUTO_BACKUP || '').trim().toLowerCase();
@@ -121,8 +121,13 @@ async function prune(dir, storeId) {
  * today's file again (used by the "Back up now" button).
  */
 async function runOnce({ force = false, storeIds = null } = {}) {
-  if (running) return running;
-  running = (async () => {
+  if (running) {
+    if (!force && !storeIds) return running;
+    // Wait for any in-flight backup run to finish, then perform this forced/targeted run
+    // instead of silently returning the non-forced result.
+    await running.catch(() => {});
+  }
+  const runPromise = (async () => {
     if (!buildSnapshot) throw new Error('Automatic backup is not initialised');
     const dir = backupDir();
     const mirror = mirrorDir();
@@ -136,6 +141,7 @@ async function runOnce({ force = false, storeIds = null } = {}) {
 
     for (const { id } of stores.rows) {
       const name = fileName(id, today);
+      const storeErrors = [];
       try {
         const exists = await fs.promises
           .access(path.join(dir, name))
@@ -152,12 +158,21 @@ async function runOnce({ force = false, storeIds = null } = {}) {
             await writeAtomic(mirror, name, data);
             await prune(mirror, id);
           } catch (err) {
-            errors.push(`Store ${id}: the copy to ${mirror} failed (${err.code || err.message})`);
+            const msg = `The mirror copy failed (${err.code || err.message})`;
+            storeErrors.push(msg);
+            errors.push(`Store ${id}: ${msg}`);
           }
         }
         written.push(name);
       } catch (err) {
-        errors.push(`Store ${id}: ${err.code || err.message}`);
+        const msg = err.code || err.message;
+        storeErrors.push(msg);
+        errors.push(`Store ${id}: ${msg}`);
+      }
+      if (storeErrors.length) {
+        state.errorsByStore.set(Number(id), storeErrors.join('; '));
+      } else {
+        state.errorsByStore.delete(Number(id));
       }
     }
 
@@ -167,8 +182,9 @@ async function runOnce({ force = false, storeIds = null } = {}) {
     if (written.length) console.info(`[backup] Wrote ${written.join(', ')} to ${dir}`);
     if (errors.length) console.error(`[backup] ${state.lastError}`);
     return { written, errors };
-  })().finally(() => {
-    running = null;
+  })();
+  running = runPromise.finally(() => {
+    if (running === runPromise || running === null) running = null;
   });
   return running;
 }
@@ -183,7 +199,7 @@ async function getStatus(storeId) {
     mirror_dir: enabled ? mirrorDir() : null,
     keep: keepCount(),
     last_run_at: state.lastRunAt,
-    last_error: state.lastError,
+    last_error: storeId != null ? (state.errorsByStore.get(Number(storeId)) || null) : state.lastError,
     last_backup_at: files[0]?.created_at || null,
     files: files.map(({ name, date, size, created_at }) => ({ name, date, size, created_at })),
   };

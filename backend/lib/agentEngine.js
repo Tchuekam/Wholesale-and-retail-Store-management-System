@@ -58,6 +58,20 @@ const {
 const { STORE_TZ: TZ, storeToday } = require('./storeTime');
 const { pinProblem } = require('./pinPolicy');
 const { JWT_SECRET } = require('../middleware/auth');
+const { encryptSecret, decryptSecret } = require('./cryptoSecrets');
+const { resolveExecutionPlan } = require('./ai/credentialStore');
+const { getModelCapabilities } = require('./ai/catalog');
+const { ERROR_CODES } = require('./ai/errors');
+const { publishStoreChange } = require('./liveEvents');
+const {
+  ensureConversation,
+  getConversation,
+  updateConversation,
+  appendMessage,
+  updateMessage,
+  deriveTitle,
+  assembleContextHistory,
+} = require('./agentConversations');
 
 const localDate = (col) => `(${col} AT TIME ZONE '${TZ}')::date`;
 const todaySql = () => `(now() AT TIME ZONE '${TZ}')::date`;
@@ -110,9 +124,12 @@ async function getStoreAiKeys(storeId) {
   try {
     const r = await pool.query('SELECT vision_gemini_key, vision_groq_key FROM stores WHERE id = $1', [storeId]);
     const row = r.rows[0] || {};
+    const aad = `store:${storeId}:ai_keys`;
+    const geminiPlain = decryptSecret(row.vision_gemini_key, { purpose: 'ai_credentials', aad }) || '';
+    const groqPlain = decryptSecret(row.vision_groq_key, { purpose: 'ai_credentials', aad }) || '';
     return {
-      extraGeminiKeys: splitKeys(row.vision_gemini_key),
-      extraGroqKeys: splitKeys(row.vision_groq_key),
+      extraGeminiKeys: splitKeys(geminiPlain),
+      extraGroqKeys: splitKeys(groqPlain),
     };
   } catch (err) {
     if (err?.code === '42703') return { extraGeminiKeys: [], extraGroqKeys: [] };
@@ -138,6 +155,10 @@ function logAgentAudit(storeId, userId, tool, details) {
 }
 
 function signConfirmToken({ storeId, userId, role, tool, args, summary }) {
+  // Never embed sensitive hashes inside client-visible JWTs
+  const safeArgs = args && typeof args === 'object' ? { ...args } : {};
+  if ('pin_hash' in safeArgs) delete safeArgs.pin_hash;
+  if ('pin' in safeArgs) delete safeArgs.pin;
   return jwt.sign(
     {
       type: 'magida_agent_confirm',
@@ -146,12 +167,40 @@ function signConfirmToken({ storeId, userId, role, tool, args, summary }) {
       user_id: userId,
       role,
       tool,
-      args,
+      args: safeArgs,
       summary,
     },
     JWT_SECRET,
     { algorithm: 'HS256', expiresIn: '15m' }
   );
+}
+
+/**
+ * Store pending confirmation payload encrypted server-side in PostgreSQL so
+ * sensitive fields (such as staff pin_hash) NEVER leave the server.
+ * Falls back cleanly to a redacted JWT if the table is absent in unit tests.
+ */
+async function createServerConfirmation({ storeId, userId, role, tool, args, summary }) {
+  const tokenId = `cfm_${crypto.randomBytes(20).toString('hex')}`;
+  const aad = `store:${Number(storeId)}:user:${Number(userId || 0)}:confirm:${tokenId}`;
+  const encrypted = encryptSecret(
+    JSON.stringify({ store_id: storeId, user_id: userId, role, tool, args, summary }),
+    { purpose: 'agent_confirm', aad }
+  );
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+  try {
+    await pool.query(
+      `INSERT INTO agent_pending_confirmations (token_id, store_id, user_id, tool, summary, encrypted_payload, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [tokenId, storeId, userId || 0, String(tool).slice(0, 80), String(summary || '').slice(0, 300), encrypted, expiresAt]
+    );
+    return tokenId;
+  } catch (err) {
+    if (err?.code === '42P01') {
+      return signConfirmToken({ storeId, userId, role, tool, args, summary });
+    }
+    throw err;
+  }
 }
 
 function verifyConfirmToken(token) {
@@ -219,13 +268,13 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
       const [sales, cogs, expenses, dues, stock, payMethods] = await Promise.all([
         pool.query(
           `SELECT COALESCE(SUM(total),0) AS revenue, COUNT(*) AS sales_count, COALESCE(SUM(discount),0) AS discounts
-           FROM sales s WHERE s.store_id = $1 AND ${sqlDateWhere(p)}`,
+           FROM sales s WHERE s.store_id = $1 AND s.status <> 'voided' AND ${sqlDateWhere(p)}`,
           [storeId]
         ),
         pool.query(
           `SELECT COALESCE(SUM(si.cost_price * si.quantity),0) AS cogs
            FROM sale_items si JOIN sales s ON s.id = si.sale_id
-           WHERE s.store_id = $1 AND ${sqlDateWhere(p)}`,
+           WHERE s.store_id = $1 AND s.status <> 'voided' AND ${sqlDateWhere(p)}`,
           [storeId]
         ),
         pool.query(
@@ -249,7 +298,7 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
         ),
         pool.query(
           `SELECT payment_method, COALESCE(SUM(total),0) AS total, COUNT(*) AS count
-           FROM sales s WHERE s.store_id = $1 AND ${sqlDateWhere(p)} GROUP BY payment_method ORDER BY total DESC`,
+           FROM sales s WHERE s.store_id = $1 AND s.status <> 'voided' AND ${sqlDateWhere(p)} GROUP BY payment_method ORDER BY total DESC`,
           [storeId]
         ),
       ]);
@@ -278,20 +327,20 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
           `SELECT si.product_name, SUM(si.quantity) AS units, SUM(si.subtotal) AS revenue,
                   SUM(si.subtotal - si.cost_price * si.quantity) AS profit
            FROM sale_items si JOIN sales s ON s.id = si.sale_id
-           WHERE s.store_id = $1 AND ${sqlDateWhere(p)}
+           WHERE s.store_id = $1 AND s.status <> 'voided' AND ${sqlDateWhere(p)}
            GROUP BY si.product_name ORDER BY revenue DESC LIMIT 12`,
           [storeId]
         ),
         pool.query(
           `SELECT COALESCE(u.name, 'Unknown') AS seller, COUNT(*) AS sales_count, COALESCE(SUM(s.total),0) AS revenue
            FROM sales s LEFT JOIN users u ON u.id = s.seller_id
-           WHERE s.store_id = $1 AND ${sqlDateWhere(p)}
+           WHERE s.store_id = $1 AND s.status <> 'voided' AND ${sqlDateWhere(p)}
            GROUP BY COALESCE(u.name, 'Unknown') ORDER BY revenue DESC`,
           [storeId]
         ),
         pool.query(
           `SELECT ${localDate('s.created_at')}::text AS day, COUNT(*) AS count, COALESCE(SUM(s.total),0) AS revenue
-           FROM sales s WHERE s.store_id = $1 AND ${sqlDateWhere(p)}
+           FROM sales s WHERE s.store_id = $1 AND s.status <> 'voided' AND ${sqlDateWhere(p)}
            GROUP BY day ORDER BY day DESC LIMIT 14`,
           [storeId]
         ),
@@ -311,14 +360,14 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
                SELECT to_char(${localDate('s.created_at')}, 'YYYY-MM-DD') AS date,
                       COUNT(*) AS sales_count, COALESCE(SUM(s.total), 0) AS revenue,
                       COALESCE(SUM(s.discount), 0) AS discount
-               FROM sales s WHERE s.store_id = $1 AND ${localDate('s.created_at')} >= (${todaySql()} - interval '89 days')::date
+               FROM sales s WHERE s.store_id = $1 AND s.status <> 'voided' AND ${localDate('s.created_at')} >= (${todaySql()} - interval '89 days')::date
                GROUP BY 1
              ) d
              LEFT JOIN (
                SELECT to_char(${localDate('s.created_at')}, 'YYYY-MM-DD') AS date,
                       COALESCE(SUM(si.cost_price * si.quantity), 0) AS cogs, COALESCE(SUM(si.quantity), 0) AS units_sold
                FROM sale_items si JOIN sales s ON s.id = si.sale_id
-               WHERE s.store_id = $1 AND ${localDate('s.created_at')} >= (${todaySql()} - interval '89 days')::date
+               WHERE s.store_id = $1 AND s.status <> 'voided' AND ${localDate('s.created_at')} >= (${todaySql()} - interval '89 days')::date
                GROUP BY 1
              ) c ON c.date = d.date ORDER BY d.date ASC`,
             [storeId]
@@ -341,7 +390,7 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
              LEFT JOIN (
                SELECT si.product_id, SUM(CASE WHEN s.created_at >= now() - interval '14 days' THEN si.quantity ELSE 0 END) AS units_14d,
                       MAX(s.created_at) AS last_sale_at
-               FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.store_id = $1 AND si.product_id IS NOT NULL
+               FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.store_id = $1 AND s.status <> 'voided' AND si.product_id IS NOT NULL
                GROUP BY si.product_id
              ) v ON v.product_id = p.id WHERE p.store_id = $1 AND p.active = true`,
             [storeId]
@@ -353,7 +402,7 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
                     COALESCE(SUM(CASE WHEN s.created_at >= now() - interval '14 days' THEN si.quantity ELSE 0 END), 0) AS units_recent_14d
              FROM sale_items si JOIN sales s ON s.id = si.sale_id
              LEFT JOIN products p ON p.id = si.product_id LEFT JOIN categories cat ON cat.id = p.category_id
-             WHERE s.store_id = $1 AND s.created_at >= now() - interval '28 days' GROUP BY 1`,
+             WHERE s.store_id = $1 AND s.status <> 'voided' AND s.created_at >= now() - interval '28 days' GROUP BY 1`,
             [storeId]
           ),
           pool.query(
@@ -364,7 +413,7 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
           ),
           pool.query(
             `SELECT payment_method, COUNT(*) AS sales_count, COALESCE(SUM(total), 0) AS revenue
-             FROM sales WHERE store_id = $1 AND created_at >= now() - interval '30 days' GROUP BY payment_method ORDER BY revenue DESC`,
+             FROM sales WHERE store_id = $1 AND status <> 'voided' AND created_at >= now() - interval '30 days' GROUP BY payment_method ORDER BY revenue DESC`,
             [storeId]
           ),
           pool.query(
@@ -418,12 +467,12 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
       const [totals, methods, expenses] = await Promise.all([
         pool.query(
           `SELECT COUNT(*) AS count, COALESCE(SUM(total),0) AS revenue, COALESCE(SUM(discount),0) AS discounts
-           FROM sales WHERE store_id = $1 AND ${localDate('created_at')} = $2::date`,
+           FROM sales WHERE store_id = $1 AND status <> 'voided' AND ${localDate('created_at')} = $2::date`,
           [storeId, dateStr]
         ),
         pool.query(
           `SELECT payment_method, COUNT(*) AS count, COALESCE(SUM(total),0) AS total
-           FROM sales WHERE store_id = $1 AND ${localDate('created_at')} = $2::date
+           FROM sales WHERE store_id = $1 AND status <> 'voided' AND ${localDate('created_at')} = $2::date
            GROUP BY payment_method ORDER BY total DESC`,
           [storeId, dateStr]
         ),
@@ -708,6 +757,7 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
     }
 
     case 'get_reorder_list': {
+      const maxItems = Math.max(1, Math.min(200, Math.floor(Number(args.limit) || 20)));
       const { rows } = await pool.query(
         `SELECT p.id, p.name, p.unit, p.stock_quantity, p.cost, p.reorder_point, p.reorder_quantity,
                 p.supplier_id, sup.name AS supplier_name, sup.lead_time_days,
@@ -718,18 +768,18 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
          LEFT JOIN (
            SELECT si.product_id, SUM(si.quantity) AS units
            FROM sale_items si JOIN sales s ON s.id = si.sale_id
-           WHERE s.store_id = $1 AND ${localDate('s.created_at')} > ${todaySql()} - 14::int
+           WHERE s.store_id = $1 AND s.status <> 'voided' AND ${localDate('s.created_at')} > ${todaySql()} - 14::int
            GROUP BY si.product_id
          ) w ON w.product_id = p.id
          LEFT JOIN (
            SELECT si.product_id, MAX(s.created_at) AS last_sold_at
-           FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.store_id = $1 GROUP BY si.product_id
+           FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.store_id = $1 AND s.status <> 'voided' GROUP BY si.product_id
          ) last ON last.product_id = p.id
          WHERE p.store_id = $1 AND p.active = true`,
         [storeId]
       );
       const lines = forecast.reorderList(rows);
-      return { count: lines.length, items: lines.slice(0, 20), suppliers: forecast.groupBySupplier(lines).length };
+      return { count: lines.length, items: lines.slice(0, maxItems), suppliers: forecast.groupBySupplier(lines).length };
     }
 
     case 'list_suppliers': {
@@ -869,19 +919,21 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
     case 'search_customers': {
       const q = String(args.query || '').trim();
       const segment = String(args.segment || '').trim().toLowerCase();
+      const maxCustomers = Math.max(1, Math.min(500, Math.floor(Number(args.limit) || 20)));
+      const queryLimit = Math.max(40, maxCustomers);
       const { rows } = await pool.query(
         `SELECT id, name, phone, email, loyalty_points, total_spent, visit_count, last_purchase_at,
                 EXTRACT(DAY FROM (now() - last_purchase_at)) AS days_since_last_purchase
          FROM customers WHERE store_id = $1 AND active = true
            AND ($2 = '' OR name ILIKE '%' || $2 || '%' OR phone ILIKE '%' || $2 || '%' OR email ILIKE '%' || $2 || '%')
-         ORDER BY total_spent DESC LIMIT 40`,
-        [storeId, q]
+         ORDER BY total_spent DESC LIMIT $3`,
+        [storeId, q, queryLimit]
       );
       const threshold = forecast.vipThresholdFor(rows.map((r) => r.total_spent));
       let segmented = rows.map((r) => forecast.segmentCustomer(r, threshold));
       if (segment === 'vip') segmented = segmented.filter((c) => c.is_vip);
       else if (segment === 'at_risk' || segment === 'lost') segmented = segmented.filter((c) => c.segment === segment);
-      return { count: segmented.length, customers: segmented.slice(0, 20) };
+      return { count: segmented.length, customers: segmented.slice(0, maxCustomers) };
     }
 
     case 'create_customer': {
@@ -1096,7 +1148,7 @@ async function executeTool(toolName, rawArgs, ctx, { confirmed = false } = {}) {
          FROM users u
          LEFT JOIN (
            SELECT seller_id, COUNT(*) AS sales_count, SUM(total) AS revenue
-           FROM sales WHERE store_id = $1 AND created_at >= now() - interval '30 days' GROUP BY seller_id
+           FROM sales WHERE store_id = $1 AND status <> 'voided' AND created_at >= now() - interval '30 days' GROUP BY seller_id
          ) p ON p.seller_id = u.id
          WHERE u.store_id = $1 AND u.role <> 'admin' ORDER BY u.active DESC, u.name ASC`,
         [storeId]
@@ -1881,9 +1933,10 @@ async function runOfflineFallbackAgent(message, ctx) {
   if (/(deep research|recherche approfondie|market analysis|analyse de march[eé]|analyse du march[eé])/i.test(lower)) {
     const topic = message.replace(/^(deep research|recherche approfondie|market analysis|analyse (?:de|du) march[eé])\s*(on|about|for|sur|:)?\s*/i, '').trim() || message;
     const dr = await run('deep_research', { topic });
+    const sourcesCount = Array.isArray(dr.results) ? dr.results.length : Number(dr.sources_count || 0);
     return {
       reply: dr.summary
-        ? (isFr ? `Recherche approfondie sur « ${topic} » (${dr.sources_count} sources) :\n\n${dr.summary}` : `Deep research on "${topic}" (${dr.sources_count} sources):\n\n${dr.summary}`)
+        ? (isFr ? `Recherche approfondie sur « ${topic} » (${sourcesCount} sources) :\n\n${dr.summary}` : `Deep research on "${topic}" (${sourcesCount} sources):\n\n${dr.summary}`)
         : (isFr ? 'Les sources de recherche en ligne sont temporairement inaccessibles.' : 'Online research sources are temporarily unreachable.'),
       provider: `Local Agent + ${dr.source || 'Deep Web'}`,
       tier: 7,
@@ -2059,9 +2112,12 @@ function stableStringify(value) {
     .join(',')}}`;
 }
 
-function hasAnyCloudKeys(storeKeys) {
+function hasAnyCloudKeys(storeKeys, executionPlan = null) {
+  if (executionPlan && Array.isArray(executionPlan.steps) && executionPlan.steps.length > 0) return true;
   return (
     aiPool.geminiState.length > 0 ||
+    aiPool.openaiState.length > 0 ||
+    aiPool.anthropicState.length > 0 ||
     aiPool.groqState.length > 0 ||
     aiPool.openrouterState.length > 0 ||
     aiPool.cerebrasState.length > 0 ||
@@ -2072,25 +2128,17 @@ function hasAnyCloudKeys(storeKeys) {
   );
 }
 
-function slugMemoryKey(text) {
-  const words = String(text || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length > 2 && !['that', 'the', 'and', 'our', 'que', 'les', 'des', 'nous', 'always', 'toujours'].includes(w))
-    .slice(0, 4);
-  return (words.join('_') || `note_${Date.now().toString(36)}`).slice(0, 60);
-}
+function createExecutionSession(ctx, workingCtx, { onEvent = null, signal = null } = {}) {
+  const emit = (evt) => {
+    if (typeof onEvent === 'function') {
+      try {
+        onEvent(evt);
+      } catch {
+        // Ignore downstream stream write errors
+      }
+    }
+  };
 
-/**
- * Per-turn execution session: wraps executeTool with read-only result caching,
- * duplicate-mutation guards, confirmation-token signing, entity harvesting,
- * visual/artifact/citation collection, adaptive error-recovery hints, and a
- * step-by-step execution trace.
- */
-function createExecutionSession(ctx, workingCtx) {
   const state = {
     executedTools: [],
     artifacts: [],
@@ -2101,14 +2149,16 @@ function createExecutionSession(ctx, workingCtx) {
     pendingConfirmation: null,
     cache: new Map(),
     executedMutations: new Set(),
+    failedCalls: new Map(),
+    didMutateStore: false,
     cacheHits: 0,
     toolCalls: 0,
     parallelBatches: 0,
     extraPacks: new Set(),
   };
 
-  function stageConfirmation(preview) {
-    const confirmToken = signConfirmToken({
+  async function stageConfirmation(preview) {
+    const confirmToken = await createServerConfirmation({
       storeId: ctx.storeId,
       userId: ctx.userId,
       role: ctx.role,
@@ -2122,6 +2172,10 @@ function createExecutionSession(ctx, workingCtx) {
       summary: preview.summary,
       preview: preview.preview,
     };
+    emit({
+      type: 'confirmation_required',
+      pending_confirmation: state.pendingConfirmation,
+    });
   }
 
   async function recoveryHint(toolName, args, result) {
@@ -2144,6 +2198,9 @@ function createExecutionSession(ctx, workingCtx) {
   }
 
   async function executeOne(toolName, args = {}, { parallel = false } = {}) {
+    if (signal?.aborted) {
+      return { result: { error: 'Execution cancelled by user.', cancelled: true }, cached: false };
+    }
     const name = String(toolName || '').trim();
     const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
     const key = `${name}:${stableStringify(safeArgs)}`;
@@ -2160,8 +2217,18 @@ function createExecutionSession(ctx, workingCtx) {
       state.plan.push({ step: state.plan.length + 1, tool: name, status: 'skipped', cached: false, parallel, duration_ms: 0, summary: 'duplicate prevented' });
       return { result: dup, cached: false };
     }
+    if (state.failedCalls.has(key)) {
+      const prevErr = state.failedCalls.get(key);
+      const blocked = {
+        error: `Repeated failing call prevented (${prevErr}). Fix arguments or report this failure clearly to the user.`,
+        loop_prevented: true,
+      };
+      state.plan.push({ step: state.plan.length + 1, tool: name, status: 'error', cached: true, parallel, duration_ms: 0, summary: 'repeated failure blocked' });
+      return { result: blocked, cached: true };
+    }
 
     state.toolCalls += 1;
+    emit({ type: 'tool_start', tool: name, parallel });
     let result;
     try {
       result = await executeTool(name, safeArgs, ctx, { confirmed: false });
@@ -2171,6 +2238,7 @@ function createExecutionSession(ctx, workingCtx) {
     const durationMs = Date.now() - startedAt;
 
     if (result?.error) {
+      state.failedCalls.set(key, String(result.error).slice(0, 140));
       const hints = await recoveryHint(name, safeArgs, result);
       if (hints) result = { ...result, did_you_mean: hints, recovery: 'Retry with an exact product_id from did_you_mean.' };
     }
@@ -2180,18 +2248,23 @@ function createExecutionSession(ctx, workingCtx) {
     }
 
     if (result?.needs_confirmation) {
-      stageConfirmation(result);
+      await stageConfirmation(result);
       state.executedTools.push({ tool: name, status: 'awaiting_confirmation', summary: result.summary });
       state.plan.push({ step: state.plan.length + 1, tool: name, status: 'awaiting_confirmation', cached: false, parallel, duration_ms: durationMs, summary: result.summary });
+      emit({ type: 'tool_result', tool: name, status: 'awaiting_confirmation', summary: result.summary, duration_ms: durationMs });
       return { result, cached: false };
     }
 
     if (result?.staged_confirmation?.needs_confirmation && !state.pendingConfirmation) {
-      stageConfirmation(result.staged_confirmation);
+      await stageConfirmation(result.staged_confirmation);
     }
 
     if (readOnly && !result?.error) state.cache.set(key, result);
-    if (!readOnly && !result?.error) state.executedMutations.add(key);
+    if (!readOnly && !result?.error) {
+      state.executedMutations.add(key);
+      state.didMutateStore = true;
+      invalidateStoreBrainCache(ctx.storeId);
+    }
 
     recordEntitiesFromToolResult(workingCtx, name, result);
     for (const sub of [result?.profit_leaks, result?.pricing_plan, result?.replenishment, result?.debt_summary]) {
@@ -2203,8 +2276,10 @@ function createExecutionSession(ctx, workingCtx) {
       : result?.summary
         ? String(result.summary).split('\n')[0].slice(0, 160)
         : result?.status || 'done';
-    state.executedTools.push({ tool: name, status: result?.error ? 'error' : 'ok', summary });
-    state.plan.push({ step: state.plan.length + 1, tool: name, status: result?.error ? 'error' : 'ok', cached: false, parallel, duration_ms: durationMs, summary });
+    const status = result?.error ? 'error' : 'ok';
+    state.executedTools.push({ tool: name, status, summary });
+    state.plan.push({ step: state.plan.length + 1, tool: name, status, cached: false, parallel, duration_ms: durationMs, summary });
+    emit({ type: 'tool_result', tool: name, status, summary, duration_ms: durationMs });
 
     if (result?.visual) state.visuals.push(result.visual);
     if (Array.isArray(result?.results)) {
@@ -2215,7 +2290,9 @@ function createExecutionSession(ctx, workingCtx) {
     if (result?.navigate && VALID_NAV_ROUTES.has(result.navigate) && !state.actions.some((a) => a.to === result.navigate)) {
       state.actions.push({ kind: 'navigate', to: result.navigate, label: result.label || result.navigate });
     }
-    if (result?.artifact) state.artifacts.push(result.artifact);
+    if (result?.artifact && !state.artifacts.some((a) => a.filename === result.artifact.filename && a.title === result.artifact.title)) {
+      state.artifacts.push(result.artifact);
+    }
     return { result, cached: false };
   }
 
@@ -2301,7 +2378,6 @@ async function runDeterministicFastPath(fast, ctx, session) {
   if (fast.kind === 'playbook') {
     const { result } = await session.executeOne('run_executive_playbook', { mode: fast.mode });
     if (result?.error) return null;
-    if (result.artifact) session.state.artifacts.push(result.artifact);
     const suggestions = isFr
       ? ['Corriger les fuites de profit', 'Plan de réapprovisionnement', 'Relancer les dettes clients']
       : ['Fix profit leaks', 'Build replenishment plan', 'Collect overdue debt'];
@@ -2423,7 +2499,7 @@ async function runDeterministicFastPath(fast, ctx, session) {
     return {
       reply: items.length === 0
         ? isFr ? 'Aucun produit à recommander pour le moment.' : 'Nothing needs reordering right now.'
-        : `${isFr ? 'À recommander' : 'Reorder list'} (${items.length}):\n${items.slice(0, 8).map((it) => `- ${it.name}: ${Number(it.stock_quantity ?? 0)} ${isFr ? 'en stock, suggéré' : 'in stock, suggest'} ${it.suggested_quantity}`).join('\n')}`,
+        : `${isFr ? 'À recommander' : 'Reorder list'} (${items.length}):\n${items.slice(0, 8).map((it) => `- ${it.name}: ${Number(it.stock ?? it.stock_quantity ?? 0)} ${isFr ? 'en stock, suggéré' : 'in stock, suggest'} ${it.suggested_quantity}`).join('\n')}`,
       suggestions: isFr ? ['Plan de réapprovisionnement', 'Préparer les bons de commande'] : ['Build replenishment plan', 'Auto-draft purchase orders'],
     };
   }
@@ -2461,9 +2537,9 @@ async function runDeterministicFastPath(fast, ctx, session) {
   }
 
   if (fast.kind === 'pool_status') {
-    const st = aiPool.getPoolStatus();
+    const st = aiPool.getSafeStatusForTenant();
     return {
-      reply: `AI pool: Gemini ${st.gemini.healthyKeys}/${st.gemini.totalKeys}, Groq ${st.groq.healthyKeys}/${st.groq.totalKeys}, OpenRouter ${st.openrouter.totalKeys}, Cerebras ${st.cerebras.totalKeys}, Mistral ${st.mistral.totalKeys}, GitHub ${st.github.totalKeys}. Tokens used: ${st.stats.totalTokens.toLocaleString()} (fast ${st.stats.fastRouted}, reasoning ${st.stats.reasoningRouted}, zero-token ${st.stats.deterministicZeroToken}).`,
+      reply: `AI pool: OpenAI ${st.openai.healthyKeys}/${st.openai.totalKeys}, Gemini ${st.gemini.healthyKeys}/${st.gemini.totalKeys}, Claude ${st.anthropic.healthyKeys}/${st.anthropic.totalKeys}, Groq ${st.groq.healthyKeys}/${st.groq.totalKeys}, OpenRouter ${st.openrouter.totalKeys}, Cerebras ${st.cerebras.totalKeys}, Mistral ${st.mistral.totalKeys}, GitHub ${st.github.totalKeys}.`,
       suggestions: [],
     };
   }
@@ -2471,8 +2547,20 @@ async function runDeterministicFastPath(fast, ctx, session) {
   return null; // navigate & others fall back to the legacy deterministic engine
 }
 
+function slugMemoryKey(text) {
+  const words = String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 2 && !['that', 'the', 'and', 'our', 'que', 'les', 'des', 'nous', 'always', 'toujours'].includes(w))
+    .slice(0, 4);
+  return (words.join('_') || `note_${Date.now().toString(36)}`).slice(0, 60);
+}
+
 // =============================================================================
-// Main Agent Entry Point
+// Main Agent Entry Point (Unified Multi-Provider, Streaming, Persistent)
 // =============================================================================
 
 async function runAgentTurn({
@@ -2485,28 +2573,124 @@ async function runAgentTurn({
   userId,
   role,
   threadId = 'default',
+  conversationId = null,
+  clientTurnId = null,
+  credentialMode = null,
+  provider = null,
+  model = null,
   voiceMode = false,
+  stream = false,
+  onEvent = null,
+  signal = null,
+  persist = true,
 }) {
   const startedAt = Date.now();
-  const cleanMsg = String(message || '').trim().slice(0, 1500);
+  const cleanMsg = String(message || '').trim().slice(0, 4000);
   if (!cleanMsg && !attachment) {
     return { error: 'Message is required', status: 400 };
   }
   const effectiveMsg = cleanMsg || (attachment?.kind === 'image' ? 'Analyze this attached image' : 'Analyze this attached file');
+  const isFr = language === 'fr';
+  const emit = (evt) => {
+    if (typeof onEvent === 'function') {
+      try {
+        onEvent(evt);
+      } catch {
+        // Ignore downstream closed stream errors
+      }
+    }
+  };
 
+  emit({ type: 'status', phase: 'preparing' });
+
+  const requestedConvId = conversationId || (threadId && threadId !== 'default' ? threadId : null);
+  let conv = null;
+  let dbHistory = [];
+  let assistantMsgId = null;
+
+  if (persist && storeId && userId) {
+    try {
+      conv = await ensureConversation({
+        storeId,
+        userId,
+        conversationId: requestedConvId,
+        title: deriveTitle(effectiveMsg),
+        provider,
+        model,
+        credentialMode,
+      });
+      if (conv && !conv.ephemeral) {
+        const existingConv = await getConversation({ storeId, userId, conversationId: conv.id, messageLimit: 40 });
+        dbHistory = existingConv?.messages || [];
+        // Update conversation title on first message if still default
+        if (dbHistory.length === 0 && conv.title === 'New conversation') {
+          await updateConversation({ storeId, userId, conversationId: conv.id, title: deriveTitle(effectiveMsg) }).catch(() => {});
+        }
+        // Persist user turn (deduplicated via clientTurnId)
+        await appendMessage({
+          storeId,
+          conversationId: conv.id,
+          role: 'user',
+          content: effectiveMsg,
+          status: 'completed',
+          clientTurnId,
+        });
+        // Create assistant placeholder row in streaming state so reloads never lose in-progress context
+        const placeholder = await appendMessage({
+          storeId,
+          conversationId: conv.id,
+          role: 'assistant',
+          content: '',
+          status: 'streaming',
+          clientTurnId,
+        });
+        assistantMsgId = placeholder?.row?.id || null;
+      }
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 403) {
+        return { error: err.message || 'Conversation not found', status: err.status };
+      }
+      console.warn('[agent] conversation persistence unavailable, continuing in-memory:', err?.message || err);
+    }
+  }
+
+  const effectiveThreadId = conv?.id || threadId || 'default';
   const [store, storeKeys, memories] = await Promise.all([
     getStoreProfile(storeId),
     getStoreAiKeys(storeId),
     listStoreMemories(storeId),
   ]);
-  const ctx = { storeId, userId, role, language, currentRoute, store, memories, attachment, ...storeKeys };
-  const isFr = language === 'fr';
 
-  const workingCtx = getWorkingContext(storeId, userId, threadId);
+  const workingCtx = getWorkingContext(storeId, userId, effectiveThreadId);
   const route = routeAgentRequest({ message: effectiveMsg, attachment, currentRoute, entityContext: workingCtx });
   if (route.complexity === 'complex') workingCtx.activeGoal = effectiveMsg.slice(0, 160);
 
-  const session = createExecutionSession(ctx, workingCtx);
+  const executionPlan = await resolveExecutionPlan({
+    storeId,
+    userId,
+    requestedMode: credentialMode || conv?.credential_mode || null,
+    requestedProvider: provider || conv?.provider || null,
+    requestedModel: model || conv?.model || null,
+    purpose: 'chat',
+    routingTier: route.modelTier === 'reasoning' ? 'reasoning' : route.modelTier === 'fast' ? 'fast' : 'balanced',
+    aiPool,
+  });
+
+  const ctx = {
+    storeId,
+    userId,
+    role,
+    language,
+    currentRoute,
+    store,
+    memories,
+    attachment,
+    executionPlan,
+    signal,
+    ...storeKeys,
+  };
+
+  const session = createExecutionSession(ctx, workingCtx, { onEvent: emit, signal });
   const llmUsage = { calls: 0, promptTokens: 0, completionTokens: 0 };
   const baselinePrompt = buildDynamicToolBlock(route.selectedPacks);
   const baselineInfo = {
@@ -2515,14 +2699,83 @@ async function runAgentTurn({
     loadedPacks: route.selectedPacks,
   };
 
-  const finalize = (payload, { provider, tier, deterministic = false, model = null, promptInfo = baselineInfo } = {}) => {
+  const finalize = async (
+    payload,
+    {
+      provider: usedProvider,
+      providerId = null,
+      tier = 1,
+      deterministic = false,
+      model: usedModel = null,
+      credentialSource = executionPlan.mode,
+      promptInfo = baselineInfo,
+      status = 'completed',
+      errorCode = null,
+      errorMessage = null,
+      alreadyStreamed = false,
+    } = {}
+  ) => {
+    const failedTools = session.state.executedTools.filter((t) => t.status === 'error');
+    const okTools = session.state.executedTools.filter((t) => t.status === 'ok');
+    let finalStatus = status;
+    if (finalStatus === 'completed' && failedTools.length > 0 && okTools.length > 0) {
+      finalStatus = 'partial';
+    } else if (finalStatus === 'completed' && failedTools.length > 0 && okTools.length === 0 && !session.state.pendingConfirmation) {
+      finalStatus = 'error';
+    }
+
     const reply = String(payload.reply || '').trim() || (isFr ? 'Terminé.' : 'Done.');
     const spoken = payload.spoken_reply ? buildSpokenReply(payload.spoken_reply, language) : buildSpokenReply(reply, language);
-    return {
+    const metrics = buildMetrics({ startedAt, route, llmUsage, session, promptInfo, deterministic, provider: usedProvider, model: usedModel });
+
+    if (session.state.didMutateStore) {
+      publishStoreChange(storeId, ['products', 'inventory', 'sales', 'dues', 'customers', 'purchasing', 'reports']);
+    }
+
+    if (conv && !conv.ephemeral) {
+      await updateMessage({
+        storeId,
+        messageId: assistantMsgId,
+        content: reply,
+        status: finalStatus,
+        provider: usedProvider,
+        model: usedModel,
+        credentialSource,
+        toolCalls: session.state.executedTools.map((t) => ({ name: t.tool, ok: t.status === 'ok', status: t.status, summary: t.summary })),
+        artifacts: session.state.artifacts,
+        usage: { promptTokens: llmUsage.promptTokens, completionTokens: llmUsage.completionTokens, totalTokens: llmUsage.promptTokens + llmUsage.completionTokens },
+        errorCode,
+        errorMessage,
+      }).catch(() => {});
+
+      await updateConversation({
+        storeId,
+        userId,
+        conversationId: conv.id,
+        provider: providerId || conv.provider || executionPlan.preferredProvider || null,
+        model: usedModel || conv.model || executionPlan.preferredModel || null,
+        credentialMode: executionPlan.mode,
+      }).catch(() => {});
+    }
+
+    if (stream && !alreadyStreamed && reply && finalStatus !== 'cancelled') {
+      emit({ type: 'delta', text: reply });
+    }
+
+    const responseObj = {
+      conversation_id: conv?.id || effectiveThreadId,
+      message_id: assistantMsgId,
+      status: finalStatus,
       reply,
       spoken_reply: spoken,
-      provider,
+      provider: usedProvider,
+      provider_id: providerId,
+      model: usedModel,
+      credential_mode: executionPlan.mode,
+      credential_source: credentialSource,
       tier,
+      error_code: errorCode,
+      error_message: errorMessage,
       executed_tools: session.state.executedTools,
       artifacts: session.state.artifacts,
       citations: session.state.citations,
@@ -2532,21 +2785,53 @@ async function runAgentTurn({
       suggestions: Array.isArray(payload.suggestions) ? payload.suggestions.slice(0, 4).map(String) : [],
       plan: session.state.plan,
       voice_mode: Boolean(voiceMode),
-      metrics: buildMetrics({ startedAt, route, llmUsage, session, promptInfo, deterministic, provider, model }),
+      metrics,
     };
+
+    if (finalStatus === 'cancelled') {
+      emit({ type: 'cancelled', response: responseObj });
+    } else if (finalStatus === 'error' && errorCode) {
+      emit({ type: 'error', code: errorCode, message: errorMessage || reply, response: responseObj });
+    } else {
+      emit({ type: 'done', response: responseObj });
+    }
+    return responseObj;
   };
 
-  // 1. Zero-token deterministic fast paths (work with or without cloud keys)
-  if (route.deterministicFastPath) {
+  // Strict BYOK validation: if user explicitly selected BYOK mode and no BYOK key exists, report clearly!
+  if (executionPlan.mode === 'byok' && executionPlan.error) {
+    return finalize(
+      {
+        reply: executionPlan.error.userMessage,
+        suggestions: isFr
+          ? ['Ouvrir Paramètres IA (BYOK)', 'Passer en mode Magida Managed']
+          : ['Open AI Key Settings (BYOK)', 'Switch to Magida Managed AI'],
+      },
+      {
+        provider: 'BYOK Required',
+        tier: 3,
+        status: 'error',
+        errorCode: executionPlan.error.code,
+        errorMessage: executionPlan.error.userMessage,
+      }
+    );
+  }
+
+  // 1. Zero-token deterministic fast paths (skip when user explicitly requested a specific provider in BYOK test/chat? No — keep executive playbooks ultra-reliable!)
+  if (route.deterministicFastPath && !provider) {
     const fast = { ...route.deterministicFastPath, message: effectiveMsg };
-    const cloud = hasAnyCloudKeys(storeKeys);
-    // Executive playbooks always run deterministically; simple lookups do too (cloud tokens add no value)
+    const cloud = hasAnyCloudKeys(storeKeys, executionPlan);
     if (EXECUTIVE_FAST_KINDS.has(fast.kind) || cloud) {
       try {
         const out = await runDeterministicFastPath(fast, ctx, session);
         if (out) {
           aiPool.recordDeterministicTurn({ cacheHits: session.state.cacheHits });
-          return finalize(out, { provider: 'MAGIDA Deterministic Engine (0 tokens)', tier: 0, deterministic: true });
+          return finalize(out, {
+            provider: 'MAGIDA Deterministic Engine (0 tokens)',
+            tier: 0,
+            deterministic: true,
+            credentialSource: 'deterministic',
+          });
         }
       } catch (err) {
         console.warn('[agent] deterministic fast path failed, falling back:', err?.message || err);
@@ -2554,43 +2839,75 @@ async function runAgentTurn({
     }
   }
 
-  // 2. No cloud providers configured: legacy deterministic local engine
-  if (!hasAnyCloudKeys(storeKeys)) {
+  // 2. No cloud providers configured at all: local deterministic offline engine
+  if (!hasAnyCloudKeys(storeKeys, executionPlan)) {
     const legacy = await runOfflineFallbackAgent(effectiveMsg, ctx);
     aiPool.recordDeterministicTurn();
-    const merged = {
-      ...legacy,
-      spoken_reply: buildSpokenReply(legacy.reply, language),
-      plan: (legacy.executed_tools || []).map((t, i) => ({ step: i + 1, tool: t.tool, status: t.status, cached: false, parallel: false, duration_ms: 0, summary: t.summary })),
-      voice_mode: Boolean(voiceMode),
-      metrics: {
-        ...buildMetrics({ startedAt, route, llmUsage, session, promptInfo: baselineInfo, deterministic: true, provider: legacy.provider }),
-        tool_calls: (legacy.executed_tools || []).length,
-      },
-    };
-    return merged;
+    for (const t of legacy.executed_tools || []) {
+      session.state.executedTools.push(t);
+      session.state.plan.push({ step: session.state.plan.length + 1, tool: t.tool, status: t.status, cached: false, parallel: false, duration_ms: 0, summary: t.summary });
+    }
+    for (const a of legacy.artifacts || []) session.state.artifacts.push(a);
+    for (const c of legacy.citations || []) session.state.citations.push(c);
+    for (const ac of legacy.actions || []) session.state.actions.push(ac);
+    for (const v of legacy.visuals || []) session.state.visuals.push(v);
+    return finalize(
+      { reply: legacy.reply, suggestions: legacy.suggestions },
+      { provider: legacy.provider, tier: legacy.tier || 7, deterministic: true, credentialSource: 'local' }
+    );
   }
 
-  // 3. Autonomous ReAct loop with dynamic skills, model routing & parallel batches
-  const snapshot = route.complexity === 'complex' && !attachment
-    ? await buildBusinessContextSnapshot(storeId).catch(() => null)
-    : null;
+  // 3. Autonomous ReAct loop with unified provider plan, dynamic skills, model routing, cancellation & streaming
+  const snapshot =
+    route.complexity === 'complex' && !attachment
+      ? await buildBusinessContextSnapshot(storeId).catch(() => null)
+      : null;
   let loadedPacks = [...route.selectedPacks];
   let promptInfo = buildAgentSystemPrompt(ctx, { selectedPacks: loadedPacks, snapshot, workingCtx });
 
-  const compactHistory = compactConversationHistory(history);
-  const transcript = [compactHistory ? `CONVERSATION:\n${compactHistory}` : '', `USER REQUEST:\n${effectiveMsg}`]
+  // Assemble chronological token-budgeted context (prefer authoritative DB history when present; deduplicate latest message)
+  const rawHistory = dbHistory.length > 0 ? dbHistory : history;
+  const primaryStep = executionPlan.steps[0];
+  const primaryCaps = primaryStep ? getModelCapabilities(primaryStep.provider, primaryStep.model) : { contextWindow: 64000 };
+  const historyBudget = Math.min(4800, Math.max(1600, Math.floor((primaryCaps.contextWindow || 64000) * 0.08)));
+  const assembled = assembleContextHistory({
+    messages: rawHistory,
+    currentUserMessage: effectiveMsg,
+    maxHistoryTokens: historyBudget,
+    maxMessages: 24,
+  });
+
+  const transcript = [
+    assembled.formatted ? `CONVERSATION HISTORY:\n${assembled.formatted}` : '',
+    `USER REQUEST:\n${effectiveMsg}`,
+  ]
     .filter(Boolean)
     .join('\n\n');
 
   const observations = [];
   let lastProvider = 'Local Agent Engine';
+  let lastProviderId = null;
   let lastTier = 7;
   let lastModel = null;
+  let lastCredentialSource = executionPlan.mode;
   let parseFailures = 0;
+  let lastLlmError = null;
 
   for (let step = 0; step < MAX_AGENT_STEPS; step++) {
-    // Rebuild the prompt only when discover_skills loaded new packs
+    if (signal?.aborted) {
+      return finalize(
+        { reply: isFr ? 'Requête annulée par l’utilisateur.' : 'Response generation was cancelled.' },
+        {
+          provider: lastProvider,
+          providerId: lastProviderId,
+          model: lastModel,
+          credentialSource: lastCredentialSource,
+          status: 'cancelled',
+          errorCode: ERROR_CODES.CANCELLED,
+        }
+      );
+    }
+
     if (session.state.extraPacks.size > 0) {
       const merged = Array.from(new Set([...loadedPacks, ...session.state.extraPacks]));
       if (merged.length !== loadedPacks.length) {
@@ -2599,35 +2916,183 @@ async function runAgentTurn({
       }
     }
 
+    emit({ type: 'thinking', step: step + 1, provider: primaryStep?.provider || null, model: primaryStep?.model || null });
+
     const remaining = MAX_AGENT_STEPS - step;
     const prompt = observations.length
-      ? `${transcript}\n\nTOOL OBSERVATIONS:\n${observations.join('\n')}\n\nNext JSON step (${remaining} left). Return "final" as soon as you have enough verified data.`
+      ? `${transcript}\n\nTOOL OBSERVATIONS:\n${observations.join('\n')}\n\nNext JSON step (${remaining} left). Return "final" as soon as you have enough verified data. If any tool failed, report the failure honestly and never claim it succeeded.`
       : transcript;
 
-    const llm = await aiPool.generateCompletion({
+    // Direct streaming path for pure conversational questions (no store tools matched)
+    // OR final synthesis after tool calls in SSE streaming mode!
+    const isDirectConversationalStream =
+      stream &&
+      step === 0 &&
+      observations.length === 0 &&
+      route.directMatchedCount === 0 &&
+      !attachment &&
+      !route.hasEntityRef;
+
+    const shouldStreamSynthesis =
+      isDirectConversationalStream ||
+      (stream && observations.length > 0 && (remaining === 1 || Boolean(session.state.pendingConfirmation)));
+
+    if (shouldStreamSynthesis) {
+      const synthSystemPrompt = isDirectConversationalStream
+        ? `You are MAGIDA AI Assistant for ${ctx.store.name} (${ctx.store.currency}). Respond clearly, accurately, and concisely in ${isFr ? 'French' : 'English'}. Never fabricate store figures that were not retrieved from tools; if the user asks for live store data, let them know what you can look up.`
+        : `You are MAGIDA AI Agent for ${ctx.store.name} (${ctx.store.currency}). Respond clearly and concisely in ${isFr ? 'French' : 'English'} using ONLY verified facts from the tool observations below. If any tool failed, state clearly what failed and never pretend it succeeded. Plain Markdown (no JSON wrapper).`;
+      const streamPrompt = isDirectConversationalStream
+        ? transcript
+        : `${transcript}\n\nVERIFIED TOOL OBSERVATIONS:\n${observations.join('\n')}\n\nWrite the final helpful response directly.`;
+      let streamedAny = false;
+      const streamRes = await aiPool.streamWithPlan(executionPlan, {
+        systemPrompt: synthSystemPrompt,
+        prompt: streamPrompt,
+        temperature: 0.25,
+        maxTokens: 1200,
+        routingTier: route.modelTier === 'reasoning' ? 'reasoning' : 'balanced',
+        signal,
+        onDelta: (chunk) => {
+          streamedAny = true;
+          emit({ type: 'delta', text: chunk });
+        },
+      });
+
+      if (streamRes.cancelled) {
+        return finalize(
+          {
+            reply: streamRes.text || (isFr ? 'Réponse interrompue par l’utilisateur.' : 'Response cancelled by user.'),
+          },
+          {
+            provider: streamRes.provider || lastProvider,
+            providerId: streamRes.providerId || lastProviderId,
+            model: streamRes.model || lastModel,
+            credentialSource: streamRes.credentialSource || lastCredentialSource,
+            status: 'cancelled',
+            errorCode: ERROR_CODES.CANCELLED,
+            alreadyStreamed: streamedAny,
+          }
+        );
+      }
+
+      if (streamRes.streamInterrupted) {
+        return finalize(
+          {
+            reply: streamRes.text || (isFr ? 'Connexion interrompue pendant la génération.' : 'Connection interrupted while streaming response.'),
+          },
+          {
+            provider: streamRes.provider || lastProvider,
+            providerId: streamRes.providerId || lastProviderId,
+            model: streamRes.model || lastModel,
+            credentialSource: streamRes.credentialSource || lastCredentialSource,
+            status: 'partial',
+            errorCode: streamRes.error?.code || ERROR_CODES.NETWORK_ERROR,
+            errorMessage: streamRes.error?.userMessage || 'Stream interrupted before completion.',
+            alreadyStreamed: streamedAny,
+          }
+        );
+      }
+
+      if (streamRes.success && streamRes.text) {
+        llmUsage.calls += 1;
+        llmUsage.promptTokens += Number(streamRes.usage?.promptTokens) || 0;
+        llmUsage.completionTokens += Number(streamRes.usage?.completionTokens) || 0;
+        return finalize(
+          { reply: streamRes.text },
+          {
+            provider: streamRes.provider,
+            providerId: streamRes.providerId,
+            model: streamRes.model,
+            credentialSource: streamRes.credentialSource,
+            tier: 1,
+            promptInfo,
+            alreadyStreamed: streamedAny,
+          }
+        );
+      }
+      // Fall through to honest deterministic completion below if streaming synthesis failed
+      lastLlmError = streamRes.error || lastLlmError;
+      break;
+    }
+
+    const llm = await aiPool.executeWithPlan(executionPlan, {
       systemPrompt: promptInfo.text,
       prompt,
       temperature: 0.2,
-      maxTokens: route.modelTier === 'fast' ? 700 : 1200,
+      maxTokens: route.modelTier === 'fast' ? 750 : 1200,
       responseJson: true,
-      enableModelCascade: true,
       routingTier: route.modelTier === 'reasoning' ? 'reasoning' : route.modelTier === 'fast' ? 'fast' : 'balanced',
-      extraGeminiKeys: storeKeys.extraGeminiKeys,
-      extraGroqKeys: storeKeys.extraGroqKeys,
+      signal,
     });
 
+    if (llm.cancelled) {
+      return finalize(
+        { reply: isFr ? 'Réponse annulée par l’utilisateur.' : 'Response cancelled by user.' },
+        {
+          provider: llm.provider || lastProvider,
+          providerId: llm.providerId || lastProviderId,
+          model: llm.model || lastModel,
+          credentialSource: llm.credentialSource || lastCredentialSource,
+          status: 'cancelled',
+          errorCode: ERROR_CODES.CANCELLED,
+        }
+      );
+    }
+
     if (!llm.success || !llm.text) {
+      lastLlmError = llm.error || null;
       if (session.state.executedTools.length > 0) break;
+
+      // In strict BYOK mode or explicit provider error (401/402/429), surface the real error honestly!
+      if (
+        executionPlan.mode === 'byok' ||
+        (llm.error && [ERROR_CODES.INVALID_KEY, ERROR_CODES.UNAUTHORIZED, ERROR_CODES.QUOTA_EXCEEDED, ERROR_CODES.RATE_LIMITED].includes(llm.error.code))
+      ) {
+        return finalize(
+          {
+            reply: llm.error?.userMessage || (isFr ? 'Le fournisseur IA a renvoyé une erreur.' : 'The AI provider returned an error.'),
+            suggestions: isFr
+              ? ['Vérifier mes clés IA (BYOK)', 'Réessayer']
+              : ['Check AI Provider Settings', 'Retry request'],
+          },
+          {
+            provider: llm.provider || 'AI Provider Error',
+            providerId: llm.error?.provider || null,
+            model: llm.error?.model || null,
+            credentialSource: executionPlan.mode,
+            tier: 3,
+            status: 'error',
+            errorCode: llm.error?.code || ERROR_CODES.PROVIDER_UNAVAILABLE,
+            errorMessage: llm.error?.userMessage || llm.errors?.[0] || 'AI provider failed',
+          }
+        );
+      }
+
       const legacy = await runOfflineFallbackAgent(effectiveMsg, ctx);
-      return { ...legacy, spoken_reply: buildSpokenReply(legacy.reply, language), plan: session.state.plan, metrics: buildMetrics({ startedAt, route, llmUsage, session, promptInfo, deterministic: true, provider: legacy.provider }) };
+      for (const t of legacy.executed_tools || []) session.state.executedTools.push(t);
+      for (const a of legacy.artifacts || []) session.state.artifacts.push(a);
+      for (const v of legacy.visuals || []) session.state.visuals.push(v);
+      return finalize(
+        { reply: legacy.reply, suggestions: legacy.suggestions },
+        {
+          provider: legacy.provider,
+          tier: legacy.tier || 7,
+          deterministic: true,
+          credentialSource: 'local_fallback',
+          errorCode: llm.error?.code || null,
+          errorMessage: llm.error?.userMessage || null,
+        }
+      );
     }
 
     llmUsage.calls += 1;
     llmUsage.promptTokens += Number(llm.usage?.promptTokens) || estimateTokens(promptInfo.text + prompt);
     llmUsage.completionTokens += Number(llm.usage?.completionTokens) || estimateTokens(llm.text);
     lastProvider = llm.provider;
+    lastProviderId = llm.providerId || null;
     lastTier = llm.tier;
     lastModel = llm.model || null;
+    lastCredentialSource = llm.credentialSource || executionPlan.mode;
 
     let decision;
     try {
@@ -2635,7 +3100,17 @@ async function runAgentTurn({
     } catch {
       parseFailures += 1;
       if (parseFailures >= 2 || session.state.executedTools.length === 0) {
-        return finalize({ reply: llm.text.trim() }, { provider: lastProvider, tier: lastTier, model: lastModel, promptInfo });
+        return finalize(
+          { reply: llm.text.trim() },
+          {
+            provider: lastProvider,
+            providerId: lastProviderId,
+            tier: lastTier,
+            model: lastModel,
+            credentialSource: lastCredentialSource,
+            promptInfo,
+          }
+        );
       }
       observations.push('SYSTEM: Your last output was not valid JSON. Respond with strict JSON only.');
       continue;
@@ -2644,7 +3119,14 @@ async function runAgentTurn({
     if (decision?.action === 'final' || (!decision?.tool && !Array.isArray(decision?.calls) && decision?.reply)) {
       return finalize(
         { reply: decision.reply, spoken_reply: decision.spoken_reply, suggestions: decision.suggestions },
-        { provider: lastProvider, tier: lastTier, model: lastModel, promptInfo }
+        {
+          provider: lastProvider,
+          providerId: lastProviderId,
+          tier: lastTier,
+          model: lastModel,
+          credentialSource: lastCredentialSource,
+          promptInfo,
+        }
       );
     }
 
@@ -2659,57 +3141,147 @@ async function runAgentTurn({
     const outputs = await session.executeBatch(calls);
     for (const out of outputs) observations.push(observationFor(out.tool, out.result, out.cached));
 
+    // Bound cumulative observation size so multi-step loops never overflow smaller models
+    while (observations.join('\n').length > 12_000 && observations.length > 2) {
+      observations.shift();
+    }
+
     if (session.state.pendingConfirmation) {
-      // Consequential action staged: stop spending tokens, let the user approve.
       observations.push('SYSTEM: An action is awaiting user approval. Return "final" now.');
     }
   }
 
+  // Honest termination summary — NEVER claim success when tools failed!
   const pc = session.state.pendingConfirmation;
+  const failedTools = session.state.executedTools.filter((t) => t.status === 'error');
+  const okTools = session.state.executedTools.filter((t) => t.status === 'ok');
+
+  let finalReply;
+  let finalStatus = 'completed';
+  let finalErrCode = lastLlmError?.code || null;
+  let finalErrMsg = lastLlmError?.userMessage || null;
+
+  if (pc) {
+    finalReply = isFr
+      ? `Action prête pour approbation : ${pc.summary}. Cliquez sur Approuver et exécuter ci-dessous.`
+      : `Action ready for approval: ${pc.summary}. Click Approve & Run below to execute it.`;
+  } else if (failedTools.length > 0 && okTools.length === 0) {
+    finalStatus = 'error';
+    finalErrCode = finalErrCode || 'tool_execution_failed';
+    finalErrMsg = failedTools.map((t) => `${t.tool}: ${t.summary}`).join('; ');
+    finalReply = isFr
+      ? `L’exécution a échoué : ${finalErrMsg}`
+      : `Tool execution failed: ${finalErrMsg}`;
+  } else if (failedTools.length > 0 && okTools.length > 0) {
+    finalStatus = 'partial';
+    finalErrMsg = failedTools.map((t) => `${t.tool}: ${t.summary}`).join('; ');
+    finalReply = isFr
+      ? `Exécution partielle (${okTools.length} réussie(s), ${failedTools.length} échouée(s)). Échecs : ${finalErrMsg}`
+      : `Partially completed (${okTools.length} succeeded, ${failedTools.length} failed). Failed steps: ${finalErrMsg}`;
+  } else if (session.state.artifacts.length > 0) {
+    finalReply = `Generated ${session.state.artifacts.map((a) => a.title).join(', ')}. Download or print below.`;
+  } else if (lastLlmError) {
+    finalStatus = 'partial';
+    finalReply = lastLlmError.userMessage;
+  } else {
+    finalReply = isFr
+      ? 'Terminé. Consultez les actions exécutées ci-dessous.'
+      : 'Done. Check the executed actions below.';
+  }
+
   return finalize(
+    { reply: finalReply },
     {
-      reply: pc
-        ? isFr
-          ? `Action prête pour approbation : ${pc.summary}. Cliquez sur Approuver et exécuter ci-dessous.`
-          : `Action ready for approval: ${pc.summary}. Click Approve & Run below to execute it.`
-        : session.state.artifacts.length > 0
-          ? `Generated ${session.state.artifacts.map((a) => a.title).join(', ')}. Download or print below.`
-          : isFr
-            ? 'Terminé. Consultez les actions exécutées ci-dessous.'
-            : 'Done. Check the executed actions below.',
-    },
-    { provider: lastProvider, tier: lastTier, model: lastModel, promptInfo }
+      provider: lastProvider,
+      providerId: lastProviderId,
+      tier: lastTier,
+      model: lastModel,
+      credentialSource: lastCredentialSource,
+      promptInfo,
+      status: finalStatus,
+      errorCode: finalErrCode,
+      errorMessage: finalErrMsg,
+    }
   );
 }
 
 async function confirmAgentAction({ token, storeId, userId, role, language = 'en' }) {
-  const payload = verifyConfirmToken(token);
-  if (!payload) {
+  if (typeof token !== 'string' || !token.trim()) {
     return { status: 401, error: 'Confirmation token expired or invalid. Please ask the agent again.' };
   }
-  if (Number(payload.store_id) !== Number(storeId) || Number(payload.user_id) !== Number(userId)) {
-    return { status: 403, error: 'Confirmation token does not match the current user or store.' };
+  const cleanToken = token.trim();
+  let payload = null;
+
+  // Path A: Server-side encrypted confirmation row (preferred; zero secrets ever sent to client)
+  if (cleanToken.startsWith('cfm_')) {
+    try {
+      const claimed = await pool.query(
+        `UPDATE agent_pending_confirmations
+         SET consumed_at = now()
+         WHERE token_id = $1 AND store_id = $2 AND user_id = $3
+           AND consumed_at IS NULL AND expires_at > now()
+         RETURNING token_id, store_id, user_id, tool, summary, encrypted_payload`,
+        [cleanToken, storeId, userId]
+      );
+      if (!claimed.rows[0]) {
+        const exists = await pool.query(
+          'SELECT store_id, user_id, consumed_at, expires_at FROM agent_pending_confirmations WHERE token_id = $1',
+          [cleanToken]
+        );
+        const row = exists.rows[0];
+        if (!row) return { status: 401, error: 'Confirmation token expired or invalid. Please ask the agent again.' };
+        if (Number(row.store_id) !== Number(storeId) || Number(row.user_id) !== Number(userId)) {
+          return { status: 403, error: 'Confirmation token does not match the current user or store.' };
+        }
+        if (row.consumed_at) {
+          return { status: 409, error: 'This action has already been confirmed and executed.' };
+        }
+        return { status: 401, error: 'Confirmation token expired or invalid. Please ask the agent again.' };
+      }
+      const aad = `store:${Number(storeId)}:user:${Number(userId || 0)}:confirm:${cleanToken}`;
+      const decryptedJson = decryptSecret(claimed.rows[0].encrypted_payload, { purpose: 'agent_confirm', aad });
+      payload = JSON.parse(decryptedJson);
+    } catch (err) {
+      if (err?.code !== '42P01') {
+        console.error('[agent] confirmation decryption failed:', err?.message || err);
+        return { status: 401, error: 'Confirmation token expired or invalid. Please ask the agent again.' };
+      }
+    }
   }
 
-  // Enforce strict single-use consumption via revoked_tokens so replaying a
-  // confirmation token can never duplicate bulk price updates, PO receives, or imports.
-  const confirmJti = payload.jti ? `agent_confirm:${payload.jti}` : `agent_confirm:${crypto.createHash('sha256').update(String(token)).digest('hex')}`;
-  const expiresAt = payload.exp ? new Date(payload.exp * 1000) : new Date(Date.now() + 20 * 60 * 1000);
-  const claimed = await pool.query(
-    `INSERT INTO revoked_tokens (jti, user_id, expires_at)
-     VALUES ($1, $2, $3)
-     ON CONFLICT (jti) DO NOTHING
-     RETURNING jti`,
-    [confirmJti, userId || null, expiresAt]
-  );
-  if (!claimed.rows[0]) {
-    return { status: 409, error: 'This action has already been confirmed and executed.' };
+  // Path B: Legacy HS256 JWT confirmation token (kept for backward compatibility & existing tests)
+  if (!payload) {
+    payload = verifyConfirmToken(cleanToken);
+    if (!payload) {
+      return { status: 401, error: 'Confirmation token expired or invalid. Please ask the agent again.' };
+    }
+    if (Number(payload.store_id) !== Number(storeId) || Number(payload.user_id) !== Number(userId)) {
+      return { status: 403, error: 'Confirmation token does not match the current user or store.' };
+    }
+
+    const confirmJti = payload.jti
+      ? `agent_confirm:${payload.jti}`
+      : `agent_confirm:${crypto.createHash('sha256').update(cleanToken).digest('hex')}`;
+    const expiresAt = payload.exp ? new Date(payload.exp * 1000) : new Date(Date.now() + 20 * 60 * 1000);
+    const claimed = await pool.query(
+      `INSERT INTO revoked_tokens (jti, user_id, expires_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (jti) DO NOTHING
+       RETURNING jti`,
+      [confirmJti, userId || null, expiresAt]
+    );
+    if (!claimed.rows[0]) {
+      return { status: 409, error: 'This action has already been confirmed and executed.' };
+    }
   }
 
   const [store, storeKeys] = await Promise.all([getStoreProfile(storeId), getStoreAiKeys(storeId)]);
   const ctx = { storeId, userId, role, language, store, ...storeKeys };
   const result = await executeTool(payload.tool, payload.args, ctx, { confirmed: true });
-  if (!result?.error) invalidateStoreBrainCache(storeId);
+  if (!result?.error) {
+    invalidateStoreBrainCache(storeId);
+    publishStoreChange(storeId, ['products', 'inventory', 'sales', 'dues', 'customers', 'purchasing', 'reports', 'users']);
+  }
   return {
     ok: !result?.error,
     tool: payload.tool,

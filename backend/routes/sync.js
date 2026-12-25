@@ -155,6 +155,17 @@ router.post('/sales', requireAuth, async (req, res) => {
   if (sales.length > 200) {
     return res.status(413).json({ error: 'Too many sales in one batch — send at most 200' });
   }
+  let totalBatchItems = 0;
+  for (const s of sales) {
+    const count = Array.isArray(s?.items) ? s.items.length : 0;
+    if (count > 200) {
+      return res.status(413).json({ error: 'A single sale cannot exceed 200 line items' });
+    }
+    totalBatchItems += count;
+    if (totalBatchItems > 2000) {
+      return res.status(413).json({ error: 'Too many total line items in one sync batch (max 2,000)' });
+    }
+  }
 
   // A device can be shared between shifts: a sale queued by one seller may only
   // reach the server after a different seller has signed in. Attribute the sale

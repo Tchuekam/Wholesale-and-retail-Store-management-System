@@ -5,9 +5,17 @@ const { parseQuestion, SUGGESTIONS, PERIODS } = require('../lib/copilot');
 const forecast = require('../lib/forecast');
 const { buildBriefing } = require('../lib/briefing');
 const { aiPool } = require('../lib/aiFallbackPool');
+const { resolveExecutionPlan } = require('../lib/ai/credentialStore');
 const { wrapRouter } = require('../middleware/asyncHandler');
+const { createRateLimiter } = require('../middleware/rateLimit');
 
 const router = express.Router();
+
+const copilotAskLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  max: 60,
+  message: 'Too many copilot questions in a short period. Please wait a moment.',
+});
 
 // Same timezone discipline as reports.js: "today" means today in the shop.
 const { STORE_TZ: TZ } = require('../lib/storeTime');
@@ -38,7 +46,7 @@ function scoped(period, storeId, col = 's.created_at') {
     params.push(clause.params[0]);
     sql = sql.replace('$OFFSET', `$${params.length}`);
   }
-  return { where: `s.store_id = $1 AND ${sql}`, params };
+  return { where: `s.store_id = $1 AND s.status <> 'voided' AND ${sql}`, params };
 }
 
 /** Product velocity rows joined to supplier, the shape lib/forecast expects. */
@@ -53,13 +61,13 @@ async function loadProductAnalytics(storeId, windowDays = forecast.DEFAULTS.wind
      LEFT JOIN (
        SELECT si.product_id, SUM(si.quantity) AS units
        FROM sale_items si JOIN sales s ON s.id = si.sale_id
-       WHERE s.store_id = $1 AND ${localDate('s.created_at')} > ${today()} - $2::int
+       WHERE s.store_id = $1 AND s.status <> 'voided' AND ${localDate('s.created_at')} > ${today()} - $2::int
        GROUP BY si.product_id
      ) w ON w.product_id = p.id
      LEFT JOIN (
        SELECT si.product_id, MAX(s.created_at) AS last_sold_at
        FROM sale_items si JOIN sales s ON s.id = si.sale_id
-       WHERE s.store_id = $1
+       WHERE s.store_id = $1 AND s.status <> 'voided'
        GROUP BY si.product_id
      ) last ON last.product_id = p.id
      WHERE p.store_id = $1 AND p.active = true`,
@@ -307,7 +315,8 @@ const HANDLERS = {
       params
     );
     // If the question named somebody, answer about them specifically.
-    const subject = q.subject ? rows.find((r) => String(r.label).toLowerCase().includes(q.subject)) : null;
+    const subjectNeedle = q.subject ? String(q.subject).toLowerCase().trim() : '';
+    const subject = subjectNeedle ? rows.find((r) => String(r.label).toLowerCase().includes(subjectNeedle)) : null;
     const lead = subject || rows[0];
     return {
       headline: lead
@@ -333,26 +342,37 @@ const HANDLERS = {
    * most. An explanation, not just a number.
    */
   async sales_drop(storeId, q) {
-    const days = q.period.today ? 7 : Math.max(1, Math.min(Number(q.period.days) || 7, 365));
+    const isSingleOffset = Boolean(q.period?.offset);
+    const offset = isSingleOffset ? Math.max(1, Math.floor(Number(q.period.offset) || 1)) : 0;
+    const days = isSingleOffset ? 1 : q.period.today ? 7 : Math.max(1, Math.min(Number(q.period.days) || 7, 365));
+    const currentCond = isSingleOffset
+      ? `${localDate('s.created_at')} = ${today()} - $2::int`
+      : `${localDate('s.created_at')} > ${today()} - $2::int`;
+    const prevCond = isSingleOffset
+      ? `${localDate('s.created_at')} = ${today()} - ($2::int + 1)`
+      : `${localDate('s.created_at')} > ${today()} - ($2::int * 2) AND ${localDate('s.created_at')} <= ${today()} - $2::int`;
+    const rangeCond = isSingleOffset
+      ? `${localDate('s.created_at')} >= ${today()} - ($2::int + 1) AND ${localDate('s.created_at')} <= ${today()} - $2::int`
+      : `${localDate('s.created_at')} > ${today()} - ($2::int * 2)`;
+    const paramVal = isSingleOffset ? offset : days;
+
     const [totals, movers] = await Promise.all([
       pool.query(
         `SELECT
-           COALESCE(SUM(s.total) FILTER (WHERE ${localDate('s.created_at')} > ${today()} - $2::int), 0) AS current,
-           COALESCE(SUM(s.total) FILTER (WHERE ${localDate('s.created_at')} > ${today()} - ($2::int * 2)
-                                           AND ${localDate('s.created_at')} <= ${today()} - $2::int), 0) AS previous
-         FROM sales s WHERE s.store_id = $1
-           AND ${localDate('s.created_at')} > ${today()} - ($2::int * 2)`,
-        [storeId, days]
+           COALESCE(SUM(s.total) FILTER (WHERE ${currentCond}), 0) AS current,
+           COALESCE(SUM(s.total) FILTER (WHERE ${prevCond}), 0) AS previous
+         FROM sales s WHERE s.store_id = $1 AND s.status <> 'voided'
+           AND ${rangeCond}`,
+        [storeId, paramVal]
       ),
       pool.query(
         `SELECT si.product_name AS label,
-                COALESCE(SUM(si.subtotal) FILTER (WHERE ${localDate('s.created_at')} > ${today()} - $2::int), 0) AS current,
-                COALESCE(SUM(si.subtotal) FILTER (WHERE ${localDate('s.created_at')} > ${today()} - ($2::int * 2)
-                                                    AND ${localDate('s.created_at')} <= ${today()} - $2::int), 0) AS previous
+                COALESCE(SUM(si.subtotal) FILTER (WHERE ${currentCond}), 0) AS current,
+                COALESCE(SUM(si.subtotal) FILTER (WHERE ${prevCond}), 0) AS previous
          FROM sale_items si JOIN sales s ON s.id = si.sale_id
-         WHERE s.store_id = $1 AND ${localDate('s.created_at')} > ${today()} - ($2::int * 2)
+         WHERE s.store_id = $1 AND s.status <> 'voided' AND ${rangeCond}
          GROUP BY si.product_name`,
-        [storeId, days]
+        [storeId, paramVal]
       ),
     ]);
 
@@ -407,9 +427,17 @@ const HANDLERS = {
 // ---------------------------------------------------------------------------
 // POST /api/copilot/ask  { question }
 // ---------------------------------------------------------------------------
-router.post('/ask', requireAuth, requireManager, async (req, res) => {
+router.post('/ask', requireAuth, requireManager, copilotAskLimiter, async (req, res) => {
   const question = typeof req.body?.question === 'string' ? req.body.question.slice(0, 300) : '';
   if (!question.trim()) return res.status(400).json({ error: 'A question is required' });
+
+  const executionPlan = await resolveExecutionPlan({
+    storeId: req.user.store_id,
+    userId: req.user.id,
+    purpose: 'chat',
+    routingTier: 'fast',
+    aiPool,
+  }).catch(() => null);
 
   let parsed = parseQuestion(question);
   let resolvedIntent = parsed.intent;
@@ -417,9 +445,9 @@ router.post('/ask', requireAuth, requireManager, async (req, res) => {
   let providerUsed = 'Local Rule Engine';
 
   // If local confidence is moderate/low, attempt AI understanding
-  if (parsed.confidence < 0.6) {
+  if (parsed.confidence < 0.6 && (!executionPlan || !executionPlan.error)) {
     try {
-      const aiParsed = await aiPool.aiUnderstandQuestion(question);
+      const aiParsed = await aiPool.aiUnderstandQuestion(question, { plan: executionPlan });
       if (aiParsed && HANDLERS[aiParsed.intent]) {
         resolvedIntent = aiParsed.intent;
         providerUsed = aiParsed.provider || 'AI Pool';
@@ -450,24 +478,27 @@ router.post('/ask', requireAuth, requireManager, async (req, res) => {
     // Concurrently or fast-try AI grounded narrative summary
     let aiSummary = null;
     let aiActionTip = null;
-    try {
-      const aiGen = await aiPool.aiGenerateSummary({
-        question,
-        intent: finalIntent,
-        resultData: {
-          headline: result.headline,
-          stats: result.stats,
-          rows: result.rows?.slice(0, 5),
-          insights: result.insights?.slice(0, 5),
-        },
-      });
-      if (aiGen) {
-        aiSummary = aiGen.summary;
-        aiActionTip = aiGen.action_tip;
-        providerUsed = aiGen.provider || providerUsed;
+    if (!executionPlan || !executionPlan.error) {
+      try {
+        const aiGen = await aiPool.aiGenerateSummary({
+          question,
+          intent: finalIntent,
+          plan: executionPlan,
+          resultData: {
+            headline: result.headline,
+            stats: result.stats,
+            rows: result.rows?.slice(0, 5),
+            insights: result.insights?.slice(0, 5),
+          },
+        });
+        if (aiGen) {
+          aiSummary = aiGen.summary;
+          aiActionTip = aiGen.action_tip;
+          providerUsed = aiGen.provider || providerUsed;
+        }
+      } catch (summaryErr) {
+        console.warn('[copilot] AI summary error:', summaryErr.message || summaryErr);
       }
-    } catch (summaryErr) {
-      console.warn('[copilot] AI summary error:', summaryErr.message || summaryErr);
     }
 
     res.json({
@@ -493,7 +524,7 @@ router.get('/suggestions', requireAuth, requireManager, (req, res) => {
 
 /** GET /api/copilot/status — diagnostic health and fallback telemetry for AI provider pool. */
 router.get('/status', requireAuth, requireManager, (req, res) => {
-  res.json(aiPool.getPoolStatus());
+  res.json(typeof aiPool.getSafeStatusForTenant === 'function' ? aiPool.getSafeStatusForTenant() : aiPool.getPoolStatus());
 });
 
 module.exports = wrapRouter(router);

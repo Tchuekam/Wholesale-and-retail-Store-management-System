@@ -1055,6 +1055,205 @@ BEGIN
   ALTER TABLE proformas DROP CONSTRAINT IF EXISTS proformas_local_id_key;
 END $$;
 
+-- =============================================================================
+-- MERCY PAY PAYMENT GATEWAY (Mobile Money USSD Push, Hosted Checkout, Links,
+-- Refunds, Payouts & Cryptographically Signed Webhooks)
+-- =============================================================================
+
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS mercy_pay_api_key TEXT;
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS mercy_pay_webhook_secret TEXT;
+ALTER TABLE stores ADD COLUMN IF NOT EXISTS mercy_pay_enabled BOOLEAN NOT NULL DEFAULT true;
+
+CREATE TABLE IF NOT EXISTS payment_transactions (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  gateway TEXT NOT NULL DEFAULT 'mercy_pay',
+  gateway_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'direct_charge',
+  livemode BOOLEAN NOT NULL DEFAULT false,
+  amount NUMERIC(14,2) NOT NULL DEFAULT 0,
+  fee_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
+  net_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'XAF',
+  payment_method TEXT,
+  provider TEXT,
+  country TEXT DEFAULT 'CMR',
+  payer_phone TEXT,
+  payer_name TEXT,
+  payer_email TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  checkout_url TEXT,
+  reference TEXT,
+  sale_id INTEGER REFERENCES sales(id) ON DELETE SET NULL,
+  due_id INTEGER REFERENCES dues(id) ON DELETE SET NULL,
+  proforma_id INTEGER REFERENCES proformas(id) ON DELETE SET NULL,
+  idempotency_key TEXT,
+  metadata JSONB,
+  raw_response JSONB,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (store_id, gateway, gateway_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_payment_tx_store_created ON payment_transactions(store_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_payment_tx_due ON payment_transactions(due_id) WHERE due_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_payment_tx_sale ON payment_transactions(sale_id) WHERE sale_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_payment_tx_idempotency ON payment_transactions(store_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS payment_webhook_events (
+  event_id TEXT PRIMARY KEY,
+  store_id INTEGER REFERENCES stores(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  livemode BOOLEAN NOT NULL DEFAULT false,
+  payload JSONB,
+  processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_payment_webhooks_store ON payment_webhook_events(store_id, processed_at DESC);
+
+-- =============================================================================
+-- MULTI-PROVIDER AI INFRASTRUCTURE, ENCRYPTED BYOK CREDENTIALS & PERSISTENT
+-- AGENT CONVERSATIONS (Production Reliability & Security Hardening)
+-- =============================================================================
+
+-- Encrypted-at-rest BYOK API credentials.
+-- `scope = 'user'`  (user_id IS NOT NULL) = personal key scoped strictly to (store_id, user_id).
+-- `scope = 'store'` (user_id IS NULL)     = store-wide shared key managed by a store admin.
+-- Ciphertext uses AES-256-GCM (backend/lib/cryptoSecrets.js); raw keys are NEVER
+-- stored in plaintext, logged, returned in responses, or exported in backups.
+CREATE TABLE IF NOT EXISTS ai_provider_credentials (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  scope TEXT NOT NULL DEFAULT 'user',
+  provider TEXT NOT NULL,
+  label TEXT,
+  encrypted_key TEXT NOT NULL,
+  key_masked TEXT,
+  key_fingerprint TEXT,
+  default_model TEXT,
+  validation_status TEXT NOT NULL DEFAULT 'unverified',
+  validation_error TEXT,
+  last_validated_at TIMESTAMPTZ,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE ai_provider_credentials DROP CONSTRAINT IF EXISTS ai_provider_credentials_scope_check;
+ALTER TABLE ai_provider_credentials ADD CONSTRAINT ai_provider_credentials_scope_check
+  CHECK (scope IN ('user', 'store'));
+
+ALTER TABLE ai_provider_credentials DROP CONSTRAINT IF EXISTS ai_provider_credentials_provider_check;
+ALTER TABLE ai_provider_credentials ADD CONSTRAINT ai_provider_credentials_provider_check
+  CHECK (provider IN ('openai', 'gemini', 'anthropic', 'groq', 'openrouter', 'cerebras', 'mistral', 'github'));
+
+ALTER TABLE ai_provider_credentials DROP CONSTRAINT IF EXISTS ai_provider_credentials_validation_check;
+ALTER TABLE ai_provider_credentials ADD CONSTRAINT ai_provider_credentials_validation_check
+  CHECK (validation_status IN ('unverified', 'valid', 'invalid', 'quota_exceeded'));
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_creds_user_provider
+  ON ai_provider_credentials(store_id, user_id, provider) WHERE scope = 'user' AND user_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_creds_store_provider
+  ON ai_provider_credentials(store_id, provider) WHERE scope = 'store' AND user_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_ai_creds_store ON ai_provider_credentials(store_id, provider);
+
+-- Per-user AI routing preferences inside a store:
+--   credential_mode = 'platform' -> Developer-Managed AI infrastructure ONLY
+--   credential_mode = 'byok'     -> User/Store BYOK keys ONLY (strictly enforced)
+--   credential_mode = 'auto'     -> Prefer active BYOK key, fall back to Developer-Managed
+CREATE TABLE IF NOT EXISTS ai_user_preferences (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  credential_mode TEXT NOT NULL DEFAULT 'auto',
+  preferred_provider TEXT,
+  preferred_model TEXT,
+  fallback_enabled BOOLEAN NOT NULL DEFAULT true,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (store_id, user_id)
+);
+
+ALTER TABLE ai_user_preferences DROP CONSTRAINT IF EXISTS ai_user_preferences_mode_check;
+ALTER TABLE ai_user_preferences ADD CONSTRAINT ai_user_preferences_mode_check
+  CHECK (credential_mode IN ('platform', 'byok', 'auto'));
+
+-- Persistent, owner-isolated AI Agent conversations.
+CREATE TABLE IF NOT EXISTS agent_conversations (
+  id TEXT PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT 'New conversation',
+  provider TEXT,
+  model TEXT,
+  credential_mode TEXT,
+  working_context JSONB NOT NULL DEFAULT '{}'::jsonb,
+  archived BOOLEAN NOT NULL DEFAULT false,
+  summary TEXT,
+  message_count INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE agent_conversations ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT false;
+
+CREATE INDEX IF NOT EXISTS idx_agent_conv_store_user
+  ON agent_conversations(store_id, user_id, updated_at DESC);
+
+-- Ordered, deduplicated messages for each conversation.
+CREATE TABLE IF NOT EXISTS agent_messages (
+  id BIGSERIAL PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'completed',
+  client_turn_id TEXT,
+  provider TEXT,
+  model TEXT,
+  credential_source TEXT,
+  tool_calls JSONB NOT NULL DEFAULT '[]'::jsonb,
+  artifacts JSONB NOT NULL DEFAULT '[]'::jsonb,
+  usage JSONB,
+  error_code TEXT,
+  error_message TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE agent_messages DROP CONSTRAINT IF EXISTS agent_messages_role_check;
+ALTER TABLE agent_messages ADD CONSTRAINT agent_messages_role_check
+  CHECK (role IN ('user', 'assistant', 'system'));
+
+ALTER TABLE agent_messages DROP CONSTRAINT IF EXISTS agent_messages_status_check;
+ALTER TABLE agent_messages ADD CONSTRAINT agent_messages_status_check
+  CHECK (status IN ('streaming', 'completed', 'partial', 'error', 'cancelled'));
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_msg_turn_role
+  ON agent_messages(conversation_id, client_turn_id, role) WHERE client_turn_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_msg_conv_created
+  ON agent_messages(conversation_id, created_at ASC, id ASC);
+
+-- Server-side encrypted pending confirmation actions so sensitive arguments
+-- (such as hashed staff PINs) never leave the server in browser-readable JWTs.
+CREATE TABLE IF NOT EXISTS agent_pending_confirmations (
+  token_id TEXT PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL,
+  tool TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  encrypted_payload TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_confirm_expires
+  ON agent_pending_confirmations(expires_at);
+
+
 
 
 

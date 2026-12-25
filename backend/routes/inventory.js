@@ -14,8 +14,8 @@ const MAX_QUANTITY = 999999;
 
 // GET /api/inventory/movements?product_id=&type=&from=&to=&limit=&offset=
 router.get('/movements', requireAuth, requireManager, async (req, res) => {
-  const limit = Math.max(1, Math.min(Number(req.query.limit) || 50, 200));
-  const offset = Math.max(0, Number(req.query.offset) || 0);
+  const limit = Math.max(1, Math.min(Math.floor(Number(req.query.limit) || 50), 200));
+  const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
 
   const filters = ['m.store_id = $1'];
   const params = [req.user.store_id];

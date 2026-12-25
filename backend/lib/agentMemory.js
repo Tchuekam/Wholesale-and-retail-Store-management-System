@@ -165,11 +165,15 @@ function recordEntitiesFromToolResult(workingCtx, toolName, result) {
 
   // Purchase orders
   if (result.purchase_order && typeof result.purchase_order === 'object') {
-    pos.push({ id: result.purchase_order.id, po_number: result.purchase_order.po_number, supplier_name: result.purchase_order.supplier_name });
+    pos.push({
+      id: result.purchase_order.id,
+      po_number: result.purchase_order.reference || result.purchase_order.po_number,
+      supplier_name: result.purchase_order.supplier_name,
+    });
   }
   if (Array.isArray(result.purchase_orders)) {
     for (const p of result.purchase_orders.slice(0, 5)) {
-      if (p?.id) pos.push({ id: p.id, po_number: p.po_number, supplier_name: p.supplier_name });
+      if (p?.id) pos.push({ id: p.id, po_number: p.reference || p.po_number, supplier_name: p.supplier_name });
     }
   }
 
@@ -272,6 +276,7 @@ function buildSpokenReply(reply, language = 'en') {
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/g, '')
+    .replace(/(?:^|\n)\s*\d+\.\s+/g, ' ')
     .replace(/[*_`#>|]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();

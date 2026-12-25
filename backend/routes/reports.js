@@ -514,8 +514,8 @@ router.get('/breakdown', requireAuth, requireManager, async (req, res) => {
 
 // GET /api/reports/sales/list?from&to&seller_id&payment_method&q&limit&offset
 router.get('/sales/list', requireAuth, requireManager, async (req, res) => {
-  const limit = Math.max(1, Math.min(Number(req.query.limit) || 25, 100));
-  const offset = Math.max(0, Number(req.query.offset) || 0);
+  const limit = Math.max(1, Math.min(Math.floor(Number(req.query.limit) || 25), 100));
+  const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
 
   const filters = ['s.store_id = $1'];
   const params = [req.user.store_id];
@@ -568,7 +568,9 @@ router.get('/sales/list', requireAuth, requireManager, async (req, res) => {
       [...params, limit, offset]
     ),
     pool.query(
-      `SELECT COUNT(*) AS total, COALESCE(SUM(s.total), 0) AS revenue FROM sales s WHERE ${where}`,
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(s.total) FILTER (WHERE s.status <> 'voided'), 0) AS revenue
+       FROM sales s WHERE ${where}`,
       params
     ),
   ]);
@@ -594,10 +596,11 @@ router.get('/my-sales', requireAuth, requireUserSession, async (req, res) => {
      ORDER BY s.created_at DESC`,
     [req.user.id, req.user.store_id]
   );
+  const activeRows = rows.filter((r) => r.status !== 'voided');
   res.json({
     sales: rows,
-    total_today: rows.reduce((sum, r) => sum + Number(r.total), 0),
-    count_today: rows.length,
+    total_today: activeRows.reduce((sum, r) => sum + Number(r.total), 0),
+    count_today: activeRows.length,
   });
 });
 

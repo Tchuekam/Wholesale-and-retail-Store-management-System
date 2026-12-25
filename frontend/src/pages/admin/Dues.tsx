@@ -19,7 +19,11 @@ import {
   ChevronDown,
   ChevronUp,
   WifiOff,
+  Link2,
+  Copy,
+  ExternalLink,
 } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
 import { api, shouldFallBackOffline } from '../../lib/api';
 import { db } from '../../db/dexie';
 import {
@@ -161,6 +165,14 @@ export default function Dues() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [payingDue, setPayingDue] = useState<DueRow | null>(null);
+  const [payLinkModal, setPayLinkModal] = useState<{
+    due: DueRow;
+    url: string;
+    whatsappUrl: string | null;
+    gatewayId: string;
+  } | null>(null);
+  const [linkBusyId, setLinkBusyId] = useState<number | null>(null);
+  const [checkingPayLink, setCheckingPayLink] = useState(false);
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [paymentsByDue, setPaymentsByDue] = useState<Record<number, DuePayment[]>>({});
   const [historyState, setHistoryState] = useState<Record<number, 'loading' | 'failed'>>({});
@@ -469,9 +481,126 @@ export default function Dues() {
               onToggleHistory={() => toggleHistory(d.id)}
               onRetryHistory={() => loadHistory(d.id)}
               onPay={() => setPayingDue(d)}
+              onCreatePayLink={
+                !offline && d.due_type === 'receivable' && Number(d.balance_due) > 0
+                  ? async () => {
+                      if (linkBusyId) return;
+                      setLinkBusyId(d.id);
+                      try {
+                        const res = await api.post<{
+                          ok: boolean;
+                          url: string;
+                          whatsapp_url: string | null;
+                          transaction: { gateway_id: string };
+                        }>('/payments/payment-link', { due_id: d.id }, { timeout: 15_000, noRetry: true });
+                        setPayLinkModal({
+                          due: d,
+                          url: res.url,
+                          whatsappUrl: res.whatsapp_url,
+                          gatewayId: res.transaction.gateway_id,
+                        });
+                      } catch (err: any) {
+                        toast.error(err?.message || t('mercy.loadFailed'));
+                      } finally {
+                        setLinkBusyId(null);
+                      }
+                    }
+                  : undefined
+              }
+              payLinkBusy={linkBusyId === d.id}
               onDelete={() => handleDeleteDue(d)}
             />
           ))}
+        </div>
+      )}
+
+      {payLinkModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
+          <div className="card max-w-md w-full p-5 space-y-4 text-center">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-left min-w-0">
+                <h3 className="font-display font-bold text-base text-ink-900 truncate">
+                  {t('mercy.duePayLinkTitle')}
+                </h3>
+                <p className="text-xs text-stone-500 truncate">
+                  {payLinkModal.due.party_name} · {formatMoney(Number(payLinkModal.due.balance_due))}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPayLinkModal(null)}
+                aria-label={t('common.close')}
+                className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 flex items-center justify-center shrink-0"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="p-2.5 bg-white rounded-2xl border-2 border-stone-200 inline-flex items-center justify-center">
+              <QRCodeSVG value={payLinkModal.url} size={184} level="M" includeMargin />
+            </div>
+
+            <p className="text-xs text-stone-600 leading-relaxed">{t('mercy.duePayLinkHint')}</p>
+
+            <div className="flex items-center gap-2 rounded-xl bg-stone-50 border border-stone-200 px-3 py-2 text-left">
+              <span className="font-mono text-[11px] text-ink-900 truncate flex-1">{payLinkModal.url}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard
+                    ?.writeText(payLinkModal.url)
+                    .then(() => toast.success(t('agent.copied')))
+                    .catch(() => {});
+                }}
+                className="btn-secondary text-[11px] !py-1 !px-2.5 rounded-lg shrink-0"
+              >
+                <Copy size={11} />
+                <span>{t('agent.copy')}</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap justify-center gap-2">
+              {payLinkModal.whatsappUrl && (
+                <a
+                  href={payLinkModal.whatsappUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn-primary text-xs !py-2 !px-3.5"
+                >
+                  <ExternalLink size={13} />
+                  <span>{t('mercy.sendWhatsApp')}</span>
+                </a>
+              )}
+              <button
+                type="button"
+                disabled={checkingPayLink}
+                onClick={async () => {
+                  setCheckingPayLink(true);
+                  try {
+                    const st = await api.get<{ status: string; reconciled?: { due_settled?: boolean } }>(
+                      `/payments/transactions/${encodeURIComponent(payLinkModal.gatewayId)}/status`,
+                      { timeout: 10_000, noRetry: true }
+                    );
+                    if (st.status === 'succeeded') {
+                      toast.success(t('mercy.duePaidVerified'));
+                      setPayLinkModal(null);
+                      loadDues();
+                    } else {
+                      toast.info(t('mercy.dueStillPending'));
+                    }
+                  } catch (err: any) {
+                    toast.error(err?.message || t('mercy.loadFailed'));
+                  } finally {
+                    setCheckingPayLink(false);
+                  }
+                }}
+                className="btn-secondary text-xs !py-2 !px-3.5 rounded-full"
+              >
+                {checkingPayLink ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                <span>{t('mercy.checkNow')}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -630,6 +759,8 @@ function DueCard({
   onToggleHistory,
   onRetryHistory,
   onPay,
+  onCreatePayLink,
+  payLinkBusy,
   onDelete,
 }: {
   due: DueRow;
@@ -640,6 +771,8 @@ function DueCard({
   onToggleHistory: () => void;
   onRetryHistory: () => void;
   onPay: () => void;
+  onCreatePayLink?: () => void;
+  payLinkBusy?: boolean;
   onDelete: () => void;
 }) {
   const total = Number(d.total_amount) || 0;
@@ -721,6 +854,17 @@ function DueCard({
         </button>
 
         <div className="flex items-center gap-2">
+          {onCreatePayLink && (
+            <button
+              type="button"
+              onClick={onCreatePayLink}
+              disabled={payLinkBusy}
+              className="btn-secondary !min-h-[36px] !px-3 rounded-full text-xs"
+            >
+              {payLinkBusy ? <Loader2 size={13} className="animate-spin" /> : <Link2 size={13} aria-hidden="true" />}
+              <span>{t('mercy.duePayLink')}</span>
+            </button>
+          )}
           {balance > 0 && (
             <button type="button" onClick={onPay} className="btn-primary !min-h-[36px] !px-3.5">
               <Wallet size={13} aria-hidden="true" /> {t('dues.recordPayment')}

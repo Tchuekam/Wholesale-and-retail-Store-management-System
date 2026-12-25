@@ -37,29 +37,93 @@ function safeUrl(raw) {
   return null;
 }
 
+function expandIpv6ToWords(ip) {
+  const withoutZone = String(ip || '').split('%')[0].toLowerCase().trim();
+  if (!net.isIPv6(withoutZone)) return null;
+  let working = withoutZone;
+  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1) to two 16-bit hex words
+  const lastColon = working.lastIndexOf(':');
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes('.')) {
+    const v4 = working.slice(lastColon + 1).split('.').map(Number);
+    if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = working.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 0) return null;
+  const full = halves.length === 2 ? [...left, ...Array(missing).fill('0'), ...right] : left;
+  if (full.length !== 8) return null;
+  const words = full.map((h) => parseInt(h, 16));
+  if (words.some((w) => !Number.isInteger(w) || w < 0 || w > 0xffff)) return null;
+  return words;
+}
+
+function isPrivateIpv4Octets(a, b, c, d) {
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true; // Cloud metadata & link-local
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking 198.18.0.0/15
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a >= 224) return true; // Multicast / reserved
+  return false;
+}
+
 function isPrivateIp(ip) {
   if (!ip || typeof ip !== 'string') return true;
-  const clean = ip.toLowerCase().replace(/^::ffff:/, '');
-  if (net.isIPv4(clean)) {
-    const parts = clean.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true; // AWS/GCP/Cloud metadata & link-local
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // Multicast / reserved
-    return false;
+  const raw = ip.toLowerCase().trim().replace(/^\[|\]$/g, '').split('%')[0];
+  if (net.isIPv4(raw)) {
+    const parts = raw.split('.').map(Number);
+    return parts.length !== 4 || isPrivateIpv4Octets(parts[0], parts[1], parts[2], parts[3]);
   }
-  if (net.isIPv6(clean)) {
-    if (clean === '::' || clean === '::1') return true;
-    if (clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe8') || clean.startsWith('fe9') || clean.startsWith('fea') || clean.startsWith('feb')) {
-      return true;
+  const words = expandIpv6ToWords(raw);
+  if (!words) return true;
+  // Unspecified :: and loopback ::1 (including uncompressed 0:0:0:0:0:0:0:1)
+  const firstSixZero = words.slice(0, 6).every((w) => w === 0);
+  if (firstSixZero && words[6] === 0 && (words[7] === 0 || words[7] === 1)) return true;
+  // IPv4-mapped ::ffff:0:0/96 (both dotted and hex forms like ::ffff:7f00:1) and IPv4-compatible ::/96
+  if (words.slice(0, 5).every((w) => w === 0) && (words[5] === 0xffff || words[5] === 0)) {
+    const a = (words[6] >> 8) & 0xff;
+    const b = words[6] & 0xff;
+    const c = (words[7] >> 8) & 0xff;
+    const d = words[7] & 0xff;
+    if (words[5] === 0xffff || isPrivateIpv4Octets(a, b, c, d)) {
+      return isPrivateIpv4Octets(a, b, c, d);
     }
-    return false;
   }
-  return true;
+  // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+  if (words[0] === 0x0064 && words[1] === 0xff9b) return true;
+  // 6to4 2002::/16 (check embedded IPv4 or block private)
+  if (words[0] === 0x2002) {
+    const a = (words[1] >> 8) & 0xff;
+    const b = words[1] & 0xff;
+    const c = (words[2] >> 8) & 0xff;
+    const d = words[2] & 0xff;
+    if (isPrivateIpv4Octets(a, b, c, d)) return true;
+  }
+  // Teredo 2001:0000::/32 and documentation 2001:db8::/32
+  if (words[0] === 0x2001 && (words[1] === 0x0000 || words[1] === 0x0db8)) return true;
+  // Unique local fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
+  if ((words[0] & 0xfe00) === 0xfc00) return true;
+  if ((words[0] & 0xffc0) === 0xfe80) return true;
+  if ((words[0] & 0xffc0) === 0xfec0) return true;
+  if ((words[0] & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function composeSignal(timeoutMs, externalSignal) {
+  const t = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return t;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([t, externalSignal]);
+  return externalSignal;
 }
 
 function isBlockedHostname(hostname) {
@@ -104,6 +168,9 @@ async function assertPublicHttpsUrl(rawUrl) {
   }
   if (u.protocol !== 'https:') {
     return { ok: false, error: 'Only public HTTPS URLs can be read' };
+  }
+  if (u.port && u.port !== '443') {
+    return { ok: false, error: 'Only standard HTTPS port 443 is allowed' };
   }
   if (u.username || u.password) {
     return { ok: false, error: 'URLs with embedded credentials are not allowed' };
@@ -280,7 +347,7 @@ async function performWebResearch(query, { language = 'en', extraGeminiKeys = []
 /**
  * Safely fetch and extract readable text from a public HTTPS webpage.
  */
-async function fetchWebPage(rawUrl) {
+async function fetchWebPage(rawUrl, { signal } = {}) {
   const check = await assertPublicHttpsUrl(rawUrl);
   if (!check.ok) return { ok: false, error: check.error };
 
@@ -292,7 +359,7 @@ async function fetchWebPage(rawUrl) {
         'User-Agent': 'Mozilla/5.0 (compatible; MagidaStoreAgent/2.0)',
         Accept: 'text/html,text/plain,application/json;q=0.8',
       },
-      signal: AbortSignal.timeout(10_000),
+      signal: composeSignal(10_000, signal),
     });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
@@ -304,7 +371,7 @@ async function fetchWebPage(rawUrl) {
           method: 'GET',
           redirect: 'manual',
           headers: { 'User-Agent': 'Mozilla/5.0 (compatible; MagidaStoreAgent/2.0)', Accept: 'text/html,text/plain' },
-          signal: AbortSignal.timeout(10_000),
+          signal: composeSignal(10_000, signal),
         });
         if (!res2.ok) return { ok: false, error: `HTTP ${res2.status}` };
         const ct2 = String(res2.headers.get('content-type') || '').toLowerCase();

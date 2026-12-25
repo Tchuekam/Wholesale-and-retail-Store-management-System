@@ -40,8 +40,14 @@ import {
   Sliders,
   Layers,
   Cpu,
+  Square,
+  RotateCcw,
+  Check,
+  AlertTriangle,
+  ShieldCheck,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, buildIdentityHeaders } from '../lib/api';
+import { getApiBase } from '../lib/serverUrl';
 import { useAuth } from '../lib/auth';
 import { useI18n, type TranslationKey } from '../lib/i18n';
 import { useToast } from './ui/Toast';
@@ -142,9 +148,15 @@ export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  status?: 'streaming' | 'completed' | 'partial' | 'error' | 'cancelled';
+  error_code?: string | null;
+  error_message?: string | null;
+  retry_prompt?: string | null;
   spoken_reply?: string;
   attachment_name?: string;
   provider?: string;
+  model?: string | null;
+  credential_source?: string | null;
   executed_tools?: AgentToolLog[];
   plan?: AgentPlanStep[];
   metrics?: AgentMetrics;
@@ -162,6 +174,76 @@ interface ChatThread {
   title: string;
   updated_at: string;
   messages: AgentMessage[];
+  server_synced?: boolean;
+  messages_loaded?: boolean;
+  provider?: string | null;
+  model?: string | null;
+  credential_mode?: string | null;
+}
+
+interface ProviderModelInfo {
+  id: string;
+  name: string;
+  tier: string;
+  context_window: number;
+  max_output_tokens: number;
+  capabilities: {
+    streaming?: boolean;
+    nativeTools?: boolean;
+    jsonMode?: boolean;
+    vision?: boolean;
+    googleSearch?: boolean;
+  };
+}
+
+interface MaskedCredentialInfo {
+  id: number | null;
+  scope: 'user' | 'store';
+  provider: string;
+  label?: string | null;
+  key_masked: string;
+  default_model?: string | null;
+  validation_status: string;
+  validation_error?: string | null;
+  last_validated_at?: string | null;
+}
+
+interface ProviderCatalogItem {
+  id: string;
+  name: string;
+  primary_tier: boolean;
+  key_prefix_hint: string;
+  docs_url: string;
+  default_model: string;
+  supports_vision: boolean;
+  supports_streaming: boolean;
+  platform_available: boolean;
+  platform_healthy: boolean;
+  platform_default_model: string;
+  user_byok: MaskedCredentialInfo | null;
+  store_byok: MaskedCredentialInfo | null;
+  byok_configured: boolean;
+  available_in_auto: boolean;
+  models: ProviderModelInfo[];
+}
+
+interface UserAiPreferences {
+  credential_mode: 'auto' | 'platform' | 'byok';
+  preferred_provider: string | null;
+  preferred_model: string | null;
+  fallback_enabled: boolean;
+}
+
+interface ProviderOverview {
+  preferences: UserAiPreferences;
+  platform_ai_available: boolean;
+  byok_ai_available: boolean;
+  providers: ProviderCatalogItem[];
+}
+
+interface ActiveStreamMeta {
+  phase: 'preparing' | 'thinking' | 'tool' | 'streaming';
+  activeTool?: string;
 }
 
 interface SkillItem {
@@ -323,8 +405,10 @@ export function AgentChatPanel({
   const location = useLocation();
 
   const storeId = store?.id || 1;
-  const threadsKey = `magida_agent_threads_${storeId}`;
-  const legacyKey = `magida_agent_history_${storeId}`;
+  const userId = user?.id || 0;
+  // Scope local conversation cache by BOTH storeId and userId so shared shop terminals never leak chats across users
+  const threadsKey = `magida_agent_threads_${storeId}_${userId}`;
+  const legacyKey = `magida_agent_history_${storeId}_${userId}`;
 
   const [threads, setThreads] = useState<ChatThread[]>(() => loadThreads(threadsKey, legacyKey));
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
@@ -335,16 +419,23 @@ export function AgentChatPanel({
 
   const [input, setInput] = useState('');
   const [attachment, setAttachment] = useState<AgentAttachment | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [activeStreams, setActiveStreams] = useState<Record<string, ActiveStreamMeta>>({});
   const [confirmBusyId, setConfirmBusyId] = useState<string | null>(null);
 
   const [activeModal, setActiveModal] = useState<'none' | 'pool' | 'memories' | 'skills'>('none');
   const [pool, setPool] = useState<PoolSnapshot | null>(null);
+  const [providerOverview, setProviderOverview] = useState<ProviderOverview | null>(null);
+  const [selectedConfigProvider, setSelectedConfigProvider] = useState<string>('openai');
+  const [byokKeyInput, setByokKeyInput] = useState('');
+  const [byokScope, setByokScope] = useState<'user' | 'store'>('user');
+  const [validatingKey, setValidatingKey] = useState(false);
+  const [validationFeedback, setValidationFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [savingByok, setSavingByok] = useState(false);
+  const [removingByok, setRemovingByok] = useState(false);
+  const [savingPrefs, setSavingPrefs] = useState(false);
+
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [skillQuery, setSkillQuery] = useState('');
-  const [geminiKeyInput, setGeminiKeyInput] = useState('');
-  const [groqKeyInput, setGroqKeyInput] = useState('');
-  const [savingKeys, setSavingKeys] = useState(false);
   const [memories, setMemories] = useState<StoreMemoryItem[]>([]);
   const [proactiveAlerts, setProactiveAlerts] = useState<ProactiveAlert[]>([]);
   const [proactiveLoading, setProactiveLoading] = useState(false);
@@ -357,12 +448,29 @@ export function AgentChatPanel({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastExternalPromptId = useRef<number>(0);
+  const streamControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const ctrl of streamControllersRef.current.values()) {
+        try {
+          ctrl.abort();
+        } catch {}
+      }
+      streamControllersRef.current.clear();
+    };
+  }, []);
 
   const activeThread = useMemo(
     () => (activeThreadId ? threads.find((th) => th.id === activeThreadId) || null : null),
     [threads, activeThreadId]
   );
   const messages = activeThread?.messages || [];
+  const activeStream = activeThreadId ? activeStreams[activeThreadId] || null : null;
+  const loading = Boolean(activeStream);
 
   const speechSupported =
     typeof window !== 'undefined' &&
@@ -399,13 +507,13 @@ export function AgentChatPanel({
 
   useEffect(() => () => stopSpeaking(), [stopSpeaking]);
 
-  // Reload threads when user switches store
+  // Reload threads when user switches store or account
   useEffect(() => {
     setThreads(loadThreads(threadsKey, legacyKey));
     setActiveThreadId(null);
   }, [threadsKey, legacyKey]);
 
-  // Persist threads slimly to localStorage
+  // Persist threads slimly to user+store-scoped localStorage
   useEffect(() => {
     try {
       const slim = threads.slice(0, 30).map((th) => ({
@@ -419,31 +527,143 @@ export function AgentChatPanel({
     } catch {}
   }, [threads, threadsKey]);
 
-  // Auto-scroll conversation
+  // Auto-scroll conversation on new messages or streaming chunks
+  const lastMsgLen = messages[messages.length - 1]?.content?.length || 0;
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages.length, loading]);
+  }, [messages.length, lastMsgLen, loading]);
 
   const loadPoolStatus = useCallback(async () => {
     try {
       const res = await api.get<PoolSnapshot>('/agent/status', { timeout: 6000, noRetry: true });
-      setPool(res);
+      if (mountedRef.current) setPool(res);
     } catch {}
   }, []);
+
+  const loadProviders = useCallback(async () => {
+    try {
+      const res = await api.get<ProviderOverview>('/agent/providers', { timeout: 6000, noRetry: true });
+      if (!mountedRef.current || !res) return;
+      setProviderOverview(res);
+      if (res.preferences?.preferred_provider) {
+        setSelectedConfigProvider(res.preferences.preferred_provider);
+      }
+    } catch {}
+  }, []);
+
+  const loadServerConversations = useCallback(async () => {
+    try {
+      const res = await api.get<{
+        conversations: Array<{
+          id: string;
+          title: string;
+          provider?: string | null;
+          model?: string | null;
+          credential_mode?: string | null;
+          updated_at: string;
+        }>;
+      }>('/agent/conversations?limit=30', { timeout: 6000, noRetry: true });
+      if (!mountedRef.current || !Array.isArray(res?.conversations)) return;
+      setThreads((prev) => {
+        const byId = new Map(prev.map((th) => [th.id, th]));
+        for (const srv of res.conversations) {
+          const existing = byId.get(srv.id);
+          if (existing) {
+            byId.set(srv.id, {
+              ...existing,
+              title: srv.title || existing.title,
+              provider: srv.provider ?? existing.provider,
+              model: srv.model ?? existing.model,
+              credential_mode: srv.credential_mode ?? existing.credential_mode,
+              updated_at: srv.updated_at || existing.updated_at,
+              server_synced: true,
+            });
+          } else {
+            byId.set(srv.id, {
+              id: srv.id,
+              title: srv.title || 'New conversation',
+              updated_at: srv.updated_at || new Date().toISOString(),
+              messages: [],
+              server_synced: true,
+              messages_loaded: false,
+              provider: srv.provider || null,
+              model: srv.model || null,
+              credential_mode: srv.credential_mode || null,
+            });
+          }
+        }
+        return [...byId.values()].sort((a, b) => (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0));
+      });
+    } catch {}
+  }, []);
+
+  const selectThread = useCallback(
+    async (thread: ChatThread) => {
+      setActiveThreadId(thread.id);
+      if (compact || (typeof window !== 'undefined' && window.innerWidth < 768)) {
+        setSidebarOpen(false);
+      }
+      if (thread.server_synced && !thread.messages_loaded) {
+        try {
+          const res = await api.get<{
+            conversation: { id: string; title: string; provider?: string | null; model?: string | null; credential_mode?: string | null; updated_at: string };
+            messages: Array<any>;
+          }>(`/agent/conversations/${encodeURIComponent(thread.id)}`, { timeout: 8000, noRetry: true });
+          if (!mountedRef.current || !res?.messages) return;
+          const mapped: AgentMessage[] = res.messages.map((m) => ({
+            id: `srv-${m.id}`,
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: String(m.content || ''),
+            status: m.status || 'completed',
+            error_code: m.error_code || null,
+            error_message: m.error_message || null,
+            provider: m.provider || undefined,
+            model: m.model || null,
+            credential_source: m.credential_source || null,
+            executed_tools: Array.isArray(m.tool_calls)
+              ? m.tool_calls.map((tc: any) => ({
+                  tool: tc.name || tc.tool || 'tool',
+                  status: tc.status || (tc.ok === false ? 'error' : 'ok'),
+                  summary: tc.summary,
+                }))
+              : [],
+            artifacts: Array.isArray(m.artifacts) ? m.artifacts : [],
+            created_at: m.created_at || new Date().toISOString(),
+          }));
+          setThreads((prev) =>
+            prev.map((th) =>
+              th.id === thread.id
+                ? {
+                    ...th,
+                    title: res.conversation?.title || th.title,
+                    provider: res.conversation?.provider ?? th.provider,
+                    model: res.conversation?.model ?? th.model,
+                    credential_mode: res.conversation?.credential_mode ?? th.credential_mode,
+                    messages: mapped,
+                    messages_loaded: true,
+                  }
+                : th
+            )
+          );
+        } catch {}
+      }
+    },
+    [compact]
+  );
 
   const loadMemories = useCallback(async () => {
     try {
       const res = await api.get<{ memories: StoreMemoryItem[] }>('/agent/memories', { timeout: 6000, noRetry: true });
-      setMemories(Array.isArray(res?.memories) ? res.memories : []);
+      if (mountedRef.current) setMemories(Array.isArray(res?.memories) ? res.memories : []);
     } catch {}
   }, []);
 
   const loadSkills = useCallback(async () => {
     try {
       const res = await api.get<{ skills: SkillItem[] }>('/agent/skills', { timeout: 6000, noRetry: true });
-      if (Array.isArray(res?.skills)) setSkills(res.skills);
+      if (mountedRef.current && Array.isArray(res?.skills)) setSkills(res.skills);
     } catch {}
   }, []);
 
@@ -455,28 +675,33 @@ export function AgentChatPanel({
           `/agent/proactive?language=${encodeURIComponent(language)}${refresh ? '&refresh=1' : ''}`,
           { timeout: 8000, noRetry: true }
         );
-        if (Array.isArray(res?.alerts)) setProactiveAlerts(res.alerts);
+        if (mountedRef.current && Array.isArray(res?.alerts)) setProactiveAlerts(res.alerts);
       } catch {
         // Offline or unavailable — fail quietly
       } finally {
-        setProactiveLoading(false);
+        if (mountedRef.current) setProactiveLoading(false);
       }
     },
     [language]
   );
 
-  // Hydrate lightweight status, memory count & proactive Business Brain alerts on mount
+  // Hydrate providers, status, server conversations, memory count & proactive alerts on mount/user change
   useEffect(() => {
     void loadPoolStatus();
+    void loadProviders();
+    void loadServerConversations();
     void loadMemories();
     void loadProactiveAlerts(false);
-  }, [loadPoolStatus, loadMemories, loadProactiveAlerts]);
+  }, [loadPoolStatus, loadProviders, loadServerConversations, loadMemories, loadProactiveAlerts, storeId, userId]);
 
   useEffect(() => {
-    if (activeModal === 'pool') void loadPoolStatus();
+    if (activeModal === 'pool') {
+      void loadPoolStatus();
+      void loadProviders();
+    }
     if (activeModal === 'memories') void loadMemories();
     if (activeModal === 'skills' && skills.length === 0) void loadSkills();
-  }, [activeModal, loadPoolStatus, loadMemories, loadSkills, skills.length]);
+  }, [activeModal, loadPoolStatus, loadProviders, loadMemories, loadSkills, skills.length]);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -487,10 +712,13 @@ export function AgentChatPanel({
   }, [activeModal]);
 
   const totalCloudKeys = useMemo(() => {
+    if (providerOverview) {
+      if (providerOverview.platform_ai_available || providerOverview.byok_ai_available) return 1;
+    }
     if (!pool) return null;
     return (
-      pool.gemini.totalKeys +
-      pool.groq.totalKeys +
+      (pool.gemini?.totalKeys || 0) +
+      (pool.groq?.totalKeys || 0) +
       (pool.openrouter?.totalKeys || 0) +
       (pool.cerebras?.totalKeys || 0) +
       (pool.mistral?.totalKeys || 0) +
@@ -498,26 +726,110 @@ export function AgentChatPanel({
       (pool.storeKeys?.gemini || 0) +
       (pool.storeKeys?.groq || 0)
     );
-  }, [pool]);
+  }, [pool, providerOverview]);
 
-  const handleSaveStoreKeys = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (savingKeys) return;
-    const payload: { gemini_keys?: string; groq_keys?: string } = {};
-    if (geminiKeyInput.trim()) payload.gemini_keys = geminiKeyInput.trim();
-    if (groqKeyInput.trim()) payload.groq_keys = groqKeyInput.trim();
-    if (!payload.gemini_keys && !payload.groq_keys) return;
-    setSavingKeys(true);
+  const handleUpdatePreferences = async (patch: Partial<UserAiPreferences>) => {
+    if (savingPrefs) return;
+    setSavingPrefs(true);
     try {
-      await api.put('/agent/keys', payload, { timeout: 10_000, noRetry: true });
-      setGeminiKeyInput('');
-      setGroqKeyInput('');
-      toast.success(t('agent.keysSaved'));
-      await loadPoolStatus();
+      const res = await api.put<{ ok: boolean; preferences: UserAiPreferences }>(
+        '/agent/preferences',
+        patch,
+        { timeout: 8000, noRetry: true }
+      );
+      if (res?.preferences) {
+        setProviderOverview((prev) => (prev ? { ...prev, preferences: res.preferences } : prev));
+        // If user is mid-conversation, update conversation metadata too so switching providers preserves full continuity
+        if (activeThreadId && activeThread?.server_synced) {
+          void api
+            .patch(`/agent/conversations/${encodeURIComponent(activeThreadId)}`, {
+              provider: res.preferences.preferred_provider,
+              model: res.preferences.preferred_model,
+              credential_mode: res.preferences.credential_mode,
+            })
+            .catch(() => {});
+        }
+        toast.success(t('agent.prefsSaved'));
+      }
     } catch (err: any) {
       toast.error(err?.message || t('agent.error'));
     } finally {
-      setSavingKeys(false);
+      setSavingPrefs(false);
+    }
+  };
+
+  const handleValidateByok = async () => {
+    const cleanKey = byokKeyInput.trim();
+    if (!cleanKey || validatingKey) return;
+    setValidatingKey(true);
+    setValidationFeedback(null);
+    try {
+      const res = await api.post<{ ok: boolean; model?: string; latency_ms?: number; error?: string }>(
+        `/agent/credentials/${encodeURIComponent(selectedConfigProvider)}/validate`,
+        { api_key: cleanKey },
+        { timeout: 15_000, noRetry: true }
+      );
+      if (res.ok) {
+        setValidationFeedback({
+          ok: true,
+          text: t('agent.byokValidSuccess', { model: res.model || selectedConfigProvider, ms: res.latency_ms || 0 }),
+        });
+      } else {
+        setValidationFeedback({ ok: false, text: res.error || t('agent.error') });
+      }
+    } catch (err: any) {
+      setValidationFeedback({ ok: false, text: err?.message || t('agent.error') });
+    } finally {
+      setValidatingKey(false);
+    }
+  };
+
+  const handleSaveByok = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanKey = byokKeyInput.trim();
+    if (!cleanKey || savingByok) return;
+    setSavingByok(true);
+    setValidationFeedback(null);
+    const meta = providerOverview?.providers.find((p) => p.id === selectedConfigProvider);
+    try {
+      await api.put(
+        `/agent/credentials/${encodeURIComponent(selectedConfigProvider)}`,
+        {
+          api_key: cleanKey,
+          scope: user?.role === 'admin' ? byokScope : 'user',
+          validate: true,
+        },
+        { timeout: 18_000, noRetry: true }
+      );
+      setByokKeyInput('');
+      setValidationFeedback({ ok: true, text: t('agent.byokSaved', { provider: meta?.name || selectedConfigProvider }) });
+      toast.success(t('agent.byokSaved', { provider: meta?.name || selectedConfigProvider }));
+      await Promise.all([loadProviders(), loadPoolStatus()]);
+    } catch (err: any) {
+      const msg = err?.message || t('agent.error');
+      setValidationFeedback({ ok: false, text: msg });
+      toast.error(msg);
+    } finally {
+      setSavingByok(false);
+    }
+  };
+
+  const handleRemoveByok = async (providerId: string, scope: 'user' | 'store') => {
+    if (removingByok) return;
+    setRemovingByok(true);
+    setValidationFeedback(null);
+    const meta = providerOverview?.providers.find((p) => p.id === providerId);
+    try {
+      await api.del(`/agent/credentials/${encodeURIComponent(providerId)}?scope=${scope}`, {
+        timeout: 8000,
+        noRetry: true,
+      });
+      toast.success(t('agent.byokRemoved', { provider: meta?.name || providerId }));
+      await Promise.all([loadProviders(), loadPoolStatus()]);
+    } catch (err: any) {
+      toast.error(err?.message || t('agent.error'));
+    } finally {
+      setRemovingByok(false);
     }
   };
 
@@ -595,21 +907,84 @@ export function AgentChatPanel({
     });
   }, []);
 
+  const updateMessageInThread = useCallback(
+    (threadId: string, msgId: string, updater: (m: AgentMessage) => AgentMessage) => {
+      setThreads((prev) =>
+        prev.map((th) =>
+          th.id !== threadId
+            ? th
+            : {
+                ...th,
+                updated_at: new Date().toISOString(),
+                messages: th.messages.map((m) => (m.id === msgId ? updater(m) : m)),
+              }
+        )
+      );
+    },
+    []
+  );
+
+  const remapThreadId = useCallback((oldId: string, newId: string) => {
+    if (!newId || oldId === newId) return;
+    setThreads((prev) =>
+      prev.map((th) => (th.id === oldId ? { ...th, id: newId, server_synced: true, messages_loaded: true } : th))
+    );
+    setActiveThreadId((cur) => (cur === oldId ? newId : cur));
+    setActiveStreams((prev) => {
+      if (!prev[oldId]) return prev;
+      const next = { ...prev, [newId]: prev[oldId] };
+      delete next[oldId];
+      return next;
+    });
+    const ctrl = streamControllersRef.current.get(oldId);
+    if (ctrl) {
+      streamControllersRef.current.delete(oldId);
+      streamControllersRef.current.set(newId, ctrl);
+    }
+  }, []);
+
+  const stopGeneration = useCallback((threadId: string | null) => {
+    if (!threadId) return;
+    const ctrl = streamControllersRef.current.get(threadId);
+    if (ctrl) {
+      try {
+        ctrl.abort();
+      } catch {}
+      streamControllersRef.current.delete(threadId);
+    }
+    setActiveStreams((prev) => {
+      if (!prev[threadId]) return prev;
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
+  }, []);
+
   const sendMessage = useCallback(
     async (text: string, opts?: { voiceTriggered?: boolean }) => {
       const clean = text.trim();
       const currentAtt = attachment;
-      if ((!clean && !currentAtt) || loading) return;
+      const targetThreadId = activeThreadId || `conv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      if ((!clean && !currentAtt) || activeStreams[targetThreadId]) return;
       stopSpeaking();
 
-      const targetThreadId = activeThreadId || `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       if (!activeThreadId) setActiveThreadId(targetThreadId);
 
+      const clientTurnId = `turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const userMsg: AgentMessage = {
-        id: `u-${Date.now()}`,
+        id: `u-${clientTurnId}`,
         role: 'user',
         content: clean || currentAtt?.name || '',
         attachment_name: currentAtt?.name,
+        created_at: new Date().toISOString(),
+      };
+      const botMsgId = `a-${clientTurnId}`;
+      const botPlaceholder: AgentMessage = {
+        id: botMsgId,
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+        executed_tools: [],
         created_at: new Date().toISOString(),
       };
 
@@ -618,83 +993,235 @@ export function AgentChatPanel({
         : [];
 
       appendMessageToThread(targetThreadId, userMsg, clean || currentAtt?.name || t('agent.untitledChat'));
+      appendMessageToThread(targetThreadId, botPlaceholder);
       setInput('');
       setAttachment(null);
-      setLoading(true);
 
-      try {
-        const history = [...priorMessages, userMsg]
-          .slice(-8)
-          .map((m) => ({ role: m.role, content: m.content }));
-        const res = await api.post<{
-          reply: string;
-          spoken_reply?: string;
-          provider?: string;
-          executed_tools?: AgentToolLog[];
-          plan?: AgentPlanStep[];
-          metrics?: AgentMetrics;
-          artifacts?: AgentArtifact[];
-          visuals?: AgentVisual[];
-          citations?: AgentCitation[];
-          actions?: AgentAction[];
-          pending_confirmation?: AgentConfirmation | null;
-          suggestions?: string[];
-        }>(
-          '/agent/chat',
-          {
-            message: clean,
-            history,
-            current_route: location.pathname,
-            language,
-            thread_id: targetThreadId,
-            voice_mode: Boolean(opts?.voiceTriggered),
-            attachment: currentAtt || undefined,
-          },
-          { timeout: 55_000, noRetry: true }
-        );
-        const msgId = `a-${Date.now()}`;
-        const botMsg: AgentMessage = {
-          id: msgId,
-          role: 'assistant',
-          content: res.reply,
+      const controller = new AbortController();
+      streamControllersRef.current.set(targetThreadId, controller);
+      setActiveStreams((prev) => ({ ...prev, [targetThreadId]: { phase: 'preparing' } }));
+
+      let currentThreadId = targetThreadId;
+      let receivedDone = false;
+
+      const applyFinalResponse = (res: any) => {
+        receivedDone = true;
+        if (res?.conversation_id && res.conversation_id !== currentThreadId) {
+          remapThreadId(currentThreadId, res.conversation_id);
+          currentThreadId = res.conversation_id;
+        }
+        updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
+          ...cur,
+          content: res.reply || cur.content || t('agent.error'),
+          status: res.status || 'completed',
+          error_code: res.error_code || null,
+          error_message: res.error_message || null,
+          retry_prompt: res.status === 'error' || res.status === 'partial' || res.status === 'cancelled' ? clean : null,
           spoken_reply: res.spoken_reply,
           provider: res.provider,
-          executed_tools: res.executed_tools || [],
+          model: res.model || null,
+          credential_source: res.credential_source || null,
+          executed_tools: res.executed_tools || cur.executed_tools || [],
           plan: res.plan || [],
           metrics: res.metrics,
           artifacts: res.artifacts || [],
           visuals: res.visuals || [],
           citations: res.citations || [],
           actions: res.actions || [],
-          pending_confirmation: res.pending_confirmation || null,
+          pending_confirmation: res.pending_confirmation ?? cur.pending_confirmation ?? null,
           suggestions: res.suggestions || [],
-          created_at: new Date().toISOString(),
-        };
-        appendMessageToThread(targetThreadId, botMsg);
-        if (opts?.voiceTriggered && voiceReplyEnabled && (res.spoken_reply || res.reply)) {
-          speakText(res.spoken_reply || res.reply, msgId);
+        }));
+        if (opts?.voiceTriggered && voiceReplyEnabled && (res.spoken_reply || res.reply) && res.status !== 'cancelled') {
+          speakText(res.spoken_reply || res.reply, botMsgId);
         }
-        if (res.executed_tools?.some((tl) => tl.tool === 'save_memory' || tl.tool === 'delete_memory')) {
+        if (res.executed_tools?.some((tl: any) => tl.tool === 'save_memory' || tl.tool === 'delete_memory')) {
           void loadMemories();
         }
-      } catch (err: any) {
-        appendMessageToThread(targetThreadId, {
-          id: `e-${Date.now()}`,
-          role: 'assistant',
-          content: err?.message || t('agent.error'),
-          provider: 'Error',
-          created_at: new Date().toISOString(),
+      };
+
+      try {
+        const history = priorMessages
+          .filter((m) => m.status !== 'streaming' && m.content.trim())
+          .slice(-12)
+          .map((m) => ({ role: m.role, content: m.content }));
+
+        const prefs = providerOverview?.preferences;
+        const payload = {
+          message: clean,
+          history,
+          current_route: location.pathname,
+          language,
+          thread_id: targetThreadId,
+          conversation_id: targetThreadId,
+          client_turn_id: clientTurnId,
+          credential_mode: prefs?.credential_mode || undefined,
+          provider: prefs?.preferred_provider || undefined,
+          model: prefs?.preferred_model || undefined,
+          voice_mode: Boolean(opts?.voiceTriggered),
+          attachment: currentAtt || undefined,
+        };
+
+        const streamResp = await fetch(`${getApiBase()}/agent/chat/stream`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            ...buildIdentityHeaders(),
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
         });
+
+        const contentType = String(streamResp.headers.get('content-type') || '').toLowerCase();
+        if (!streamResp.ok) {
+          const errJson = await streamResp.json().catch(() => ({}));
+          throw new Error(errJson?.error || `HTTP ${streamResp.status}`);
+        }
+
+        if (!contentType.includes('text/event-stream') || !streamResp.body) {
+          const jsonRes = await streamResp.json();
+          applyFinalResponse(jsonRes);
+        } else {
+          const reader = streamResp.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+
+          const processBlock = (block: string) => {
+            let evtName = 'message';
+            const dataLines: string[] = [];
+            for (const line of block.split(/\r?\n/)) {
+              if (line.startsWith('event:')) evtName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+            }
+            if (dataLines.length === 0) return;
+            let data: any;
+            try {
+              data = JSON.parse(dataLines.join('\n'));
+            } catch {
+              return;
+            }
+
+            if (evtName === 'thinking') {
+              setActiveStreams((prev) => ({ ...prev, [currentThreadId]: { phase: 'thinking' } }));
+            } else if (evtName === 'tool_start') {
+              setActiveStreams((prev) => ({ ...prev, [currentThreadId]: { phase: 'tool', activeTool: data.tool } }));
+              updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
+                ...cur,
+                executed_tools: [...(cur.executed_tools || []), { tool: data.tool, status: 'running' }],
+              }));
+            } else if (evtName === 'tool_result') {
+              updateMessageInThread(currentThreadId, botMsgId, (cur) => {
+                const list = [...(cur.executed_tools || [])];
+                let idx = -1;
+                for (let i = list.length - 1; i >= 0; i--) {
+                  if (list[i].tool === data.tool && list[i].status === 'running') {
+                    idx = i;
+                    break;
+                  }
+                }
+                const updatedTool = { tool: data.tool, status: data.status || 'ok', summary: data.summary };
+                if (idx >= 0) list[idx] = updatedTool;
+                else list.push(updatedTool);
+                return { ...cur, executed_tools: list };
+              });
+            } else if (evtName === 'delta' && typeof data.text === 'string') {
+              setActiveStreams((prev) => ({ ...prev, [currentThreadId]: { phase: 'streaming' } }));
+              updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
+                ...cur,
+                content: cur.content + data.text,
+              }));
+            } else if (evtName === 'confirmation_required' && data.pending_confirmation) {
+              updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
+                ...cur,
+                pending_confirmation: data.pending_confirmation,
+              }));
+            } else if (evtName === 'done' && data.response) {
+              applyFinalResponse(data.response);
+            } else if (evtName === 'cancelled') {
+              if (data.response) applyFinalResponse({ ...data.response, status: 'cancelled' });
+              else {
+                receivedDone = true;
+                updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
+                  ...cur,
+                  status: 'cancelled',
+                  retry_prompt: clean,
+                  content: cur.content || t('agent.statusCancelled'),
+                }));
+              }
+            } else if (evtName === 'error') {
+              if (data.response) {
+                applyFinalResponse({ ...data.response, status: data.response.status || 'error' });
+              } else {
+                receivedDone = true;
+                updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
+                  ...cur,
+                  status: cur.content ? 'partial' : 'error',
+                  error_code: data.code || 'stream_error',
+                  error_message: data.message || t('agent.error'),
+                  retry_prompt: clean,
+                  content: cur.content || data.message || t('agent.error'),
+                }));
+              }
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let sepIdx;
+            while ((sepIdx = buffer.search(/\r?\n\r?\n/)) !== -1) {
+              const block = buffer.slice(0, sepIdx);
+              const skip = buffer.slice(sepIdx).startsWith('\r\n\r\n') ? 4 : 2;
+              buffer = buffer.slice(sepIdx + skip);
+              processBlock(block);
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) processBlock(buffer);
+
+          if (!receivedDone) {
+            updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
+              ...cur,
+              status: cur.content ? 'partial' : 'error',
+              error_message: t('agent.error'),
+              retry_prompt: clean,
+              content: cur.content || t('agent.error'),
+            }));
+          }
+        }
+      } catch (err: any) {
+        const isAbort = err?.name === 'AbortError' || controller.signal.aborted;
+        updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
+          ...cur,
+          status: isAbort ? 'cancelled' : cur.content ? 'partial' : 'error',
+          error_message: isAbort ? null : err?.message || t('agent.error'),
+          retry_prompt: clean,
+          content: cur.content || (isAbort ? t('agent.statusCancelled') : err?.message || t('agent.error')),
+          provider: isAbort ? cur.provider : cur.provider || 'Error',
+        }));
       } finally {
-        setLoading(false);
+        streamControllersRef.current.delete(currentThreadId);
+        streamControllersRef.current.delete(targetThreadId);
+        if (mountedRef.current) {
+          setActiveStreams((prev) => {
+            const next = { ...prev };
+            delete next[currentThreadId];
+            delete next[targetThreadId];
+            return next;
+          });
+        }
       }
     },
     [
       attachment,
-      loading,
       activeThreadId,
+      activeStreams,
       threads,
+      providerOverview,
       appendMessageToThread,
+      updateMessageInThread,
+      remapThreadId,
       location.pathname,
       language,
       t,
@@ -806,8 +1333,10 @@ export function AgentChatPanel({
 
   function deleteThread(threadId: string, e: React.MouseEvent) {
     e.stopPropagation();
+    stopGeneration(threadId);
     setThreads((prev) => prev.filter((th) => th.id !== threadId));
     if (activeThreadId === threadId) setActiveThreadId(null);
+    void api.del(`/agent/conversations/${encodeURIComponent(threadId)}`, { timeout: 6000, noRetry: true }).catch(() => {});
   }
 
   const filteredThreads = useMemo(() => {
@@ -841,6 +1370,22 @@ export function AgentChatPanel({
 
   const isHeroEmpty = messages.length === 0;
   const hasCloudKeys = (totalCloudKeys ?? 0) > 0;
+
+  const activeEngineLabel = useMemo(() => {
+    const prefs = providerOverview?.preferences;
+    if (!prefs) return t('agent.enginePill');
+    const provMeta = prefs.preferred_provider
+      ? providerOverview?.providers.find((p) => p.id === prefs.preferred_provider)
+      : null;
+    const modeTag =
+      prefs.credential_mode === 'byok'
+        ? 'BYOK'
+        : prefs.credential_mode === 'platform'
+          ? t('agent.modePlatform')
+          : t('agent.modeAuto');
+    if (provMeta) return `${provMeta.name} · ${modeTag}`;
+    return `${t('agent.enginePill')} · ${modeTag}`;
+  }, [providerOverview, t]);
 
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -942,7 +1487,7 @@ export function AgentChatPanel({
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-stone-100/90 dark:bg-stone-800 hover:bg-stone-200/80 dark:hover:bg-stone-700 border border-stone-200/70 dark:border-stone-700 text-[11px] font-semibold text-stone-700 dark:text-stone-200 transition truncate"
               >
                 <Globe size={12} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span className="truncate">{t('agent.enginePill')}</span>
+                <span className="truncate">{activeEngineLabel}</span>
                 <ChevronDown size={11} className="text-stone-400 shrink-0" />
               </button>
 
@@ -998,14 +1543,27 @@ export function AgentChatPanel({
                   {listening ? <MicOff size={14} /> : <Mic size={14} />}
                 </button>
               )}
-              <button
-                type="submit"
-                disabled={loading || (!input.trim() && !attachment)}
-                aria-label={t('agent.send')}
-                className="w-8 h-8 rounded-full flex items-center justify-center bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 hover:bg-black dark:hover:bg-white disabled:opacity-30 transition shadow-sm"
-              >
-                {loading ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={15} />}
-              </button>
+              {loading ? (
+                <button
+                  type="button"
+                  onClick={() => stopGeneration(activeThreadId)}
+                  aria-label={t('agent.stopGenerating')}
+                  title={t('agent.stopGenerating')}
+                  className="inline-flex items-center gap-1 h-8 px-3 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition shadow-sm"
+                >
+                  <Square size={11} />
+                  <span>{t('agent.stopGenerating')}</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!input.trim() && !attachment}
+                  aria-label={t('agent.send')}
+                  className="w-8 h-8 rounded-full flex items-center justify-center bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 hover:bg-black dark:hover:bg-white disabled:opacity-30 transition shadow-sm"
+                >
+                  <ArrowUp size={15} />
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -1061,23 +1619,16 @@ export function AgentChatPanel({
                     </div>
                     {group.items.map((th) => {
                       const isActive = th.id === activeThreadId;
+                      const isRunning = Boolean(activeStreams[th.id]);
                       return (
                         <div
                           key={th.id}
-                          onClick={() => {
-                            setActiveThreadId(th.id);
-                            if (compact || (typeof window !== 'undefined' && window.innerWidth < 768)) {
-                              setSidebarOpen(false);
-                            }
-                          }}
+                          onClick={() => void selectThread(th)}
                           role="button"
                           tabIndex={0}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
-                              setActiveThreadId(th.id);
-                              if (compact || (typeof window !== 'undefined' && window.innerWidth < 768)) {
-                                setSidebarOpen(false);
-                              }
+                              void selectThread(th);
                             }
                           }}
                           className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-xs cursor-pointer transition ${
@@ -1086,7 +1637,10 @@ export function AgentChatPanel({
                               : 'text-stone-600 dark:text-stone-300 hover:bg-stone-200/50 dark:hover:bg-stone-800/60'
                           }`}
                         >
-                          <span className="truncate">{th.title || t('agent.untitledChat')}</span>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {isRunning && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />}
+                            <span className="truncate">{th.title || t('agent.untitledChat')}</span>
+                          </div>
                           <button
                             type="button"
                             onClick={(e) => deleteThread(th.id, e)}
@@ -1373,11 +1927,55 @@ export function AgentChatPanel({
                       </div>
                     ) : (
                       <div className="w-full flex items-start gap-3">
-                        <div className="magida-orb-sm w-6 h-6 shrink-0 mt-0.5" aria-hidden="true" />
+                        <div
+                          className={`magida-orb-sm w-6 h-6 shrink-0 mt-0.5 ${msg.status === 'streaming' ? 'magida-orb-thinking' : ''}`}
+                          aria-hidden="true"
+                        />
                         <div className="min-w-0 flex-1 space-y-3">
-                          <div className="text-sm leading-relaxed text-ink-900 dark:text-ink-50 whitespace-pre-wrap break-words">
-                            {msg.content}
-                          </div>
+                          {msg.status && msg.status !== 'completed' && msg.status !== 'streaming' && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  msg.status === 'error'
+                                    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                                    : msg.status === 'partial'
+                                      ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                      : 'bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 border border-stone-200 dark:border-stone-700'
+                                }`}
+                              >
+                                <AlertTriangle size={10} />
+                                {msg.status === 'error'
+                                  ? t('agent.statusError')
+                                  : msg.status === 'partial'
+                                    ? t('agent.statusPartial')
+                                    : t('agent.statusCancelled')}
+                              </span>
+                              {msg.retry_prompt && !loading && (
+                                <button
+                                  type="button"
+                                  onClick={() => void sendMessage(msg.retry_prompt!)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 hover:bg-black dark:hover:bg-white transition"
+                                >
+                                  <RotateCcw size={10} />
+                                  <span>{t('agent.retryMessage')}</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {msg.content ? (
+                            <div className="text-sm leading-relaxed text-ink-900 dark:text-ink-50 whitespace-pre-wrap break-words">
+                              {msg.content}
+                            </div>
+                          ) : msg.status === 'streaming' ? (
+                            <div className="text-xs font-medium text-stone-500">
+                              {activeStream?.phase === 'tool' && activeStream.activeTool
+                                ? t('agent.phaseRunningTool', { tool: activeStream.activeTool })
+                                : activeStream?.phase === 'streaming'
+                                  ? t('agent.phaseStreaming')
+                                  : t('agent.phaseThinking')}
+                            </div>
+                          ) : null}
 
                           {/* Inline Visual Analytics Blocks */}
                           {msg.visuals && msg.visuals.length > 0 && (
@@ -1601,9 +2199,48 @@ export function AgentChatPanel({
                               {msg.executed_tools?.map((tl, idx) => (
                                 <span
                                   key={idx}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-stone-100 dark:bg-stone-800 text-stone-500 dark:text-stone-300"
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono ${
+                                    tl.status === 'error'
+                                      ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                      : tl.status === 'running'
+                                        ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                                        : 'bg-stone-100 dark:bg-stone-800 text-stone-500 dark:text-stone-300'
+                                  }`}
                                 >
-                                  <Wrench size={9} />
+                                  {tl.status === 'running' ? (
+                                    <Loader2 size={9} className="animate-spin" />
+                                  ) : tl.status === 'error' ? (
+                                    <XCircle size={9} />
+                                  ) : (
+                                    <Wrench size={9} />
+                                  )}
+                                  {tl.tool}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Live tool pills while still streaming (before provider label arrives) */}
+                          {!msg.provider && msg.executed_tools && msg.executed_tools.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {msg.executed_tools.map((tl, idx) => (
+                                <span
+                                  key={idx}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono ${
+                                    tl.status === 'error'
+                                      ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                      : tl.status === 'running'
+                                        ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                                        : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                                  }`}
+                                >
+                                  {tl.status === 'running' ? (
+                                    <Loader2 size={9} className="animate-spin" />
+                                  ) : tl.status === 'error' ? (
+                                    <XCircle size={9} />
+                                  ) : (
+                                    <Check size={9} />
+                                  )}
                                   {tl.tool}
                                 </span>
                               ))}
@@ -1631,10 +2268,16 @@ export function AgentChatPanel({
                   </div>
                 ))}
 
-                {loading && (
+                {loading && messages[messages.length - 1]?.status !== 'streaming' && (
                   <div className="flex items-center gap-3">
                     <div className="magida-orb-sm magida-orb-thinking w-6 h-6 shrink-0" aria-hidden="true" />
-                    <span className="text-xs font-medium text-stone-500">{t('agent.thinking')}</span>
+                    <span className="text-xs font-medium text-stone-500">
+                      {activeStream?.phase === 'tool' && activeStream.activeTool
+                        ? t('agent.phaseRunningTool', { tool: activeStream.activeTool })
+                        : activeStream?.phase === 'streaming'
+                          ? t('agent.phaseStreaming')
+                          : t('agent.thinking')}
+                    </span>
                   </div>
                 )}
               </div>
@@ -1787,131 +2430,308 @@ export function AgentChatPanel({
 
               {activeModal === 'pool' && (
                 <div className="space-y-4 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 text-stone-500">
-                      <span>{pool ? t('agent.poolRotations', { count: pool.stats.keyRotations }) : ''}</span>
-                      {pool && typeof pool.stats.totalTokens === 'number' && (
-                        <>
-                          <span>·</span>
-                          <span className="font-mono">{t('agent.poolTokensUsed', { tokens: pool.stats.totalTokens.toLocaleString() })}</span>
-                        </>
-                      )}
-                      {pool && typeof pool.stats.deterministicZeroToken === 'number' && (
-                        <>
-                          <span>·</span>
-                          <span className="font-mono text-emerald-600 dark:text-emerald-400">
-                            {t('agent.poolZeroTurns', { count: pool.stats.deterministicZeroToken })}
-                          </span>
-                        </>
-                      )}
-                      {pool && typeof pool.stats.avgLatencyMs === 'number' && pool.stats.avgLatencyMs > 0 && (
-                        <>
-                          <span>·</span>
-                          <span className="font-mono">{t('agent.poolAvgLatency', { ms: pool.stats.avgLatencyMs })}</span>
-                        </>
-                      )}
+                  {/* Credential Routing Mode Switcher (Auto / Magida Managed / BYOK) */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-ink-900 dark:text-ink-50">{t('agent.providerSectionTitle')}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void loadProviders();
+                          void loadPoolStatus();
+                        }}
+                        className="inline-flex items-center gap-1 text-stone-500 hover:text-stone-900 dark:hover:text-stone-100"
+                      >
+                        <RefreshCw size={12} />
+                        <span>{t('agent.poolRefresh')}</span>
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void loadPoolStatus()}
-                      className="inline-flex items-center gap-1 text-stone-500 hover:text-stone-900 dark:hover:text-stone-100"
-                    >
-                      <RefreshCw size={12} />
-                      <span>{t('agent.poolRefresh')}</span>
-                    </button>
+
+                    <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-stone-100 dark:bg-stone-800">
+                      {(
+                        [
+                          { id: 'auto', label: t('agent.modeAuto') },
+                          { id: 'platform', label: t('agent.modePlatform') },
+                          { id: 'byok', label: t('agent.modeByok') },
+                        ] as const
+                      ).map((m) => {
+                        const active = (providerOverview?.preferences?.credential_mode || 'auto') === m.id;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            disabled={savingPrefs}
+                            onClick={() => void handleUpdatePreferences({ credential_mode: m.id })}
+                            className={`py-2 px-2 rounded-xl text-[11px] font-bold transition ${
+                              active
+                                ? 'bg-white dark:bg-stone-900 text-ink-900 dark:text-ink-50 shadow-sm'
+                                : 'text-stone-500 hover:text-ink-900 dark:hover:text-ink-50'
+                            }`}
+                          >
+                            {m.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <p className="text-[11px] text-stone-500 dark:text-stone-400">
+                      {(providerOverview?.preferences?.credential_mode || 'auto') === 'byok'
+                        ? t('agent.modeByokDesc')
+                        : (providerOverview?.preferences?.credential_mode || 'auto') === 'platform'
+                          ? t('agent.modePlatformDesc')
+                          : t('agent.modeAutoDesc')}
+                    </p>
+
+                    <label className="flex items-center gap-2 text-[11px] text-stone-600 dark:text-stone-300 cursor-pointer pt-0.5">
+                      <input
+                        type="checkbox"
+                        checked={providerOverview?.preferences?.fallback_enabled !== false}
+                        disabled={savingPrefs}
+                        onChange={(e) => void handleUpdatePreferences({ fallback_enabled: e.target.checked })}
+                        className="rounded border-stone-300"
+                      />
+                      <span>{t('agent.fallbackToggleLabel')}</span>
+                    </label>
                   </div>
 
-                  {pool && (
-                    <>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                        <PoolChip
-                          label="Gemini"
-                          healthy={pool.gemini.healthyKeys + (pool.storeKeys?.gemini || 0)}
-                          total={pool.gemini.totalKeys + (pool.storeKeys?.gemini || 0)}
-                          models={pool.gemini.models?.length || 1}
-                          t={t}
-                        />
-                        <PoolChip
-                          label="Groq"
-                          healthy={pool.groq.healthyKeys + (pool.storeKeys?.groq || 0)}
-                          total={pool.groq.totalKeys + (pool.storeKeys?.groq || 0)}
-                          models={pool.groq.models?.length || 1}
-                          t={t}
-                        />
-                        <PoolChip
-                          label="OpenRouter"
-                          healthy={pool.openrouter?.healthyKeys || 0}
-                          total={pool.openrouter?.totalKeys || 0}
-                          models={pool.openrouter?.models?.length || 0}
-                          t={t}
-                        />
-                        <PoolChip
-                          label="Cerebras"
-                          healthy={pool.cerebras?.healthyKeys || 0}
-                          total={pool.cerebras?.totalKeys || 0}
-                          models={pool.cerebras?.models?.length || 0}
-                          t={t}
-                        />
-                        <PoolChip
-                          label="Mistral"
-                          healthy={pool.mistral?.healthyKeys || 0}
-                          total={pool.mistral?.totalKeys || 0}
-                          models={pool.mistral?.models?.length || 0}
-                          t={t}
-                        />
-                        <PoolChip
-                          label="GitHub"
-                          healthy={pool.github?.healthyKeys || 0}
-                          total={pool.github?.totalKeys || 0}
-                          models={pool.github?.models?.length || 0}
-                          t={t}
-                        />
+                  {/* Provider Grid (OpenAI, Gemini, Anthropic Claude, Groq, OpenRouter, Cerebras, Mistral, GitHub) */}
+                  {providerOverview && (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {providerOverview.providers.map((prov) => {
+                          const isSelected = selectedConfigProvider === prov.id;
+                          const isPreferred = providerOverview.preferences.preferred_provider === prov.id;
+                          return (
+                            <button
+                              key={prov.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedConfigProvider(prov.id);
+                                setByokKeyInput('');
+                                setValidationFeedback(null);
+                              }}
+                              className={`text-left px-2.5 py-2 rounded-2xl border transition ${
+                                isSelected
+                                  ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 border-stone-900 dark:border-stone-100 shadow-sm'
+                                  : 'bg-stone-50 dark:bg-stone-800/80 border-stone-200/80 dark:border-stone-700/80 text-ink-900 dark:text-ink-50 hover:border-stone-400'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="font-bold text-[11px] truncate">{prov.name}</span>
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${
+                                    prov.byok_configured || prov.platform_available
+                                      ? 'bg-emerald-500'
+                                      : 'bg-stone-300 dark:bg-stone-600'
+                                  }`}
+                                />
+                              </div>
+                              <div className={`text-[10px] mt-0.5 truncate ${isSelected ? 'opacity-80' : 'text-stone-500'}`}>
+                                {prov.byok_configured
+                                  ? t('agent.byokConnected')
+                                  : prov.platform_available
+                                    ? t('agent.platformReady')
+                                    : t('agent.platformUnavailable')}
+                              </div>
+                              {isPreferred && (
+                                <div className="text-[9px] font-bold uppercase tracking-wider mt-1 text-emerald-500">
+                                  Active
+                                </div>
+                              )}
+                            </button>
+                          );
+                        })}
                       </div>
-                      {!hasCloudKeys && (
-                        <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
-                          {t('agent.poolNoCloud')}
-                        </p>
-                      )}
-                    </>
+
+                      {/* Selected Provider Detail + Model Picker + Encrypted BYOK Key Controls */}
+                      {(() => {
+                        const prov = providerOverview.providers.find((p) => p.id === selectedConfigProvider);
+                        if (!prov) return null;
+                        const activeModelId =
+                          providerOverview.preferences.preferred_provider === prov.id
+                            ? providerOverview.preferences.preferred_model || ''
+                            : '';
+                        const existingCred = byokScope === 'store' ? prov.store_byok : prov.user_byok;
+
+                        return (
+                          <div className="rounded-2xl p-3.5 bg-stone-50/90 dark:bg-stone-800/60 border border-stone-200/80 dark:border-stone-700/80 space-y-3">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div>
+                                <div className="font-bold text-sm text-ink-900 dark:text-ink-50">{prov.name}</div>
+                                <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                  {prov.supports_streaming && (
+                                    <span className="px-1.5 py-0.5 rounded-full bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 text-[9px] font-semibold text-stone-600 dark:text-stone-300">
+                                      {t('agent.capStreaming')}
+                                    </span>
+                                  )}
+                                  {prov.supports_vision && (
+                                    <span className="px-1.5 py-0.5 rounded-full bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 text-[9px] font-semibold text-stone-600 dark:text-stone-300">
+                                      {t('agent.capVision')}
+                                    </span>
+                                  )}
+                                  <span className="px-1.5 py-0.5 rounded-full bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 text-[9px] font-semibold text-stone-600 dark:text-stone-300">
+                                    {t('agent.capTools')}
+                                  </span>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={savingPrefs}
+                                onClick={() =>
+                                  void handleUpdatePreferences({
+                                    preferred_provider: prov.id,
+                                    preferred_model: activeModelId || prov.default_model,
+                                  })
+                                }
+                                className="pill-action text-[11px] !py-1.5 !px-3"
+                              >
+                                <Check size={12} />
+                                <span>
+                                  {providerOverview.preferences.preferred_provider === prov.id
+                                    ? 'Active Provider'
+                                    : `Use ${prov.name}`}
+                                </span>
+                              </button>
+                            </div>
+
+                            {/* Model selector */}
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-semibold text-stone-600 dark:text-stone-300 block">
+                                {t('agent.modelSelectLabel')}
+                              </label>
+                              <select
+                                value={activeModelId}
+                                disabled={savingPrefs}
+                                onChange={(e) =>
+                                  void handleUpdatePreferences({
+                                    preferred_provider: prov.id,
+                                    preferred_model: e.target.value || null,
+                                  })
+                                }
+                                className="input !py-2 text-xs"
+                              >
+                                <option value="">{`${t('agent.modelAutoDefault')} (${prov.default_model})`}</option>
+                                {prov.models.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {`${m.name} (${m.id})`}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            {/* BYOK Key Form */}
+                            <form onSubmit={handleSaveByok} className="pt-2 border-t border-stone-200/70 dark:border-stone-700/70 space-y-2.5">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div className="inline-flex items-center gap-1.5 font-bold text-ink-900 dark:text-ink-50">
+                                  <KeyRound size={13} className="text-emerald-600" />
+                                  <span>{prov.name} API Key (AES-256-GCM)</span>
+                                </div>
+                                {user?.role === 'admin' && (
+                                  <div className="inline-flex rounded-full bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 p-0.5 text-[10px]">
+                                    <button
+                                      type="button"
+                                      onClick={() => setByokScope('user')}
+                                      className={`px-2 py-0.5 rounded-full font-semibold transition ${
+                                        byokScope === 'user' ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900' : 'text-stone-500'
+                                      }`}
+                                    >
+                                      {t('agent.byokScopePersonal')}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setByokScope('store')}
+                                      className={`px-2 py-0.5 rounded-full font-semibold transition ${
+                                        byokScope === 'store' ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900' : 'text-stone-500'
+                                      }`}
+                                    >
+                                      {t('agent.byokScopeStore')}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+
+                              {existingCred && (
+                                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white dark:bg-stone-900 border border-stone-200/80 dark:border-stone-700">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <ShieldCheck
+                                      size={14}
+                                      className={
+                                        existingCred.validation_status === 'valid'
+                                          ? 'text-emerald-600 shrink-0'
+                                          : 'text-amber-500 shrink-0'
+                                      }
+                                    />
+                                    <span className="font-mono text-[11px] text-ink-900 dark:text-ink-50 truncate">
+                                      {existingCred.key_masked}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={removingByok}
+                                    onClick={() => void handleRemoveByok(prov.id, byokScope)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-semibold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition shrink-0"
+                                  >
+                                    <Trash2 size={11} />
+                                    <span>{t('agent.byokRemoveBtn')}</span>
+                                  </button>
+                                </div>
+                              )}
+
+                              <input
+                                type="password"
+                                value={byokKeyInput}
+                                onChange={(e) => {
+                                  setByokKeyInput(e.target.value);
+                                  setValidationFeedback(null);
+                                }}
+                                placeholder={t('agent.byokKeyPlaceholder', { provider: prov.name, hint: prov.key_prefix_hint })}
+                                className="input !py-2 text-xs font-mono"
+                                autoComplete="off"
+                              />
+
+                              {validationFeedback && (
+                                <div
+                                  className={`px-3 py-2 rounded-xl text-[11px] font-medium flex items-center gap-1.5 ${
+                                    validationFeedback.ok
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                                      : 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                                  }`}
+                                >
+                                  {validationFeedback.ok ? <CheckCircle2 size={13} className="shrink-0" /> : <AlertTriangle size={13} className="shrink-0" />}
+                                  <span>{validationFeedback.text}</span>
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={!byokKeyInput.trim() || validatingKey || savingByok}
+                                  onClick={() => void handleValidateByok()}
+                                  className="btn-secondary text-xs !py-1.5 !px-3.5 rounded-full"
+                                >
+                                  {validatingKey && <Loader2 size={12} className="animate-spin" />}
+                                  <span>{t('agent.byokValidateBtn')}</span>
+                                </button>
+                                <button
+                                  type="submit"
+                                  disabled={!byokKeyInput.trim() || savingByok || validatingKey}
+                                  className="pill-action text-xs !py-1.5 !px-4"
+                                >
+                                  {savingByok && <Loader2 size={12} className="animate-spin" />}
+                                  <span>{existingCred ? t('agent.byokReplaceBtn') : t('agent.byokSaveBtn')}</span>
+                                </button>
+                              </div>
+                            </form>
+                          </div>
+                        );
+                      })()}
+                    </div>
                   )}
 
-                  {user?.role === 'admin' && (
-                    <form
-                      onSubmit={handleSaveStoreKeys}
-                      className="pt-3 border-t border-stone-200/70 dark:border-stone-800 space-y-2.5"
-                    >
-                      <div className="flex items-center gap-1.5 font-bold text-ink-900 dark:text-ink-50">
-                        <KeyRound size={13} className="text-emerald-600" />
-                        <span>{t('agent.keysTitle')}</span>
-                      </div>
-                      <p className="text-[11px] text-stone-500">{t('agent.keysHint')}</p>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <input
-                          type="password"
-                          value={geminiKeyInput}
-                          onChange={(e) => setGeminiKeyInput(e.target.value)}
-                          placeholder={t('agent.keysGeminiPlaceholder')}
-                          className="input !py-2 text-xs"
-                          autoComplete="off"
-                        />
-                        <input
-                          type="password"
-                          value={groqKeyInput}
-                          onChange={(e) => setGroqKeyInput(e.target.value)}
-                          placeholder={t('agent.keysGroqPlaceholder')}
-                          className="input !py-2 text-xs"
-                          autoComplete="off"
-                        />
-                      </div>
-                      <button
-                        type="submit"
-                        disabled={savingKeys || (!geminiKeyInput.trim() && !groqKeyInput.trim())}
-                        className="pill-action text-xs !py-2 !px-4"
-                      >
-                        {savingKeys && <Loader2 size={12} className="animate-spin" />}
-                        <span>{t('agent.keysSave')}</span>
-                      </button>
-                    </form>
+                  {!hasCloudKeys && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                      {t('agent.poolNoCloud')}
+                    </p>
                   )}
                 </div>
               )}
@@ -2032,34 +2852,4 @@ function VisualBlock({ visual }: { visual: AgentVisual }) {
   }
 
   return null;
-}
-
-function PoolChip({
-  label,
-  healthy,
-  total,
-  models,
-  t,
-}: {
-  label: string;
-  healthy: number;
-  total: number;
-  models: number;
-  t: (k: TranslationKey, v?: any) => string;
-}) {
-  return (
-    <div className="px-3 py-2 rounded-2xl bg-stone-50 dark:bg-stone-800 border border-stone-200/70 dark:border-stone-700/70">
-      <div className="flex items-center justify-between gap-1">
-        <span className="font-bold text-xs text-ink-900 dark:text-ink-50">{label}</span>
-        <span
-          className={`w-2 h-2 rounded-full ${
-            total === 0 ? 'bg-stone-300 dark:bg-stone-600' : healthy > 0 ? 'bg-emerald-500' : 'bg-amber-500'
-          }`}
-        />
-      </div>
-      <div className="text-[10px] text-stone-500 mt-0.5">
-        {t('agent.poolKeys', { healthy, total, models })}
-      </div>
-    </div>
-  );
 }

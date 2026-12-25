@@ -74,6 +74,8 @@ jobs:
           node backend/test-ai-fallback.mjs
           node backend/test-insights.mjs
           node backend/test-intelligence.mjs
+          node backend/test-mercy-pay.mjs
+          node backend/test-production-audit-comprehensive.mjs
 
       - name: Backend & PostgreSQL 16 Production Audit Suite
         env:
@@ -86,6 +88,7 @@ jobs:
           node test-security-regressions.mjs
           node test-google-auth.mjs
           node test-agent.mjs
+          node test-agent-autonomy-upgrade.mjs
           node test-command-center.mjs
           node test-optional-auth.mjs
           node test-extreme-forensic-suite.mjs

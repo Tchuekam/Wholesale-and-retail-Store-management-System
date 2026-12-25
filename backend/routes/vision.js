@@ -21,6 +21,7 @@ const { applyStockMovement } = require('../lib/stock');
 const { aiPool } = require('../lib/aiFallbackPool');
 const { wrapRouter, parsePositiveInt, isSafeImageUrl, isValidIsoDate } = require('../middleware/asyncHandler');
 const { storeToday } = require('../lib/storeTime');
+const { encryptSecret, decryptSecret } = require('../lib/cryptoSecrets');
 
 const router = express.Router();
 
@@ -56,8 +57,11 @@ async function getStoreVisionKeys(storeId) {
       [storeId]
     );
     const row = r.rows[0] || {};
-    const geminiKeys = splitKeyList(row.vision_gemini_key);
-    const groqKeys = splitKeyList(row.vision_groq_key);
+    const aad = `store:${storeId}:ai_keys`;
+    const geminiPlain = decryptSecret(row.vision_gemini_key, { purpose: 'ai_credentials', aad }) || '';
+    const groqPlain = decryptSecret(row.vision_groq_key, { purpose: 'ai_credentials', aad }) || '';
+    const geminiKeys = splitKeyList(geminiPlain);
+    const groqKeys = splitKeyList(groqPlain);
     return {
       geminiKey: geminiKeys[0] || null,
       groqKey: groqKeys[0] || null,
@@ -259,7 +263,8 @@ router.put('/config', requireAuth, requireAdmin, visionAiLimiter, async (req, re
         return res.status(400).json({ error: `Gemini key check failed: ${check.error}`, test_results: testResults });
       }
     }
-    params.push(clean || null);
+    const aad = `store:${storeId}:ai_keys`;
+    params.push(clean ? encryptSecret(clean, { purpose: 'ai_credentials', aad }) : null);
     updates.push(`vision_gemini_key = $${params.length}`);
   }
 
@@ -274,7 +279,8 @@ router.put('/config', requireAuth, requireAdmin, visionAiLimiter, async (req, re
         return res.status(400).json({ error: `Groq key check failed: ${check.error}`, test_results: testResults });
       }
     }
-    params.push(clean || null);
+    const aad = `store:${storeId}:ai_keys`;
+    params.push(clean ? encryptSecret(clean, { purpose: 'ai_credentials', aad }) : null);
     updates.push(`vision_groq_key = $${params.length}`);
   }
 
@@ -617,7 +623,14 @@ router.post('/apply', requireAuth, requireManager, async (req, res) => {
     let productsCreated = 0;
     const applied = [];
 
-    for (const item of items) {
+    // Sort items with existing product IDs ascending so concurrent FOR UPDATE locks acquire in consistent order.
+    const sortedItems = [...items].sort((a, b) => {
+      const idA = parsePositiveInt(a?.matched_product_id) || Number.MAX_SAFE_INTEGER;
+      const idB = parsePositiveInt(b?.matched_product_id) || Number.MAX_SAFE_INTEGER;
+      return idA - idB;
+    });
+
+    for (const item of sortedItems) {
       const counted = Math.max(0, Math.min(999999, Number(item.count) || 0));
       const resolvedCatId = await ensureCategory(item.category_id, item.category_name);
 
@@ -1016,7 +1029,13 @@ router.post('/digitize/commit', requireAuth, requireManager, async (req, res) =>
     let updatedCount = 0;
     let signaturesSaved = 0;
 
-    for (const item of rawItems) {
+    const sortedRawItems = [...rawItems].sort((a, b) => {
+      const idA = a?.action === 'update_existing' ? (parsePositiveInt(a?.existing_product_id) || Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+      const idB = b?.action === 'update_existing' ? (parsePositiveInt(b?.existing_product_id) || Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+      return idA - idB;
+    });
+
+    for (const item of sortedRawItems) {
       const name = cleanStr(item.name, 120);
       if (!name) continue;
 
@@ -1541,6 +1560,10 @@ router.post('/receipt/commit', requireAuth, requireManager, async (req, res) => 
       total_amount: totalAmount,
     });
     if (fingerprint && body.allow_duplicate !== true) {
+      // Serialize concurrent commits of the exact same receipt fingerprint within this store
+      const lockHash = crypto.createHash('sha256').update(`${storeId}:${fingerprint}`).digest();
+      const lockKey = lockHash.readInt32BE(0);
+      await client.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [Number(storeId) & 0x7fffffff, lockKey]);
       const dupCheck = await client.query(
         `SELECT id, created_at FROM scanned_receipts
          WHERE store_id = $1 AND fingerprint = $2
@@ -1971,7 +1994,7 @@ router.post('/receipt/commit', requireAuth, requireManager, async (req, res) => 
 // GET /api/vision/receipts — Scanned receipt history archive
 router.get('/receipts', requireAuth, requireManager, async (req, res) => {
   const storeId = req.user.store_id;
-  const limit = Math.max(1, Math.min(Number(req.query.limit) || 40, 100));
+  const limit = Math.max(1, Math.min(Math.floor(Number(req.query.limit) || 40), 100));
   try {
     const { rows } = await pool.query(
       `SELECT r.id, r.document_type, r.vendor_name, r.vendor_phone, r.receipt_number, r.receipt_date,

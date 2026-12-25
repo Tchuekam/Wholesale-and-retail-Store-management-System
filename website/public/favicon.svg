@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="magida-bg" x1="8" y1="6" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1512" />
+      <stop offset="100%" stop-color="#090807" />
+    </linearGradient>
+    <linearGradient id="magida-flame" x1="12" y1="50" x2="52" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D91E2A" />
+      <stop offset="52%" stop-color="#F24B1D" />
+      <stop offset="100%" stop-color="#FF8A1F" />
+    </linearGradient>
+    <linearGradient id="magida-sun" x1="32" y1="16" x2="52" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFB04D" />
+      <stop offset="100%" stop-color="#FF7A1A" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#magida-bg)" />
+  <rect x="1" y="1" width="62" height="62" rx="15" stroke="rgba(255,255,255,0.12)" stroke-width="1.2" />
+  <path d="M15 47V20.5C15 18.8 17 17.9 18.2 19.1L32 32.5L25.4 39L22.2 35.8V47H15Z" fill="#D91E2A" />
+  <path d="M49 47V20.5C49 18.8 47 17.9 45.8 19.1L32 32.5L38.6 39L41.8 35.8V47H49Z" fill="url(#magida-sun)" />
+  <path d="M32 16L38.5 22.5L32 29L25.5 22.5L32 16Z" fill="url(#magida-flame)" />
+</svg>

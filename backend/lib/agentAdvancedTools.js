@@ -64,7 +64,7 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
     // =========================================================================
     case 'detect_anomalies': {
       const days = Math.max(1, Math.min(365, Number(args.days) || 30));
-      const [belowFloor, overDiscount, shrinkage, negMargin, missingCost, cashierDiscounts] = await Promise.all([
+      const [belowFloor, belowFloorAgg, overDiscount, overDiscountAgg, shrinkage, shrinkageAgg, negMargin, missingCost, cashierDiscounts] = await Promise.all([
         pool.query(
           `SELECT s.receipt_number, si.product_name, si.quantity, si.unit_price, si.min_price,
                   ((COALESCE(si.min_price, si.unit_price) - si.unit_price) * si.quantity) AS revenue_lost,
@@ -72,15 +72,28 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
            FROM sale_items si
            JOIN sales s ON s.id = si.sale_id
            LEFT JOIN users u ON u.id = s.seller_id
-           WHERE s.store_id = $1 AND si.below_min_price = true AND s.created_at >= now() - ($2 || ' days')::interval
+           WHERE s.store_id = $1 AND s.status <> 'voided' AND si.below_min_price = true AND s.created_at >= now() - ($2 || ' days')::interval
            ORDER BY s.created_at DESC LIMIT 20`,
+          [storeId, days]
+        ),
+        pool.query(
+          `SELECT COUNT(*)::int AS cnt,
+                  COALESCE(SUM((COALESCE(si.min_price, si.unit_price) - si.unit_price) * si.quantity), 0) AS total_lost
+           FROM sale_items si JOIN sales s ON s.id = si.sale_id
+           WHERE s.store_id = $1 AND s.status <> 'voided' AND si.below_min_price = true AND s.created_at >= now() - ($2 || ' days')::interval`,
           [storeId, days]
         ),
         pool.query(
           `SELECT s.receipt_number, s.total, s.discount, COALESCE(u.name, 'Unknown') AS seller_name, s.created_at
            FROM sales s LEFT JOIN users u ON u.id = s.seller_id
-           WHERE s.store_id = $1 AND s.discount_over_limit = true AND s.created_at >= now() - ($2 || ' days')::interval
+           WHERE s.store_id = $1 AND s.status <> 'voided' AND s.discount_over_limit = true AND s.created_at >= now() - ($2 || ' days')::interval
            ORDER BY s.created_at DESC LIMIT 20`,
+          [storeId, days]
+        ),
+        pool.query(
+          `SELECT COUNT(*)::int AS cnt
+           FROM sales s
+           WHERE s.store_id = $1 AND s.status <> 'voided' AND s.discount_over_limit = true AND s.created_at >= now() - ($2 || ' days')::interval`,
           [storeId, days]
         ),
         pool.query(
@@ -89,6 +102,13 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
            FROM stock_movements m JOIN products p ON p.id = m.product_id
            WHERE m.store_id = $1 AND m.type IN ('damage', 'loss') AND m.created_at >= now() - ($2 || ' days')::interval
            ORDER BY est_value DESC LIMIT 20`,
+          [storeId, days]
+        ),
+        pool.query(
+          `SELECT COUNT(*)::int AS cnt,
+                  COALESCE(SUM(ABS(m.quantity) * COALESCE(p.cost, p.price)), 0) AS total_val
+           FROM stock_movements m JOIN products p ON p.id = m.product_id
+           WHERE m.store_id = $1 AND m.type IN ('damage', 'loss') AND m.created_at >= now() - ($2 || ' days')::interval`,
           [storeId, days]
         ),
         pool.query(
@@ -104,24 +124,27 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
           `SELECT COALESCE(u.name, 'Unknown') AS seller_name, COUNT(*) AS sales_count,
                   COALESCE(SUM(s.discount), 0) AS total_discount, COALESCE(SUM(s.total), 0) AS total_sales
            FROM sales s LEFT JOIN users u ON u.id = s.seller_id
-           WHERE s.store_id = $1 AND s.created_at >= now() - ($2 || ' days')::interval
+           WHERE s.store_id = $1 AND s.status <> 'voided' AND s.created_at >= now() - ($2 || ' days')::interval
            GROUP BY COALESCE(u.name, 'Unknown') ORDER BY total_discount DESC LIMIT 10`,
           [storeId, days]
         ),
       ]);
 
-      const shrinkageValue = shrinkage.rows.reduce((s, r) => s + Number(r.est_value || 0), 0);
-      const floorLoss = belowFloor.rows.reduce((s, r) => s + Number(r.revenue_lost || 0), 0);
+      const shrinkageCount = Number(shrinkageAgg.rows[0]?.cnt || shrinkage.rows.length);
+      const shrinkageValue = Number(shrinkageAgg.rows[0]?.total_val || 0);
+      const belowFloorCount = Number(belowFloorAgg.rows[0]?.cnt || belowFloor.rows.length);
+      const floorLoss = Number(belowFloorAgg.rows[0]?.total_lost || 0);
+      const overLimitCount = Number(overDiscountAgg.rows[0]?.cnt || overDiscount.rows.length);
 
       return {
         window_days: days,
         currency: ctx.store.currency,
-        below_floor_count: belowFloor.rows.length,
+        below_floor_count: belowFloorCount,
         below_floor_revenue_lost: Number(floorLoss.toFixed(2)),
         below_floor_sales: belowFloor.rows.slice(0, 10),
-        over_limit_discounts_count: overDiscount.rows.length,
+        over_limit_discounts_count: overLimitCount,
         over_limit_discounts: overDiscount.rows.slice(0, 10),
-        shrinkage_events: shrinkage.rows.length,
+        shrinkage_events: shrinkageCount,
         shrinkage_value: Number(shrinkageValue.toFixed(2)),
         shrinkage_items: shrinkage.rows.slice(0, 10),
         negative_margin_products: negMargin.rows,
@@ -131,8 +154,8 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
           kind: 'kpi_grid',
           title: `Loss & Anomaly Audit (${days}d)`,
           items: [
-            { label: 'Below-Floor Sales', value: String(belowFloor.rows.length) },
-            { label: 'Over-Limit Discounts', value: String(overDiscount.rows.length) },
+            { label: 'Below-Floor Sales', value: String(belowFloorCount) },
+            { label: 'Over-Limit Discounts', value: String(overLimitCount) },
             { label: 'Damage/Loss Value', value: `${Math.round(shrinkageValue).toLocaleString()} ${ctx.store.currency}` },
             { label: 'Negative-Margin SKUs', value: String(negMargin.rows.length) },
           ],
@@ -188,7 +211,7 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
          FROM sale_items a
          JOIN sale_items b ON a.sale_id = b.sale_id AND a.product_name < b.product_name
          JOIN sales s ON s.id = a.sale_id
-         WHERE s.store_id = $1 AND s.created_at >= now() - ($2 || ' days')::interval
+         WHERE s.store_id = $1 AND s.status <> 'voided' AND s.created_at >= now() - ($2 || ' days')::interval
          GROUP BY a.product_name, b.product_name
          ORDER BY pair_count DESC LIMIT 15`,
         [storeId, days]
@@ -215,14 +238,14 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
         pool.query(
           `SELECT EXTRACT(HOUR FROM (created_at AT TIME ZONE '${TZ}'))::int AS hour,
                   COUNT(*) AS sales_count, COALESCE(SUM(total), 0) AS revenue
-           FROM sales WHERE store_id = $1 AND created_at >= now() - ($2 || ' days')::interval
+           FROM sales WHERE store_id = $1 AND status <> 'voided' AND created_at >= now() - ($2 || ' days')::interval
            GROUP BY hour ORDER BY hour ASC`,
           [storeId, days]
         ),
         pool.query(
           `SELECT EXTRACT(DOW FROM (created_at AT TIME ZONE '${TZ}'))::int AS dow,
                   COUNT(*) AS sales_count, COALESCE(SUM(total), 0) AS revenue
-           FROM sales WHERE store_id = $1 AND created_at >= now() - ($2 || ' days')::interval
+           FROM sales WHERE store_id = $1 AND status <> 'voided' AND created_at >= now() - ($2 || ' days')::interval
            GROUP BY dow ORDER BY dow ASC`,
           [storeId, days]
         ),
@@ -260,7 +283,7 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
          LEFT JOIN (
            SELECT si.product_id, SUM(si.subtotal) AS rev, SUM(si.quantity) AS units
            FROM sale_items si JOIN sales sa ON sa.id = si.sale_id
-           WHERE sa.store_id = $1 AND sa.created_at >= now() - ($2 || ' days')::interval AND si.product_id IS NOT NULL
+           WHERE sa.store_id = $1 AND sa.status <> 'voided' AND sa.created_at >= now() - ($2 || ' days')::interval AND si.product_id IS NOT NULL
            GROUP BY si.product_id
          ) s ON s.product_id = p.id
          WHERE p.store_id = $1 AND p.active = true
@@ -310,7 +333,7 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
          JOIN sales s ON s.id = si.sale_id
          LEFT JOIN products p ON p.id = si.product_id
          LEFT JOIN categories c ON c.id = p.category_id
-         WHERE s.store_id = $1 AND s.created_at >= now() - ($2 || ' days')::interval
+         WHERE s.store_id = $1 AND s.status <> 'voided' AND s.created_at >= now() - ($2 || ' days')::interval
          GROUP BY 1 ORDER BY revenue DESC LIMIT 15`,
         [storeId, days]
       );
@@ -347,7 +370,7 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
                                           AND ${localDate('s.created_at')} <= ${todaySql()} - $2::int), 0) AS prev_rev,
            COUNT(*) FILTER (WHERE ${localDate('s.created_at')} > ${todaySql()} - ($2::int * 2)
                               AND ${localDate('s.created_at')} <= ${todaySql()} - $2::int) AS prev_cnt
-         FROM sales s WHERE s.store_id = $1 AND ${localDate('s.created_at')} > ${todaySql()} - ($2::int * 2)`,
+         FROM sales s WHERE s.store_id = $1 AND s.status <> 'voided' AND ${localDate('s.created_at')} > ${todaySql()} - ($2::int * 2)`,
         [storeId, days]
       );
       const r = res.rows[0];
@@ -439,12 +462,12 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
          JOIN stores s ON s.id = m.store_id
          LEFT JOIN (
            SELECT store_id, SUM(total) AS rev, COUNT(*) AS cnt
-           FROM sales WHERE created_at >= now() - ($2 || ' days')::interval GROUP BY store_id
+           FROM sales WHERE status <> 'voided' AND created_at >= now() - ($2 || ' days')::interval GROUP BY store_id
          ) sa ON sa.store_id = s.id
          LEFT JOIN (
            SELECT sa2.store_id, SUM(si.cost_price * si.quantity) AS cogs
            FROM sale_items si JOIN sales sa2 ON sa2.id = si.sale_id
-           WHERE sa2.created_at >= now() - ($2 || ' days')::interval GROUP BY sa2.store_id
+           WHERE sa2.status <> 'voided' AND sa2.created_at >= now() - ($2 || ' days')::interval GROUP BY sa2.store_id
          ) cg ON cg.store_id = s.id
          LEFT JOIN (
            SELECT store_id, SUM(amount) AS exp
@@ -497,7 +520,7 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
         pool.query("SELECT COUNT(*) AS active_staff FROM users WHERE store_id = $1 AND active = true AND role <> 'admin'", [storeId]),
         pool.query('SELECT COUNT(*) AS count FROM suppliers WHERE store_id = $1 AND active = true', [storeId]),
         pool.query(
-          "SELECT COUNT(*) AS count FROM dues WHERE store_id = $1 AND status IN ('unpaid','partial') AND due_date < CURRENT_DATE",
+          `SELECT COUNT(*) AS count FROM dues WHERE store_id = $1 AND status IN ('unpaid','partial') AND due_date < ${todaySql()}`,
           [storeId]
         ).catch(() => ({ rows: [{ count: 0 }] })),
         pool.query('SELECT pin_hash, google_sub FROM users WHERE id = $1', [userId]),
@@ -604,7 +627,7 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
     }
 
     case 'auto_draft_reorder_pos': {
-      const reorder = await executeCoreTool('get_reorder_list', {}, ctx);
+      const reorder = await executeCoreTool('get_reorder_list', { limit: 200 }, ctx);
       const lines = reorder.items || [];
       if (lines.length === 0) return { status: 'nothing_to_reorder', message: 'All active products are above reorder point.' };
 
@@ -741,7 +764,7 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
       const message = String(args.message || '').trim().slice(0, 600);
       if (!message) return { error: 'Campaign message text is required.' };
 
-      const custRes = await executeCoreTool('search_customers', { segment: segment === 'all' ? '' : segment }, ctx);
+      const custRes = await executeCoreTool('search_customers', { segment: segment === 'all' ? '' : segment, limit: 500 }, ctx);
       const targets = (custRes.customers || []).filter((c) => c.phone && String(c.phone).replace(/\D/g, '').length >= 8);
 
       const ins = await pool.query(
@@ -751,8 +774,9 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
       );
       logAudit(storeId, userId, toolName, { campaign_id: ins.rows[0].id, segment, count: targets.length });
 
-      const links = targets.slice(0, 15).map((c) => {
-        const digits = String(c.phone).replace(/\D/g, '');
+      const links = targets.slice(0, 25).map((c) => {
+        let digits = String(c.phone).replace(/\D/g, '');
+        if (digits.length === 9 && digits.startsWith('6')) digits = `237${digits}`;
         const personalized = message.replace(/\{name\}/gi, c.name || '');
         return {
           customer: c.name || c.phone,
@@ -786,12 +810,16 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
       if (names.length < 2) return { error: 'Provide at least 2 product_names to build a bundle.' };
 
       const matched = [];
+      const seenProdIds = new Set();
       for (const n of names) {
         const r = await pool.query(
           "SELECT id, name, price, cost, unit FROM products WHERE store_id = $1 AND active = true AND name ILIKE '%' || $2 || '%' LIMIT 1",
           [storeId, String(n).trim()]
         );
-        if (r.rows[0]) matched.push(r.rows[0]);
+        if (r.rows[0] && !seenProdIds.has(Number(r.rows[0].id))) {
+          seenProdIds.add(Number(r.rows[0].id));
+          matched.push(r.rows[0]);
+        }
       }
       if (matched.length < 2) return { error: 'Could not match at least 2 active products from your catalog.' };
 
