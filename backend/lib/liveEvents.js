@@ -58,6 +58,7 @@ const SKIP_PATHS = [
   /^\/api\/devices\/pairing\//,
   /^\/api\/vision\/(analyze|inspect|receipt\/scan|signatures)(\/|$)/,
   /^\/api\/agent\/(keys|memories)(\/|$)/,
+  /^\/api\/backup\/auto(\/|$)/,
 ];
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);

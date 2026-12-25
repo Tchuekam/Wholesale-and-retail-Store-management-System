@@ -12,6 +12,7 @@ const backupRateLimiter = createRateLimiter({
 });
 
 const { STORE_TZ: TZ } = require('../lib/storeTime');
+const autoBackup = require('../lib/autoBackup');
 
 function localBackupDate() {
   try {
@@ -82,141 +83,149 @@ router.get('/status', requireAuth, requireAdmin, async (req, res) => {
 /** Store columns that never leave the server in a backup file. */
 const STORE_FIELDS_NOT_EXPORTED = ['vision_gemini_key', 'vision_groq_key', 'notes', 'suspended_reason'];
 
+/**
+ * Everything a store owns, as one restorable snapshot: what the 1-click export
+ * downloads and what the automatic daily backup (lib/autoBackup.js) writes.
+ */
+async function buildStoreSnapshot(storeId) {
+  const [
+    storeRes,
+    categoriesRes,
+    productsRes,
+    stockRes,
+    salesRes,
+    saleItemsRes,
+    usersRes,
+    suppliersRes,
+    customersRes,
+    expensesRes,
+    duesRes,
+    duePaymentsRes,
+    proformasRes,
+    proformaItemsRes,
+    agentMemoriesRes,
+    purchaseOrdersRes,
+    purchaseOrderItemsRes,
+    loyaltyEventsRes,
+    scannedReceiptsRes,
+    visualSignaturesRes,
+    campaignsRes,
+    auditLogsRes,
+  ] =
+    await Promise.all([
+      pool.query('SELECT * FROM stores WHERE id = $1', [storeId]),
+      pool.query('SELECT * FROM categories WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query('SELECT * FROM products WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query('SELECT * FROM stock_movements WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query('SELECT * FROM sales WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query(
+        `SELECT si.* FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id
+         WHERE s.store_id = $1 ORDER BY si.id ASC`,
+        [storeId]
+      ),
+      pool.query('SELECT id, name, email, role, active, max_discount_percent FROM users WHERE store_id = $1', [
+        storeId,
+      ]),
+      pool.query('SELECT * FROM suppliers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query('SELECT * FROM customers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query('SELECT * FROM expenses WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query('SELECT * FROM dues WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool.query('SELECT * FROM due_payments WHERE store_id = $1 ORDER BY id ASC', [storeId]),
+      pool
+        .query('SELECT * FROM proformas WHERE store_id = $1 ORDER BY id ASC', [storeId])
+        .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+      pool
+        .query(
+          `SELECT pi.* FROM proforma_items pi
+           JOIN proformas p ON p.id = pi.proforma_id
+           WHERE p.store_id = $1 ORDER BY pi.id ASC`,
+          [storeId]
+        )
+        .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+      pool
+        .query('SELECT memory_key, memory_value, updated_at FROM agent_memories WHERE store_id = $1 ORDER BY memory_key ASC', [storeId])
+        .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+      pool
+        .query('SELECT * FROM purchase_orders WHERE store_id = $1 ORDER BY id ASC', [storeId])
+        .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+      pool
+        .query(
+          `SELECT poi.* FROM purchase_order_items poi
+           JOIN purchase_orders po ON po.id = poi.purchase_order_id
+           WHERE po.store_id = $1 ORDER BY poi.id ASC`,
+          [storeId]
+        )
+        .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+      pool
+        .query('SELECT * FROM loyalty_events WHERE store_id = $1 ORDER BY id ASC', [storeId])
+        .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+      pool
+        .query('SELECT * FROM scanned_receipts WHERE store_id = $1 ORDER BY id ASC', [storeId])
+        .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+      pool
+        .query('SELECT * FROM product_visual_signatures WHERE store_id = $1 ORDER BY id ASC', [storeId])
+        .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+      pool
+        .query('SELECT * FROM customer_campaigns WHERE store_id = $1 ORDER BY id ASC', [storeId])
+        .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+      pool
+        .query('SELECT * FROM audit_logs WHERE store_id = $1 ORDER BY id DESC LIMIT 5000', [storeId])
+        .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
+    ]);
+
+  // A backup is a file the owner downloads, emails and leaves on USB sticks.
+  // Third-party API keys and the platform operator's own notes about the
+  // store do not belong in it.
+  const storeRow = storeRes.rows[0] ? { ...storeRes.rows[0] } : null;
+  if (storeRow) {
+    for (const field of STORE_FIELDS_NOT_EXPORTED) delete storeRow[field];
+  }
+
+  const backupData = {
+    store: storeRow,
+    categories: categoriesRes.rows,
+    products: productsRes.rows,
+    suppliers: suppliersRes.rows,
+    customers: customersRes.rows,
+    expenses: expensesRes.rows,
+    dues: duesRes.rows,
+    due_payments: duePaymentsRes.rows,
+    proformas: proformasRes.rows,
+    proforma_items: proformaItemsRes.rows,
+    agent_memories: agentMemoriesRes.rows,
+    purchase_orders: purchaseOrdersRes.rows,
+    purchase_order_items: purchaseOrderItemsRes.rows,
+    loyalty_events: loyaltyEventsRes.rows,
+    scanned_receipts: scannedReceiptsRes.rows,
+    product_visual_signatures: visualSignaturesRes.rows,
+    customer_campaigns: campaignsRes.rows,
+    audit_logs: auditLogsRes.rows.reverse(),
+    stock_movements: stockRes.rows,
+    sales: salesRes.rows,
+    sale_items: saleItemsRes.rows,
+    staff: usersRes.rows,
+  };
+
+  const checksum = computeChecksum(backupData);
+
+  const snapshot = {
+    magida_backup_version: '2.0',
+    exported_at: new Date().toISOString(),
+    store_id: storeId,
+    store_name: storeRes.rows[0]?.name || 'Magida Store',
+    checksum,
+    data: backupData,
+  };
+
+  return snapshot;
+}
+
 // GET /api/backup/export — Download 1-click full JSON backup
 router.get('/export', requireAuth, requireAdmin, backupRateLimiter, async (req, res) => {
   try {
     const storeId = req.user.store_id;
-
-    const [
-      storeRes,
-      categoriesRes,
-      productsRes,
-      stockRes,
-      salesRes,
-      saleItemsRes,
-      usersRes,
-      suppliersRes,
-      customersRes,
-      expensesRes,
-      duesRes,
-      duePaymentsRes,
-      proformasRes,
-      proformaItemsRes,
-      agentMemoriesRes,
-      purchaseOrdersRes,
-      purchaseOrderItemsRes,
-      loyaltyEventsRes,
-      scannedReceiptsRes,
-      visualSignaturesRes,
-      campaignsRes,
-      auditLogsRes,
-    ] =
-      await Promise.all([
-        pool.query('SELECT * FROM stores WHERE id = $1', [storeId]),
-        pool.query('SELECT * FROM categories WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-        pool.query('SELECT * FROM products WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-        pool.query('SELECT * FROM stock_movements WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-        pool.query('SELECT * FROM sales WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-        pool.query(
-          `SELECT si.* FROM sale_items si
-           JOIN sales s ON s.id = si.sale_id
-           WHERE s.store_id = $1 ORDER BY si.id ASC`,
-          [storeId]
-        ),
-        pool.query('SELECT id, name, email, role, active, max_discount_percent FROM users WHERE store_id = $1', [
-          storeId,
-        ]),
-        pool.query('SELECT * FROM suppliers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-        pool.query('SELECT * FROM customers WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-        pool.query('SELECT * FROM expenses WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-        pool.query('SELECT * FROM dues WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-        pool.query('SELECT * FROM due_payments WHERE store_id = $1 ORDER BY id ASC', [storeId]),
-        pool
-          .query('SELECT * FROM proformas WHERE store_id = $1 ORDER BY id ASC', [storeId])
-          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
-        pool
-          .query(
-            `SELECT pi.* FROM proforma_items pi
-             JOIN proformas p ON p.id = pi.proforma_id
-             WHERE p.store_id = $1 ORDER BY pi.id ASC`,
-            [storeId]
-          )
-          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
-        pool
-          .query('SELECT memory_key, memory_value, updated_at FROM agent_memories WHERE store_id = $1 ORDER BY memory_key ASC', [storeId])
-          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
-        pool
-          .query('SELECT * FROM purchase_orders WHERE store_id = $1 ORDER BY id ASC', [storeId])
-          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
-        pool
-          .query(
-            `SELECT poi.* FROM purchase_order_items poi
-             JOIN purchase_orders po ON po.id = poi.purchase_order_id
-             WHERE po.store_id = $1 ORDER BY poi.id ASC`,
-            [storeId]
-          )
-          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
-        pool
-          .query('SELECT * FROM loyalty_events WHERE store_id = $1 ORDER BY id ASC', [storeId])
-          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
-        pool
-          .query('SELECT * FROM scanned_receipts WHERE store_id = $1 ORDER BY id ASC', [storeId])
-          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
-        pool
-          .query('SELECT * FROM product_visual_signatures WHERE store_id = $1 ORDER BY id ASC', [storeId])
-          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
-        pool
-          .query('SELECT * FROM customer_campaigns WHERE store_id = $1 ORDER BY id ASC', [storeId])
-          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
-        pool
-          .query('SELECT * FROM audit_logs WHERE store_id = $1 ORDER BY id DESC LIMIT 5000', [storeId])
-          .catch((e) => (e?.code === '42P01' ? { rows: [] } : Promise.reject(e))),
-      ]);
-
-    // A backup is a file the owner downloads, emails and leaves on USB sticks.
-    // Third-party API keys and the platform operator's own notes about the
-    // store do not belong in it.
-    const storeRow = storeRes.rows[0] ? { ...storeRes.rows[0] } : null;
-    if (storeRow) {
-      for (const field of STORE_FIELDS_NOT_EXPORTED) delete storeRow[field];
-    }
-
-    const backupData = {
-      store: storeRow,
-      categories: categoriesRes.rows,
-      products: productsRes.rows,
-      suppliers: suppliersRes.rows,
-      customers: customersRes.rows,
-      expenses: expensesRes.rows,
-      dues: duesRes.rows,
-      due_payments: duePaymentsRes.rows,
-      proformas: proformasRes.rows,
-      proforma_items: proformaItemsRes.rows,
-      agent_memories: agentMemoriesRes.rows,
-      purchase_orders: purchaseOrdersRes.rows,
-      purchase_order_items: purchaseOrderItemsRes.rows,
-      loyalty_events: loyaltyEventsRes.rows,
-      scanned_receipts: scannedReceiptsRes.rows,
-      product_visual_signatures: visualSignaturesRes.rows,
-      customer_campaigns: campaignsRes.rows,
-      audit_logs: auditLogsRes.rows.reverse(),
-      stock_movements: stockRes.rows,
-      sales: salesRes.rows,
-      sale_items: saleItemsRes.rows,
-      staff: usersRes.rows,
-    };
-
-    const checksum = computeChecksum(backupData);
-
-    const snapshot = {
-      magida_backup_version: '2.0',
-      exported_at: new Date().toISOString(),
-      store_id: storeId,
-      store_name: storeRes.rows[0]?.name || 'Magida Store',
-      checksum,
-      data: backupData,
-    };
-
+    const snapshot = await buildStoreSnapshot(storeId);
     res.setHeader('Content-Type', 'application/json');
     res.setHeader(
       'Content-Disposition',
@@ -227,6 +236,33 @@ router.get('/export', requireAuth, requireAdmin, backupRateLimiter, async (req, 
     console.error('Backup export error:', err);
     res.status(500).json({ error: 'Failed to generate backup export' });
   }
+});
+
+// --- Automatic daily backups (lib/autoBackup.js) ---------------------------
+
+// GET /api/backup/auto — is it on, where does it write, which files exist
+router.get('/auto', requireAuth, requireAdmin, async (req, res) => {
+  res.json(await autoBackup.getStatus(req.user.store_id));
+});
+
+// POST /api/backup/auto/run — write today's file now ("Back up now")
+router.post('/auto/run', requireAuth, requireAdmin, backupRateLimiter, async (req, res) => {
+  if (!autoBackup.isEnabled()) {
+    return res.status(409).json({ error: 'Automatic backups are turned off on this hub (AUTO_BACKUP=off).' });
+  }
+  const result = await autoBackup.runOnce({ force: true, storeIds: [req.user.store_id] });
+  if (result.errors.length) return res.status(500).json({ error: result.errors.join('; ') });
+  res.json(await autoBackup.getStatus(req.user.store_id));
+});
+
+// GET /api/backup/auto/:name — download one of this store's files, as plain
+// JSON so the restore form below accepts it unchanged
+router.get('/auto/:name', requireAuth, requireAdmin, backupRateLimiter, async (req, res) => {
+  const json = await autoBackup.readBackup(req.user.store_id, req.params.name);
+  if (!json) return res.status(404).json({ error: 'Backup not found' });
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Content-Disposition', `attachment; filename="${req.params.name.replace(/\.gz$/, '')}"`);
+  res.send(json);
 });
 
 // POST /api/backup/import — Restore from JSON backup file
@@ -1235,4 +1271,8 @@ router.post('/import', requireAuth, requireAdmin, backupRateLimiter, async (req,
   }
 });
 
-module.exports = wrapRouter(router);
+autoBackup.setSnapshotBuilder(buildStoreSnapshot);
+
+const wrappedRouter = wrapRouter(router);
+wrappedRouter.buildStoreSnapshot = buildStoreSnapshot;
+module.exports = wrappedRouter;

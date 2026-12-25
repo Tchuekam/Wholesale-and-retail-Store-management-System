@@ -4,7 +4,23 @@ All notable changes to the MAGIDA Supermarket Management System and Point of Sal
 
 ---
 
-## [Unreleased]
+## [1.7.0] - 2026-12-25
+
+> **Android:** this release changes the app's own screens (live sync, Beta labels,
+> the till fix below). Phones only get them from a new signed APK built from this
+> version (`npm run apk` in `frontend/`, then `npm run release`). Until that APK is
+> published, installed phones keep running 1.6.0 and sync every 30 seconds.
+
+### Automatic backups, browser tests and release clean-up
+
+#### Added
+- **Automatic daily backups** (`backend/lib/autoBackup.js`): the hub writes a gzipped snapshot of every store once a day, keeps the newest 14 (`AUTO_BACKUP_KEEP`), and copies each file to `AUTO_BACKUP_MIRROR_DIR` when set (a second disk, USB stick or synced cloud folder). Files use the 1-click export format, so **Backup & Restore** lists, downloads and restores them, and has a **Back up now** button. Off on Railway (ephemeral disk) and in tests; `AUTO_BACKUP=off` turns it off.
+- **Beta label on unfinished languages**: Pidgin (39% translated), Fe'efe'e (11%) and Fulfulde (13%) show "Beta" in every language picker, with a note that some text still appears in English or French. `test-i18n-regressions.mjs` fails if the label and the real coverage disagree.
+- **Real-browser end-to-end suite** (`test-e2e-browser.mjs`, in CI): sign-in, a sale at the till, an offline sale that reaches the server exactly once, live sync between a phone and a desktop, automatic backups, Beta labels.
+- `backend/test-auto-backup.mjs` (in CI).
+
+#### Fixed
+- **Phone till: the "Install MAGIDA App" banner covered the floating cart bar**, the only way into checkout on a phone browser, until the banner was dismissed. It no longer shows on the selling screen on phones. Found by the new browser suite.
 
 ### Live sync between the web app and the Android app
 
@@ -18,7 +34,18 @@ All notable changes to the MAGIDA Supermarket Management System and Point of Sal
 - Admin screens refresh without the loading skeleton when the change came from another device.
 - The compression middleware skips the live stream so events are not held back.
 
+#### Removed
+- **Android web-bundle OTA updater** (`frontend/src/lib/webBundleUpdater.ts`, `scripts/publish-web-bundle.mjs`, `scripts/make-zip.py`, `release-bundles/`). It was never imported by the app and depended on a Capacitor Filesystem plugin that is not installed, so no phone ever received an update through it. Android updates ship as a new signed APK (`lib/appUpdate.ts`).
+- **Unused feature-flag module** (`frontend/src/lib/analytics/featureFlags.ts`): nothing read it and no backend served flags.
+
+#### Docs
+- README section numbers made unique; the one-machine example uses a generic folder instead of a personal path.
+
  - 2026-12-15
+
+---
+
+## [1.6.0] - 2026-12-15
 
 ### 🚀 Business Predictions, Visual Counter Camera Rubric & Public Distribution Launch
 

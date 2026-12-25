@@ -43,12 +43,19 @@ export function preloadInitialLanguage(): Promise<void> {
   );
 }
 
-export const LANGUAGES: { code: Language; label: string }[] = [
+/**
+ * `beta` marks a language whose translation is unfinished: missing strings
+ * show in English (or French, for some Fe'efe'e screens), and the pickers say
+ * so. test-i18n-regressions.mjs fails if this flag and the real coverage
+ * disagree, so finishing a translation means removing the flag, and nobody can
+ * quietly ship a half-translated language as complete.
+ */
+export const LANGUAGES: { code: Language; label: string; beta?: boolean }[] = [
   { code: 'en', label: 'English' },
   { code: 'fr', label: 'Français' },
-  { code: 'pcm', label: 'Pidjin (Kamtok)' },
-  { code: 'nuf', label: 'Bamiléké (Fe\'efe\'e)' },
-  { code: 'fub', label: 'Fulfulbe' },
+  { code: 'pcm', label: 'Pidjin (Kamtok)', beta: true },
+  { code: 'nuf', label: 'Bamiléké (Fe\'efe\'e)', beta: true },
+  { code: 'fub', label: 'Fulfulbe', beta: true },
 ];
 
 const STORAGE_KEY = 'app_language';

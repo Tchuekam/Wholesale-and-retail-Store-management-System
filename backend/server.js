@@ -12,6 +12,7 @@ const { startHubDiscovery, stopHubDiscovery, getHubInfo, getLocalIPv4Addresses }
 const { assertProductionSecrets } = require('./middleware/auth');
 const { resolveTrustProxy } = require('./lib/trustProxy');
 const { publishWritesMiddleware, openStream, closeAllStreams } = require('./lib/liveEvents');
+const { startAutoBackup, stopAutoBackup } = require('./lib/autoBackup');
 const { requireAuth } = require('./middleware/auth');
 
 const authRoutes = require('./routes/auth');
@@ -375,6 +376,9 @@ async function startServer() {
     pruneExpiredSecurityRows();
     const pruneInterval = setInterval(pruneExpiredSecurityRows, 6 * 60 * 60 * 1000);
     if (typeof pruneInterval.unref === 'function') pruneInterval.unref();
+
+    // 5. Daily automatic backup of every store (see lib/autoBackup.js)
+    startAutoBackup();
   });
 
   const shutdown = (signal) => {
@@ -383,6 +387,7 @@ async function startServer() {
     console.log(`[server] Received ${signal}, shutting down gracefully...`);
     stopHubDiscovery();
     closeAllStreams();
+    stopAutoBackup();
     httpServer.close(() => {
       pool.end().catch(() => {}).finally(() => process.exit(0));
     });

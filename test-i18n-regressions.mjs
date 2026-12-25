@@ -49,6 +49,8 @@ async function loadModule(rel) {
 const { en } = await loadModule('lib/locales/en.ts');
 const { fr } = await loadModule('lib/locales/fr.ts');
 const { pcm } = await loadModule('lib/locales/pcm.ts');
+const { nuf } = await loadModule('lib/locales/nuf.ts');
+const { fub } = await loadModule('lib/locales/fub.ts');
 const receipts = await loadModule('lib/receipt.ts');
 const format = await loadModule('lib/format.ts');
 
@@ -260,6 +262,42 @@ test('Pidgin falls back to English, never French', () => {
     .filter(([key, value]) => value !== en[key] && /[éèêàçùûôî]/.test(value))
     .map(([key]) => key);
   assert.deepStrictEqual(accented, [], 'French accents in the Pidgin dictionary');
+});
+
+// -----------------------------------------------------------------------------
+console.log('\n[4] The "Beta" label matches how much of each language is translated');
+// -----------------------------------------------------------------------------
+test('a language is marked Beta exactly when its translation is unfinished', () => {
+  // A language counts as complete at 98%: a handful of strings (brand names,
+  // codes) are legitimately the same in every language.
+  const COMPLETE = 0.98;
+  const dictionaries = { en, fr, pcm, nuf, fub };
+  const source = readSrc('lib/i18n.tsx');
+  const block = source.slice(source.indexOf('export const LANGUAGES'), source.indexOf('];', source.indexOf('export const LANGUAGES')));
+  const entries = [...block.matchAll(/\{\s*code:\s*'(\w+)'[^}]*\}/g)].map((m) => ({ code: m[1], beta: /beta:\s*true/.test(m[0]) }));
+  assert.strictEqual(entries.length, Object.keys(dictionaries).length, 'every language in LANGUAGES has a dictionary here');
+  const total = Object.keys(en).length;
+  const wrong = [];
+  for (const { code, beta } of entries) {
+    const dict = dictionaries[code];
+    // pcm spreads English and nuf/fub spread French underneath their own
+    // strings, so every key is present at runtime. Count only the keys each
+    // file writes itself, and not those whose text is a copy of the French
+    // (placeholders left for a translator).
+    const own = new Set([...readSrc(`lib/locales/${code}.ts`).matchAll(/^\s+'([\w.]+)':/gm)].map((m) => m[1]));
+    const translated = Object.keys(en).filter(
+      (key) =>
+        own.has(key) &&
+        (code === 'en' || code === 'fr' || dict[key] !== fr[key] || fr[key] === en[key])
+    ).length;
+    const coverage = translated / total;
+    const complete = coverage >= COMPLETE;
+    if (beta === complete) {
+      wrong.push(`${code}: ${(coverage * 100).toFixed(0)}% translated but ${beta ? 'marked' : 'not marked'} Beta`);
+    }
+    console.log(`      ${code}: ${(coverage * 100).toFixed(0)}% translated${beta ? ' (Beta)' : ''}`);
+  }
+  assert.deepStrictEqual(wrong, [], wrong.join('; '));
 });
 
 console.log(`\n${passed} checks passed${failed ? `, ${failed} failed` : ''}.`);

@@ -92,6 +92,21 @@ jobs:
           node test-forensic-deep-audit.mjs
           node test-forensic-hardening.mjs
           node test-network-battle-suite.mjs
+          node test-auto-backup.mjs
+
+      # Real-browser suite: sign-in, a sale at the till, an offline sale that
+      # syncs once, live sync between a phone and a desktop, automatic backups.
+      # Runs against frontend/dist from the build step above.
+      - name: Install Chromium for the browser suite
+        run: |
+          cd frontend
+          npm install --no-save playwright@1.63.0
+          npx playwright install --with-deps chromium
+
+      - name: Real-Browser End-to-End Suite
+        env:
+          DATABASE_URL: postgresql://magida:magida_ci_password@127.0.0.1:5432/magida_test
+        run: node test-e2e-browser.mjs
 
       - name: Verify Backend Version Helpers
         run: |

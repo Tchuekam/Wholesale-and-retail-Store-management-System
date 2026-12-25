@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, Upload, AlertTriangle, RefreshCw, Loader2, FileJson } from 'lucide-react';
+import { Download, Upload, AlertTriangle, RefreshCw, Loader2, FileJson, CalendarClock } from 'lucide-react';
 import { api, ApiError } from '../../lib/api';
 import { formatDateTime, formatNumber, localIsoDate } from '../../lib/format';
 import { useToast } from '../../components/ui/Toast';
@@ -18,6 +18,23 @@ interface BackupStatus {
   stock_movements_count: number;
   staff_count: number;
   system_time: string;
+}
+
+interface AutoBackupFile {
+  name: string;
+  date: string;
+  size: number;
+  created_at: string;
+}
+
+interface AutoBackupStatus {
+  enabled: boolean;
+  dir: string | null;
+  mirror_dir: string | null;
+  keep: number;
+  last_backup_at: string | null;
+  last_error: string | null;
+  files: AutoBackupFile[];
 }
 
 interface RestoreResult {
@@ -180,6 +197,8 @@ export default function BackupRestore() {
         </div>
       )}
 
+      <AutoBackupCard />
+
       <section className="card p-5 sm:p-6 space-y-4" aria-labelledby="backup-export-title">
         <div className="flex items-start gap-3">
           <div className="w-10 h-10 rounded-xl bg-stone-100 text-ink-900 flex items-center justify-center shrink-0">
@@ -263,5 +282,142 @@ function StatusTile({ label, value, className = '' }: { label: string; value: st
         <div className="stat-value mt-1 truncate">{value}</div>
       )}
     </div>
+  );
+}
+
+/** The hub's own daily backups: when the last one ran, and the files it keeps. */
+function AutoBackupCard() {
+  const t = useT();
+  const toast = useToast();
+  const [auto, setAuto] = useState<AutoBackupStatus | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [downloading, setDownloading] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setAuto(await api.get<AutoBackupStatus>('/backup/auto'));
+      setLoadFailed(false);
+    } catch {
+      setLoadFailed(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const backUpNow = async () => {
+    if (running) return;
+    setRunning(true);
+    try {
+      setAuto(await api.post<AutoBackupStatus>('/backup/auto/run', {}, { timeout: BACKUP_TIMEOUT_MS }));
+      toast.success(t('backup.autoDone'));
+    } catch (err: any) {
+      toast.error(err?.message || t('backup.autoFailed'));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const download = async (file: AutoBackupFile) => {
+    if (downloading) return;
+    setDownloading(file.name);
+    try {
+      const data = await api.get<any>(`/backup/auto/${encodeURIComponent(file.name)}`, { timeout: BACKUP_TIMEOUT_MS });
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = file.name.replace(/\.gz$/, '');
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err: any) {
+      toast.error(err?.message || t('backup.exportFailed'));
+    } finally {
+      setDownloading(null);
+    }
+  };
+
+  // An older hub has no /backup/auto; say nothing rather than show an error.
+  if (loadFailed || !auto) return null;
+
+  return (
+    <section className="card p-5 sm:p-6 space-y-4" aria-labelledby="backup-auto-title" data-testid="auto-backup-card">
+      <div className="flex items-start gap-3">
+        <div className="w-10 h-10 rounded-xl bg-stone-100 text-ink-900 flex items-center justify-center shrink-0">
+          <CalendarClock size={18} aria-hidden="true" />
+        </div>
+        <div className="min-w-0">
+          <h2 id="backup-auto-title" className="section-title">
+            {t('backup.autoTitle')}
+          </h2>
+          <p className="text-sm text-stone-500 mt-0.5">
+            {auto.enabled ? t('backup.autoBody', { count: auto.keep }) : t('backup.autoOff')}
+          </p>
+        </div>
+      </div>
+
+      {auto.enabled && (
+        <>
+          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+            <div>
+              <dt className="text-stone-500">{t('backup.autoLast')}</dt>
+              <dd className="font-semibold text-ink-900">
+                {auto.last_backup_at ? formatDateTime(auto.last_backup_at) : t('backup.autoNone')}
+              </dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-stone-500">{t('backup.autoFolder')}</dt>
+              <dd className="font-mono text-xs text-ink-900 break-all">{auto.dir}</dd>
+              {auto.mirror_dir && <dd className="font-mono text-xs text-ink-900 break-all">{auto.mirror_dir}</dd>}
+            </div>
+          </dl>
+
+          {!auto.mirror_dir && (
+            <p className="text-xs text-amber-700 bg-amber-50 rounded-xl px-3 py-2">{t('backup.autoNoMirror')}</p>
+          )}
+          {auto.last_error && (
+            <p className="text-xs text-rose-700 bg-rose-50 rounded-xl px-3 py-2" role="alert">
+              {auto.last_error}
+            </p>
+          )}
+
+          {auto.files.length > 0 && (
+            <ul className="divide-y divide-stone-100 rounded-xl border border-stone-100">
+              {auto.files.map((f) => (
+                <li key={f.name} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+                  <span className="min-w-0">
+                    <span className="font-semibold text-ink-900">{f.date}</span>
+                    <span className="text-stone-500"> · {fileSize(f.size)}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => download(f)}
+                    disabled={downloading !== null}
+                    className="btn-secondary"
+                    aria-label={t('backup.autoDownload', { date: f.date })}
+                  >
+                    {downloading === f.name ? (
+                      <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Download size={14} aria-hidden="true" />
+                    )}
+                    <span className="hidden sm:inline">{t('backup.exportButton')}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <button type="button" onClick={backUpNow} disabled={running} className="btn-secondary">
+            {running ? <Loader2 size={16} className="animate-spin" aria-hidden="true" /> : <RefreshCw size={16} aria-hidden="true" />}
+            {running ? t('backup.exporting') : t('backup.autoRun')}
+          </button>
+        </>
+      )}
+    </section>
   );
 }

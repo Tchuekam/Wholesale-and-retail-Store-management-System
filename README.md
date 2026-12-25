@@ -128,7 +128,7 @@ The backend serves the built frontend itself when `frontend/dist` sits next to i
 install or keep alive. Set `SERVE_STATIC=false` to turn that off where nginx does the job.
 
 ```
-C:\Users\Rostand\supermarket-server\
+C:\magida-hub\
   pgsql\                  PostgreSQL 16.4, unpacked from the binaries zip (no installer,
                           so no administrator rights were needed)
   data\                   the database itself — this folder IS the shop's records
@@ -170,12 +170,23 @@ New-NetFirewallRule -DisplayName "Supermarket POS API" -Direction Inbound -Proto
 
 ### Backups
 
-`data\` is the shop's entire trading history and it is on one disk. Copy it somewhere else
+**Automatic.** The hub writes a full, gzipped snapshot of every store once a day to
+`backups\` next to the project (change it with `AUTO_BACKUP_DIR`) and keeps the newest 14
+(`AUTO_BACKUP_KEEP`). Each file is the same snapshot the 1-click export downloads, so
+**Admin → Backup & Restore** lists them, downloads any of them and restores it. The same
+screen has a **Back up now** button. It is off on Railway, whose disk does not survive a
+redeploy, and `AUTO_BACKUP=off` turns it off anywhere.
+
+Those files sit on the same disk as the database. Point `AUTO_BACKUP_MIRROR_DIR` at a
+second disk, a USB stick or a folder that OneDrive or Google Drive syncs, and every file is
+copied there too. That copy is the one that survives the counter machine dying.
+
+**By hand.** `data\` is the shop's entire trading history and it is on one disk. Copy it somewhere else
 regularly — a dump is the safe way to do that while the server is running:
 
 ```powershell
 $env:PGPASSWORD='<the password in backend\.env>'
-C:\Users\Rostand\supermarket-server\pgsql\bin\pg_dump.exe -U postgres -h 127.0.0.1 -p 5433 supermarket > backup.sql
+C:\magida-hub\pgsql\bin\pg_dump.exe -U postgres -h 127.0.0.1 -p 5433 supermarket > backup.sql
 ```
 
 ## 5. nginx
@@ -552,7 +563,7 @@ switcher and scope the admin's `store_id`; the data model does not need to chang
 
 ---
 
-## 8. Zero-Friction Offline-First Retail Platform
+## 9. Zero-Friction Offline-First Retail Platform
 
 Magida includes a **consumer-grade, zero-friction local retail system**:
 
@@ -587,7 +598,7 @@ Magida includes a **consumer-grade, zero-friction local retail system**:
 
 ---
 
-## 9. Intelligence: Brain, Purchasing and Customers
+## 10. Intelligence: Brain, Purchasing and Customers
 
 Three systems turn the data the shop already generates into decisions. They share
 one engine — `backend/lib/forecast.js` holds every piece of demand and
@@ -728,10 +739,21 @@ node test-security-regressions.mjs   # creates and drops its own database: built
                                      # sync integrity, backups, rate limits, catalog versions
 node test-auth-qr-production-audit.mjs
 node test-v160-live-e2e.mjs
+node test-auto-backup.mjs           # daily backup files, rotation, mirror copy, safe downloads
 MAGIDA_ADMIN_EMAIL=... MAGIDA_ADMIN_PASSWORD=... node test-live-sync.mjs [baseUrl]
                                      # two devices on the live feed: each change reaches
                                      # the other within a second; reads, rejected writes
                                      # and sign-ins stay silent; stream is uncompressed
+```
+
+The real-browser suite clicks through the built app in Chromium. It creates and drops
+its own database, starts the server on a free port, and covers sign-in, a sale at the
+till, a sale made with the network off that reaches the server exactly once, live sync
+between a phone and a desktop, automatic backups and the Beta language labels:
+
+```bash
+cd frontend && npm run build && cd ..
+DATABASE_URL=postgresql://... node test-e2e-browser.mjs
 ```
 
 The auth suite transpiles and executes the real `lib/session.ts`, `lib/adminPin.ts`,
@@ -740,7 +762,7 @@ security-critical logic is tested as it ships rather than re-implemented in the
 test. Layout assertions read the JSX and CSS directly, because there is no
 runtime to interrogate for "does this pane scroll".
 
-## 9b. Authentication model
+## 11. Authentication model
 
 Access is decided by what someone is trying to do, not only by who they are:
 
@@ -770,7 +792,7 @@ Hub is not up, and clean up after themselves.
 
 ---
 
-## 10. Deployment Guide (GitHub & Railway)
+## 12. Deployment Guide (GitHub & Railway)
 
 ### Continuous Integration & Source Control
 - Repository: `https://github.com/Tchuekam/Wholesale-and-retail-Store-management-System.git`
@@ -799,7 +821,7 @@ Or connect the GitHub repository in the Railway dashboard for automatic deploys 
 
 ---
 
-## 11. Release Notes & Forensic Hardening (v1.4.0)
+## 13. Release Notes & Forensic Hardening (v1.4.0)
 
 Version **1.4.0** delivers exhaustive forensic hardening, routing isolation, synchronization resilience, data integrity, and disaster recovery:
 

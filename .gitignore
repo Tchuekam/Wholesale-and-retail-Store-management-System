@@ -28,3 +28,6 @@ frontend/android/app/src/main/assets/capacitor.plugins.json
 .claude/
 .agents/
 frontend/public/downloads/*.apk
+
+# Automatic daily backups written by the hub (lib/autoBackup.js): the shop's data, never commit
+backups/

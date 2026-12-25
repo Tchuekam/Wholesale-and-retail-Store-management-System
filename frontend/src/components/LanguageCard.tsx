@@ -2,6 +2,20 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Languages, Check, ChevronDown, Globe } from 'lucide-react';
 import { useI18n, useT, LANGUAGES, type Language } from '../lib/i18n';
 
+/** Small "Beta" chip beside a language whose translation is unfinished. */
+function BetaChip({ label, inverted }: { label: string; inverted: boolean }) {
+  return (
+    <span
+      className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+        inverted ? 'bg-white/20 text-current' : 'bg-amber-100 text-amber-800'
+      }`}
+      data-testid="language-beta"
+    >
+      {label}
+    </span>
+  );
+}
+
 export function LanguageCard() {
   const { language, setLanguage } = useI18n();
   const t = useT();
@@ -29,12 +43,18 @@ export function LanguageCard() {
                       : 'inset-well !p-3 text-stone-700 dark:text-stone-300 hover:border-stone-400'
                   }`}
               >
-                <span>{option.label}</span>
+                <span className="flex items-center gap-2">
+                  {option.label}
+                  {option.beta && <BetaChip label={t('language.beta')} inverted={active} />}
+                </span>
                 {active && <Check size={14} />}
               </button>
             );
           })}
         </div>
+        {LANGUAGES.find((l) => l.code === language)?.beta && (
+          <p className="text-xs text-amber-800 bg-amber-50 rounded-xl px-3 py-2">{t('language.betaHint')}</p>
+        )}
         <p className="meta-label">{t('settings.languageHint')}</p>
       </div>
     </div>
@@ -118,7 +138,10 @@ export function LanguageToggle({
                       : 'text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800'
                   }`}
                 >
-                  <span>{option.label}</span>
+                  <span className="flex items-center gap-2">
+                    {option.label}
+                    {option.beta && <BetaChip label={t('language.beta')} inverted={isSelected} />}
+                  </span>
                   {isSelected && <Check size={14} />}
                 </button>
               );

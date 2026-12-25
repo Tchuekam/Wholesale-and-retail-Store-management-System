@@ -29,3 +29,4 @@ frontend/.env.*
 test-*.mjs
 backend/test-*.mjs
 backend/cleanup-test-sync.sql
+backups

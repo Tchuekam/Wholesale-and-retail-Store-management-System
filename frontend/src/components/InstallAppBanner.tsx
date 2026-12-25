@@ -49,10 +49,14 @@ export function InstallAppBanner() {
   }
 
   const hasBottomNav = location.pathname.startsWith('/admin') || location.pathname.startsWith('/pos');
+  // On a phone the till's floating cart bar, the only way into checkout, sits
+  // exactly where this banner would. Never cover it mid-sale; the banner still
+  // shows on the till's other tabs and on wider screens, where the cart is docked.
+  const onPhoneTill = location.pathname === '/pos' || location.pathname === '/pos/';
 
   return (
     <div
-      className={`fixed inset-x-0 ${hasBottomNav ? 'bottom-24 md:bottom-3' : 'bottom-3'} z-40 px-3 pb-safe pointer-events-none`}
+      className={`fixed inset-x-0 ${hasBottomNav ? 'bottom-24 md:bottom-3' : 'bottom-3'} ${onPhoneTill ? 'hidden md:block' : ''} z-40 px-3 pb-safe pointer-events-none`}
       role="region"
       aria-label={t('download.bannerTitle')}
     >
