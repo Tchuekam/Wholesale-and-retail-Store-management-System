@@ -128,65 +128,67 @@ async function runOnce({ force = false, storeIds = null } = {}) {
     await running.catch(() => {});
   }
   const runPromise = (async () => {
-    if (!buildSnapshot) throw new Error('Automatic backup is not initialised');
-    const dir = backupDir();
-    const mirror = mirrorDir();
-    const today = localDate();
-    const written = [];
-    const errors = [];
+    try {
+      if (!buildSnapshot) throw new Error('Automatic backup is not initialised');
+      const dir = backupDir();
+      const mirror = mirrorDir();
+      const today = localDate();
+      const written = [];
+      const errors = [];
 
-    const stores = storeIds
-      ? { rows: storeIds.map((id) => ({ id })) }
-      : await pool.query('SELECT id FROM stores WHERE setup_completed = true ORDER BY id ASC');
+      const stores = storeIds
+        ? { rows: storeIds.map((id) => ({ id })) }
+        : await pool.query('SELECT id FROM stores WHERE setup_completed = true ORDER BY id ASC');
 
-    for (const { id } of stores.rows) {
-      const name = fileName(id, today);
-      const storeErrors = [];
-      try {
-        const exists = await fs.promises
-          .access(path.join(dir, name))
-          .then(() => true)
-          .catch(() => false);
-        if (exists && !force) continue;
+      for (const { id } of stores.rows) {
+        const name = fileName(id, today);
+        const storeErrors = [];
+        try {
+          const exists = await fs.promises
+            .access(path.join(dir, name))
+            .then(() => true)
+            .catch(() => false);
+          if (exists && !force) continue;
 
-        const snapshot = await buildSnapshot(id);
-        const data = await gzip(Buffer.from(JSON.stringify(snapshot)), { level: 6 });
-        await writeAtomic(dir, name, data);
-        await prune(dir, id);
-        if (mirror) {
-          try {
-            await writeAtomic(mirror, name, data);
-            await prune(mirror, id);
-          } catch (err) {
-            const msg = `The mirror copy failed (${err.code || err.message})`;
-            storeErrors.push(msg);
-            errors.push(`Store ${id}: ${msg}`);
+          const snapshot = await buildSnapshot(id);
+          const data = await gzip(Buffer.from(JSON.stringify(snapshot)), { level: 6 });
+          await writeAtomic(dir, name, data);
+          await prune(dir, id);
+          if (mirror) {
+            try {
+              await writeAtomic(mirror, name, data);
+              await prune(mirror, id);
+            } catch (err) {
+              const msg = `The mirror copy failed (${err.code || err.message})`;
+              storeErrors.push(msg);
+              errors.push(`Store ${id}: ${msg}`);
+            }
           }
+          written.push(name);
+        } catch (err) {
+          const msg = err.code || err.message;
+          storeErrors.push(msg);
+          errors.push(`Store ${id}: ${msg}`);
         }
-        written.push(name);
-      } catch (err) {
-        const msg = err.code || err.message;
-        storeErrors.push(msg);
-        errors.push(`Store ${id}: ${msg}`);
+        if (storeErrors.length) {
+          state.errorsByStore.set(Number(id), storeErrors.join('; '));
+        } else {
+          state.errorsByStore.delete(Number(id));
+        }
       }
-      if (storeErrors.length) {
-        state.errorsByStore.set(Number(id), storeErrors.join('; '));
-      } else {
-        state.errorsByStore.delete(Number(id));
-      }
-    }
 
-    state.lastRunAt = new Date().toISOString();
-    state.lastError = errors.length ? errors.join('; ') : null;
-    state.lastWritten = written;
-    if (written.length) console.info(`[backup] Wrote ${written.join(', ')} to ${dir}`);
-    if (errors.length) console.error(`[backup] ${state.lastError}`);
-    return { written, errors };
+      state.lastRunAt = new Date().toISOString();
+      state.lastError = errors.length ? errors.join('; ') : null;
+      state.lastWritten = written;
+      if (written.length) console.info(`[backup] Wrote ${written.join(', ')} to ${dir}`);
+      if (errors.length) console.error(`[backup] ${state.lastError}`);
+      return { written, errors };
+    } finally {
+      if (running === runPromise) running = null;
+    }
   })();
-  running = runPromise.finally(() => {
-    if (running === runPromise || running === null) running = null;
-  });
-  return running;
+  running = runPromise;
+  return runPromise;
 }
 
 /** Status for one store, for the Backup & Restore screen. */
