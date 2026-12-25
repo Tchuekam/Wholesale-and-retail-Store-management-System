@@ -2603,7 +2603,16 @@ async function runAgentTurn({
 
   emit({ type: 'status', phase: 'preparing' });
 
-  const requestedConvId = conversationId || (threadId && threadId !== 'default' ? threadId : null);
+  // Explicit conversation_id enforces strict cross-user/cross-store ownership (404 on mismatch).
+  // Legacy thread_id values are namespaced per (storeId, userId) so two tenants using the same
+  // client thread label (e.g. "pos-thread") never collide or leak each other's existence.
+  const legacyThreadConvId =
+    !conversationId && threadId && threadId !== 'default'
+      ? `thr_${Number(storeId || 0)}_${Number(userId || 0)}_${String(threadId)
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 32)}`
+      : null;
+  const requestedConvId = conversationId || legacyThreadConvId;
   let conv = null;
   let dbHistory = [];
   let assistantMsgId = null;
