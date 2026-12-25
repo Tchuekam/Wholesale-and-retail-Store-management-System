@@ -261,7 +261,11 @@ globalThis.fetch = async (url, init) => {
   return realFetch(url, init);
 };
 function systemPromptOf(req) {
-  return req?.body?.contents?.[0]?.parts?.[0]?.text || '';
+  return (
+    req?.body?.systemInstruction?.parts?.[0]?.text ||
+    req?.body?.contents?.[0]?.parts?.[0]?.text ||
+    ''
+  );
 }
 
 const server = http.createServer(app);
