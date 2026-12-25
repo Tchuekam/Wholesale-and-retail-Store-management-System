@@ -61,6 +61,8 @@ Edit `.env`:
 | -------------- | ------------------------------------------------------------------ |
 | `DATABASE_URL` | `postgresql://USER:PASSWORD@localhost:5432/supermarket`              |
 | `JWT_SECRET`   | Generate with `openssl rand -hex 32`. Required.                      |
+| `CREDENTIALS_ENCRYPTION_KEY` | Encrypts the Mercy Pay key, webhook secret and shops' AI keys at rest. Generate like `JWT_SECRET`, back it up, and set it before anyone saves a key. Without it those secrets hang off `JWT_SECRET`. |
+| `CREDENTIALS_ENCRYPTION_KEY_PREVIOUS` | Only when changing the key above (or `JWT_SECRET` while the key above is unset): the old value. The hub re-encrypts every stored secret on restart; remove it once the log reports none left. |
 | `PORT`         | Defaults to 4000                                                     |
 | `REPORT_TZ`    | The store's IANA timezone, e.g. `Africa/Douala`. Decides what "today" means. |
 | `TRUST_PROXY`  | Which proxy may report client addresses for the rate limits. `loopback` (the production default) when phones reach the hub directly or nginx runs on the same machine; `1` for one proxy on another host (the `Dockerfile` sets this for Railway). |
@@ -746,6 +748,15 @@ MAGIDA_ADMIN_EMAIL=... MAGIDA_ADMIN_PASSWORD=... node test-live-sync.mjs [baseUr
                                      # and sign-ins stay silent; stream is uncompressed
 ```
 
+The Mercy Pay suite runs against a local simulated gateway unless `MERCY_PAY_API_KEY` is set
+to a real sandbox key, in which case it talks to the Mercy Pay sandbox. The simulator proves the
+hub's side; do one real sandbox run before a shop takes money:
+
+```bash
+DATABASE_URL=postgresql://... node backend/test-mercy-pay.mjs                       # simulated
+DATABASE_URL=postgresql://... MERCY_PAY_API_KEY=mp_sandbox_... node backend/test-mercy-pay.mjs
+```
+
 The real-browser suite clicks through the built app in Chromium. It creates and drops
 its own database, starts the server on a free port, and covers sign-in, a sale at the
 till, a sale made with the network off that reaches the server exactly once, live sync
@@ -805,6 +816,7 @@ MAGIDA ships with a multi-stage `Dockerfile` and `railway.json` at the repositor
 - **Required Railway Environment Variables**:
   - `DATABASE_URL` — auto-injected when you attach a Railway PostgreSQL service
   - `JWT_SECRET` — strong random 32+ character signing secret
+  - `CREDENTIALS_ENCRYPTION_KEY` — strong random secret for stored payment and AI keys (recommended; see the variables table)
   - `NODE_ENV=production`
   - `REPORT_TZ=Africa/Douala` (optional; defaults to `Africa/Douala`)
   - `SUPER_ADMIN_PASSWORD` or `SUPER_ADMIN_KEY` (optional; the Command Center stays disabled without one)

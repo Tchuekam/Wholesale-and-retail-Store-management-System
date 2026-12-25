@@ -8,6 +8,8 @@ const cors = require('cors');
 const compression = require('compression');
 
 const { runMigrations } = require('./lib/migrate');
+const { rotateCredentialsOnStartup } = require('./lib/credentialRotation');
+const { usesDedicatedEncryptionKey } = require('./lib/cryptoSecrets');
 const { startHubDiscovery, stopHubDiscovery, getHubInfo, getLocalIPv4Addresses } = require('./lib/discovery');
 const { assertProductionSecrets } = require('./middleware/auth');
 const { resolveTrustProxy } = require('./lib/trustProxy');
@@ -372,6 +374,17 @@ async function startServer() {
 
   // 1. Auto-run database schema migrations idempotently
   await runMigrations();
+
+  // 1b. Move stored payment/AI keys onto the current encryption key, and say
+  //     loudly if any can no longer be decrypted (see lib/credentialRotation.js).
+  if (process.env.NODE_ENV === 'production' && !usesDedicatedEncryptionKey()) {
+    console.warn(
+      '[credentials] CREDENTIALS_ENCRYPTION_KEY is not set, so stored payment and AI keys are encrypted with a key ' +
+        'derived from JWT_SECRET. If you ever change JWT_SECRET, put the old value in CREDENTIALS_ENCRYPTION_KEY_PREVIOUS ' +
+        'or those keys stop working.'
+    );
+  }
+  await rotateCredentialsOnStartup();
 
   // 2. Start Express HTTP server
   const httpServer = app.listen(PORT, () => {

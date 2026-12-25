@@ -45,17 +45,20 @@ jobs:
           cd frontend && npm ci
           cd ../backend && npm ci
           cd ../private-command-center && npm ci
+          cd ../website && npm ci
 
       - name: Production Dependency Security Audit
         run: |
           cd backend && npm audit --omit=dev --audit-level=high
           cd ../frontend && npm audit --omit=dev --audit-level=high
           cd ../private-command-center && npm audit --omit=dev --audit-level=high
+          cd ../website && npm audit --omit=dev --audit-level=high
 
       - name: Validate TypeScript & Build Production Bundles
         run: |
           cd frontend && npm run build:prod
           cd ../private-command-center && npm run build
+          cd ../website && npm run build
 
       - name: Frontend, QR Decoding, Distribution & Unit Regression Suites
         run: |
@@ -74,8 +77,9 @@ jobs:
           node backend/test-ai-fallback.mjs
           node backend/test-insights.mjs
           node backend/test-intelligence.mjs
-          node backend/test-mercy-pay.mjs
           node backend/test-production-audit-comprehensive.mjs
+          node test-frontend-forensic-regressions.mjs
+          node test-offline-mode-comprehensive.mjs
 
       - name: Backend & PostgreSQL 16 Production Audit Suite
         env:
@@ -96,6 +100,34 @@ jobs:
           node test-forensic-hardening.mjs
           node test-network-battle-suite.mjs
           node test-auto-backup.mjs
+          node test-deep-forensic-hardening-v2.mjs
+          node test-fleet-battle-suite.mjs
+          node test-zero-friction.mjs
+          # Without MERCY_PAY_API_KEY this runs against a local simulated gateway.
+          node test-mercy-pay.mjs
+          node test-credential-encryption.mjs
+
+      # A real hub on its own fresh database, driven over HTTP the way a shop's
+      # devices drive it: the admin -> seller -> admin round trip, and live sync
+      # between two devices.
+      - name: Live Hub Round-Trip & Live Sync Suites
+        env:
+          DATABASE_URL: postgresql://magida:magida_ci_password@127.0.0.1:5432/magida_test
+          JWT_SECRET: ci-test-secret-0123456789abcdef0123456789abcdef
+        run: |
+          cd backend
+          HUB_DB_URL="${DATABASE_URL%/*}/magida_hub"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'DROP DATABASE IF EXISTS magida_hub' -c 'CREATE DATABASE magida_hub'
+          DATABASE_URL="$HUB_DB_URL" PORT=4600 AUTO_BACKUP=off node server.js > /tmp/magida-hub.log 2>&1 &
+          HUB_PID=$!
+          trap 'kill $HUB_PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:4600/api/health >/dev/null && break; sleep 1; done
+          curl -sf http://127.0.0.1:4600/api/health >/dev/null || { cat /tmp/magida-hub.log; exit 1; }
+          curl -sf -X POST http://127.0.0.1:4600/api/setup/init -H 'Content-Type: application/json' \
+            -d '{"store":{"name":"CI Hub Shop"},"owner":{"name":"CI Owner","email":"owner@ci.test","password":"ci-secret-123"}}' >/dev/null
+          export MAGIDA_ADMIN_EMAIL=owner@ci.test MAGIDA_ADMIN_PASSWORD=ci-secret-123
+          node test-sync.mjs http://127.0.0.1:4600
+          node test-live-sync.mjs http://127.0.0.1:4600
 
       # Real-browser suite: sign-in, a sale at the till, an offline sale that
       # syncs once, live sync between a phone and a desktop, automatic backups.

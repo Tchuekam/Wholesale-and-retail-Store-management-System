@@ -287,7 +287,7 @@ const EN: SiteCopy = {
     telemetry: [
       { label: 'AI Agent Architecture', value: '70+ Store-Isolated SQL Tools' },
       { label: 'Offline Continuity', value: '100% IndexedDB Till & Sync' },
-      { label: 'Interface Languages', value: "EN · FR · Pidgin · Fe'efe'e · Fulfulde" },
+      { label: 'Interface Languages', value: "EN · FR · Pidgin, Fe'efe'e & Fulfulde in beta" },
       { label: 'Deployment Freedom', value: 'Cloud · Local LAN PC · Android APK' },
     ],
     hudNodes: [
@@ -503,12 +503,12 @@ const EN: SiteCopy = {
         },
         {
           id: 'languages',
-          label: '5 Local Languages',
+          label: '2 Full Languages + 3 in Beta',
           headline: 'Speak the language of your shop floor — chosen per device.',
-          body: 'One store can run a francophone cashier at the till and an anglophone or Pidgin-speaking manager in the back office. Every receipt, alert, and Magida Brain briefing adapts automatically per device across five complete dictionaries.',
+          body: 'One store can run a francophone cashier at the till and an anglophone or Pidgin-speaking manager in the back office. Every receipt, alert, and Magida Brain briefing adapts automatically per device, fully in English or French, with Cameroonian Pidgin, Fe\'efe\'e and Fulfulde available in beta.',
           bullets: [
-            "Complete parity: English, Français, Cameroonian Pidgin, Fe'efe'e & Fulfulde",
-            'Compile-time TypeScript dictionary verification prevents missing labels',
+            "English and Français complete; Pidgin, Fe'efe'e & Fulfulde in beta and growing",
+            'Untranslated text falls back to English or French, never a blank label',
             'Shared receipts and Magida Brain insights render in the device language',
           ],
         },
@@ -806,7 +806,7 @@ const EN: SiteCopy = {
         desc: 'Run the 4-step Setup Wizard or sign in with Google to create your real store, Admin PIN, and cashier profiles.',
         bullets: [
           'Works on Cloud or Local LAN Counter PC',
-          'Includes 5 languages, Pro Formas & Offline Sync',
+          'English & French (+3 languages in beta), Pro Formas & Offline Sync',
           'Connect unlimited cashier phones via QR pairing',
         ],
         cta: 'Set Up My Store',
@@ -849,7 +849,7 @@ const EN: SiteCopy = {
       },
       {
         q: 'Which devices and languages does MAGIDA support?',
-        a: "MAGIDA runs on Android (installable signed APK + PWA), iOS, Windows, macOS, and Linux tablets or desktops. Each device independently selects English, French, Cameroonian Pidgin (Kamtok), Bamiléké Fe'efe'e, or Fulfulde.",
+        a: "MAGIDA runs on Android (installable signed APK + PWA), iOS, Windows, macOS, and Linux tablets or desktops. Each device independently selects English or French, or, in beta, Cameroonian Pidgin (Kamtok), Bamiléké Fe'efe'e or Fulfulde.",
       },
       {
         q: 'How do I protect my store data and prevent cashier misuse?',
@@ -935,7 +935,7 @@ const FR: SiteCopy = {
     telemetry: [
       { label: 'Architecture Agent IA', value: '70+ Outils SQL isolés par boutique' },
       { label: 'Continuité Hors-Ligne', value: 'Caisse IndexedDB & Sync Idempotente' },
-      { label: 'Langues Intégrées', value: "FR · EN · Pidgin · Fe'efe'e · Fulfulde" },
+      { label: 'Langues Intégrées', value: "FR · EN · Pidgin, Fe'efe'e et Fulfulde en bêta" },
       { label: 'Liberté de Déploiement', value: 'Cloud · PC Local LAN · APK Android' },
     ],
     hudNodes: [
@@ -1151,12 +1151,12 @@ const FR: SiteCopy = {
         },
         {
           id: 'languages',
-          label: '5 Langues Locales',
+          label: '2 Langues Complètes + 3 en Bêta',
           headline: 'Parlez la langue de votre équipe — choisie appareil par appareil.',
-          body: 'Une même boutique peut fonctionner avec un caissier francophone au comptoir et un gérant anglophone ou pidginophone au bureau. Reçus, alertes et briefings s’adaptent automatiquement dans cinq langues complètes.',
+          body: 'Une même boutique peut fonctionner avec un caissier francophone au comptoir et un gérant anglophone ou pidginophone au bureau. Reçus, alertes et briefings s’adaptent automatiquement, entièrement en français ou en anglais, avec le pidgin camerounais, le fe\'efe\'e et le fulfulde en bêta.',
           bullets: [
-            "Parité complète : Français, Anglais, Pidgin Camerounais, Fe'efe'e et Fulfulde",
-            'Vérification TypeScript à la compilation garantissant zéro texte manquant',
+            "Français et anglais complets ; pidgin, fe'efe'e et fulfulde en bêta, en cours de traduction",
+            'Le texte non traduit s’affiche en français ou en anglais, jamais vide',
             'Reçus partagés et alertes Magida Brain rendus dans la langue du poste',
           ],
         },
@@ -1454,7 +1454,7 @@ const FR: SiteCopy = {
         desc: 'Lancez l’assistant en 4 étapes ou connectez-vous avec Google pour créer votre boutique, PIN Admin et équipe.',
         bullets: [
           'Fonctionne en Cloud ou sur PC Comptoir LAN',
-          'Inclut 5 langues, Pro Formas et Sync Hors-Ligne',
+          'Français et anglais (+3 langues en bêta), Pro Formas et Sync Hors-Ligne',
           'Appairez vos téléphones caissiers par QR Code',
         ],
         cta: 'Créer ma Boutique',
@@ -1497,7 +1497,7 @@ const FR: SiteCopy = {
       },
       {
         q: 'Quels appareils et quelles langues sont pris en charge ?',
-        a: "MAGIDA fonctionne sur Android (APK signé + PWA), iOS, Windows, macOS et Linux. Chaque appareil choisit indépendamment entre Français, Anglais, Pidgin Camerounais (Kamtok), Bamiléké Fe'efe'e et Fulfulde.",
+        a: "MAGIDA fonctionne sur Android (APK signé + PWA), iOS, Windows, macOS et Linux. Chaque appareil choisit indépendamment le français ou l’anglais, ou, en bêta, le pidgin camerounais (Kamtok), le fe'efe'e bamiléké ou le fulfulde.",
       },
       {
         q: 'Comment protéger mes données et éviter les erreurs en caisse ?',

@@ -7,10 +7,22 @@
  * backups never reveal raw secrets.
  *
  * Key Derivation:
- *   - Uses `AI_CREDENTIALS_ENCRYPTION_KEY` or `CREDENTIALS_ENCRYPTION_KEY` when
- *     explicitly configured in the environment, falling back to `JWT_SECRET`.
+ *   - New secrets are encrypted with the first configured of
+ *     `CREDENTIALS_ENCRYPTION_KEY`, then `AI_CREDENTIALS_ENCRYPTION_KEY`, then
+ *     `JWT_SECRET` (AI keys check `AI_CREDENTIALS_ENCRYPTION_KEY` first, as they
+ *     always have). Payment keys used to skip `AI_CREDENTIALS_ENCRYPTION_KEY`
+ *     and fall straight through to `JWT_SECRET`, contrary to .env.example.
  *   - Derives purpose-isolated 256-bit keys via HKDF-SHA256 (`crypto.hkdfSync`)
  *     so different credential domains never share raw key material.
+ *
+ * Key Changes:
+ *   - Decryption tries every configured key, plus the old ones listed in
+ *     `CREDENTIALS_ENCRYPTION_KEY_PREVIOUS` (comma-separated). AES-GCM's tag
+ *     tells which key is right, so a wrong candidate can never yield garbage.
+ *   - Without this, changing `JWT_SECRET` (the usual response to a leak) made
+ *     every stored payment and AI key unreadable, and payments stopped
+ *     reconciling with no error anyone would see. lib/credentialRotation.js
+ *     re-encrypts rows still on an old key at startup.
  *
  * Envelope Format:
  *   `enc:v1:<iv_base64url>:<authTag_base64url>:<ciphertext_base64url>`
@@ -31,18 +43,44 @@ const { JWT_SECRET } = require('../middleware/auth');
 const ENVELOPE_PREFIX = 'enc:v1:';
 const KEY_SALT = Buffer.from('magida-at-rest-secret-encryption-v1', 'utf8');
 
-function getMasterSecret(purpose = 'ai_credentials') {
-  if (purpose === 'ai_credentials' && process.env.AI_CREDENTIALS_ENCRYPTION_KEY?.trim()) {
-    return process.env.AI_CREDENTIALS_ENCRYPTION_KEY.trim();
-  }
-  if (process.env.CREDENTIALS_ENCRYPTION_KEY?.trim()) {
-    return process.env.CREDENTIALS_ENCRYPTION_KEY.trim();
-  }
-  return process.env.JWT_SECRET?.trim() || JWT_SECRET;
+function envSecret(name) {
+  const v = process.env[name];
+  return typeof v === 'string' && v.trim() ? v.trim() : null;
 }
 
-function deriveKey(purpose = 'ai_credentials') {
-  const master = getMasterSecret(purpose);
+function getMasterSecret(purpose = 'ai_credentials') {
+  const dedicated =
+    purpose === 'ai_credentials'
+      ? envSecret('AI_CREDENTIALS_ENCRYPTION_KEY') || envSecret('CREDENTIALS_ENCRYPTION_KEY')
+      : envSecret('CREDENTIALS_ENCRYPTION_KEY') || envSecret('AI_CREDENTIALS_ENCRYPTION_KEY');
+  return dedicated || envSecret('JWT_SECRET') || JWT_SECRET;
+}
+
+/**
+ * Every master secret that may have encrypted a stored value, current first.
+ * Order matters only for speed; the GCM tag rejects every wrong key.
+ */
+function getMasterSecretCandidates(purpose = 'ai_credentials') {
+  const previous = String(process.env.CREDENTIALS_ENCRYPTION_KEY_PREVIOUS || '')
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+  const all = [
+    getMasterSecret(purpose),
+    envSecret('CREDENTIALS_ENCRYPTION_KEY'),
+    envSecret('AI_CREDENTIALS_ENCRYPTION_KEY'),
+    envSecret('JWT_SECRET') || JWT_SECRET,
+    ...previous,
+  ].filter(Boolean);
+  return [...new Set(all)];
+}
+
+/** True when stored secrets are only as safe, and only as stable, as JWT_SECRET. */
+function usesDedicatedEncryptionKey() {
+  return Boolean(envSecret('CREDENTIALS_ENCRYPTION_KEY') || envSecret('AI_CREDENTIALS_ENCRYPTION_KEY'));
+}
+
+function deriveKeyFromMaster(master, purpose) {
   return Buffer.from(
     crypto.hkdfSync(
       'sha256',
@@ -52,6 +90,10 @@ function deriveKey(purpose = 'ai_credentials') {
       32
     )
   );
+}
+
+function deriveKey(purpose = 'ai_credentials') {
+  return deriveKeyFromMaster(getMasterSecret(purpose), purpose);
 }
 
 function isEncryptedSecret(value) {
@@ -81,11 +123,21 @@ function encryptSecret(plaintext, { purpose = 'ai_credentials', aad = '' } = {})
  * is true (default) and the stored value does NOT have the `enc:v1:` prefix, returns
  * the raw string as-is without crashing existing installations.
  */
-function decryptSecret(stored, { purpose = 'ai_credentials', aad = '', allowLegacyPlaintext = true } = {}) {
+function decryptSecret(stored, opts = {}) {
+  const result = decryptSecretDetailed(stored, opts);
+  return result ? result.plaintext : null;
+}
+
+/**
+ * Like decryptSecret, but also says whether the value is on the current key
+ * (`current: false` means it should be re-encrypted). Plaintext legacy rows
+ * report `current: false` too.
+ */
+function decryptSecretDetailed(stored, { purpose = 'ai_credentials', aad = '', allowLegacyPlaintext = true } = {}) {
   if (typeof stored !== 'string' || !stored.trim()) return null;
   const trimmed = stored.trim();
   if (!isEncryptedSecret(trimmed)) {
-    return allowLegacyPlaintext ? trimmed : null;
+    return allowLegacyPlaintext ? { plaintext: trimmed, current: false, legacyPlaintext: true } : null;
   }
   const parts = trimmed.slice(ENVELOPE_PREFIX.length).split(':');
   if (parts.length !== 3) {
@@ -98,14 +150,26 @@ function decryptSecret(stored, { purpose = 'ai_credentials', aad = '', allowLega
   if (iv.length !== 12 || tag.length !== 16) {
     throw new Error('Stored credential envelope has invalid parameters');
   }
-  const key = deriveKey(purpose);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  if (aad) {
-    decipher.setAAD(Buffer.from(String(aad), 'utf8'));
+  const candidates = getMasterSecretCandidates(purpose);
+  for (let i = 0; i < candidates.length; i++) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', deriveKeyFromMaster(candidates[i], purpose), iv);
+      if (aad) {
+        decipher.setAAD(Buffer.from(String(aad), 'utf8'));
+      }
+      decipher.setAuthTag(tag);
+      const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      return { plaintext: decrypted.toString('utf8'), current: i === 0, legacyPlaintext: false };
+    } catch {
+      // Wrong key (or tampered value): try the next candidate.
+    }
   }
-  decipher.setAuthTag(tag);
-  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  return decrypted.toString('utf8');
+  const err = new Error(
+    'Stored credential could not be decrypted with any configured key. If CREDENTIALS_ENCRYPTION_KEY, ' +
+      'AI_CREDENTIALS_ENCRYPTION_KEY or JWT_SECRET changed, put the old value in CREDENTIALS_ENCRYPTION_KEY_PREVIOUS.'
+  );
+  err.code = 'CREDENTIAL_UNDECRYPTABLE';
+  throw err;
 }
 
 /**
@@ -145,6 +209,8 @@ module.exports = {
   isEncryptedSecret,
   encryptSecret,
   decryptSecret,
+  decryptSecretDetailed,
+  usesDedicatedEncryptionKey,
   maskSecret,
   fingerprintSecret,
   redactSecretsFromText,

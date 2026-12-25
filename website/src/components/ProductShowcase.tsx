@@ -649,7 +649,7 @@ export function ProductShowcase() {
         </div>
 
         {/* =====================================================================
-            MODULE D — UNIFIED SUITE (PURCHASING, DUES, MULTI-STORE, 5 LANGUAGES)
+            MODULE D — UNIFIED SUITE (PURCHASING, DUES, MULTI-STORE, LANGUAGES)
            ===================================================================== */}
         <div className="space-y-8">
           <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-5">

@@ -11,6 +11,22 @@ All notable changes to the MAGIDA Supermarket Management System and Point of Sal
 > version (`npm run apk` in `frontend/`, then `npm run release`). Until that APK is
 > published, installed phones keep running 1.6.0 and sync every 30 seconds.
 
+### Payment safety and full CI coverage
+
+#### Fixed
+- **Stored payment keys no longer depend on `JWT_SECRET`.** `.env.example` said `AI_CREDENTIALS_ENCRYPTION_KEY` protected payment keys, but the Mercy Pay API key and webhook secret were always encrypted with a key derived from `JWT_SECRET`. Changing `JWT_SECRET` (the usual response to a leak) made them unreadable: payments stopped working and webhooks stopped settling dues, with no error anyone would see. Now `CREDENTIALS_ENCRYPTION_KEY` (or `AI_CREDENTIALS_ENCRYPTION_KEY`) protects every stored secret, decryption tries every configured key plus the old ones in `CREDENTIALS_ENCRYPTION_KEY_PREVIOUS`, and on startup the hub re-encrypts anything still on an old key (`backend/lib/credentialRotation.js`). Secrets saved before this release keep working with no action.
+- **A key that cannot be decrypted is now reported**, in the log at startup (table, column and store, never the value), on every payment call, and as `key_undecryptable` in `GET /api/payments/status`. Webhooks for that store answer 503 so the gateway retries once the key is fixed, instead of 401, which tells it to give up.
+- **A Mercy Pay payment only marks a sale "payment verified" when it covers the sale's total.** A 100 XAF charge linked to a 50,000 XAF sale used to mark the whole sale as paid by Mobile Money. The till never linked charges to sales, so this was only reachable through the API.
+
+#### Added
+- **Simulated Mercy Pay gateway** (`backend/test-support/mercyPaySimulator.mjs`): without a sandbox key, `test-mercy-pay.mjs` now runs 22 checks against PostgreSQL instead of 2. They cover charges, declines, polling and webhooks settling a due exactly once, sale verification, refunds, payouts, gateway errors and outages, idempotent retries, per-store keys and encryption key changes. It proves the hub's side only; run it once with `MERCY_PAY_API_KEY` set to a real sandbox key before shops take money.
+- `backend/test-credential-encryption.mjs` (12 checks).
+- **CI now runs every suite.** Added: `test-deep-forensic-hardening-v2`, `test-fleet-battle-suite`, `test-zero-friction`, `test-frontend-forensic-regressions`, `test-offline-mode-comprehensive`, Mercy Pay with PostgreSQL, credential encryption, and a real hub on a fresh database driven by `test-sync.mjs` and `test-live-sync.mjs`. The marketing website is now installed, audited and built in CI.
+
+#### Changed
+- `test-deep-forensic-hardening-v2.mjs` brought up to date with the new proforma rules (sellers cannot extend expired quotes; marking a quote converted needs the synced sale). It had been failing 2 checks unnoticed because CI did not run it.
+- **Website:** no longer claims "complete parity" in five languages. It says English and French are complete and Pidgin, Fe'efe'e and Fulfulde are in beta, matching the app.
+
 ### Automatic backups, browser tests and release clean-up
 
 #### Added

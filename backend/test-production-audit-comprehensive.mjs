@@ -114,16 +114,18 @@ await test('AES-256-GCM round-trip, purpose isolation, and AAD tenant binding', 
   const dec = cryptoSecrets.decryptSecret(enc, { purpose: 'ai_credentials', aad: 'store:1:user:10:provider:openai' });
   assert.strictEqual(dec, secret);
 
-  // Wrong AAD (another user or store) must fail authentication
+  // Wrong AAD (another user or store) must fail authentication. Decryption tries
+  // every configured key, so the error is the key ring's (CREDENTIAL_UNDECRYPTABLE)
+  // once all of them fail.
   assert.throws(
     () => cryptoSecrets.decryptSecret(enc, { purpose: 'ai_credentials', aad: 'store:1:user:11:provider:openai' }),
-    /Unable to authenticate|Unsupported state/i
+    /could not be decrypted with any configured key|Unable to authenticate|Unsupported state/i
   );
 
   // Wrong purpose must fail authentication
   assert.throws(
     () => cryptoSecrets.decryptSecret(enc, { purpose: 'payment_secrets', aad: 'store:1:user:10:provider:openai' }),
-    /Unable to authenticate|Unsupported state/i
+    /could not be decrypted with any configured key|Unable to authenticate|Unsupported state/i
   );
 
   // Legacy plaintext compatibility

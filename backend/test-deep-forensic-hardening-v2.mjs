@@ -558,14 +558,20 @@ try {
     const expiredAttempt = await request('POST', `/api/proformas/${proId}/convert`, { payment_method: 'cash' }, bearer(seller1Token));
     assert.strictEqual(expiredAttempt.status, 400, 'Seller must not convert expired quote');
 
-    // Update expiry to future, still 25% discount -> Seller1 blocked by 10% max_discount_percent
-    await request('PUT', `/api/proformas/${proId}`, {
+    // A seller cannot extend their own expired quote; only a manager can.
+    const extendBody = {
       valid_until: '2030-01-01T00:00:00.000Z',
       discount: 500,
       customer_name: 'Quote Buyer',
       customer_phone: '+237699333444',
       items: [{ product_id: prodA.id, product_name: prodA.name, quantity: 2, unit_price: 1000 }],
-    }, bearer(seller1Token));
+    };
+    const sellerExtend = await request('PUT', `/api/proformas/${proId}`, extendBody, bearer(seller1Token));
+    assert.strictEqual(sellerExtend.status, 403, 'Seller must not extend an expired proforma');
+    const mgrExtend = await request('PUT', `/api/proformas/${proId}`, extendBody, bearer(mgrToken));
+    assert.strictEqual(mgrExtend.status, 200, `Manager extend failed: ${mgrExtend.raw}`);
+
+    // Now in date, but still 25% discount -> Seller1 blocked by 10% max_discount_percent
     const overDisc = await request('POST', `/api/proformas/${proId}/convert`, { payment_method: 'cash' }, bearer(seller1Token));
     assert.strictEqual(overDisc.status, 403, 'Seller must not convert proforma exceeding max_discount_percent');
 
@@ -585,9 +591,18 @@ try {
       local_id: crypto.randomUUID(),
       items: [{ product_id: prodA.id, product_name: prodA.name, quantity: 1, unit_price: 1000 }],
     }, bearer(seller1Token));
-    const markRes = await request('POST', `/api/proformas/${pro2.body.id}/mark-converted`, {}, bearer(seller1Token));
-    assert.strictEqual(markRes.status, 200);
+    // A seller must point at the synced sale; a bare "mark it converted" is refused.
+    const bareMark = await request('POST', `/api/proformas/${pro2.body.id}/mark-converted`, {}, bearer(seller1Token));
+    assert.strictEqual(bareMark.status, 400, 'Seller must not mark a proforma converted without a synced sale');
+    const offlineSaleLocalId = crypto.randomUUID();
+    const offlineSale = await pool.query(
+      `INSERT INTO sales (local_id, store_id, seller_id, total, payment_method) VALUES ($1, $2, $3, 1000, 'cash') RETURNING id`,
+      [offlineSaleLocalId, ownerUser.store_id, seller1User.id]
+    );
+    const markRes = await request('POST', `/api/proformas/${pro2.body.id}/mark-converted`, { sale_local_id: offlineSaleLocalId }, bearer(seller1Token));
+    assert.strictEqual(markRes.status, 200, markRes.raw);
     assert.strictEqual(markRes.body.proforma?.status, 'converted');
+    assert.strictEqual(Number(markRes.body.proforma?.converted_sale_id), offlineSale.rows[0].id);
   });
 
   await test('Idempotency & invariants: Expenses, Dues, Purchasing & Customers', async () => {

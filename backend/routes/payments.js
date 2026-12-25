@@ -97,14 +97,17 @@ async function resolveStoreMercyConfig(storeId) {
     row = r.rows[0] || {};
   }
   let storeKey = null;
+  let keyUndecryptable = false;
   if (typeof row.mercy_pay_api_key === 'string' && row.mercy_pay_api_key.trim()) {
     try {
       storeKey = decryptSecret(row.mercy_pay_api_key, {
         purpose: 'payment_credentials',
         aad: `store:${storeId}:mercy_api_key`,
       });
-    } catch {
+    } catch (err) {
       storeKey = null;
+      keyUndecryptable = true;
+      console.error(`[payments] Store ${storeId}: stored Mercy Pay API key cannot be decrypted. ${err.message}`);
     }
   }
   const envKey = typeof process.env.MERCY_PAY_API_KEY === 'string' && process.env.MERCY_PAY_API_KEY.trim() ? process.env.MERCY_PAY_API_KEY.trim() : null;
@@ -129,8 +132,10 @@ async function resolveStoreMercyConfig(storeId) {
         purpose: 'payment_credentials',
         aad: `store:${storeId}:mercy_webhook_secret`,
       });
-    } catch {
+    } catch (err) {
       storeSecret = null;
+      keyUndecryptable = true;
+      console.error(`[payments] Store ${storeId}: stored Mercy Pay webhook secret cannot be decrypted. ${err.message}`);
     }
   }
   const envSecret =
@@ -150,6 +155,9 @@ async function resolveStoreMercyConfig(storeId) {
     maskedKey: mercy.maskApiKey(apiKey),
     webhookSecret,
     webhookSecretConfigured: Boolean(webhookSecret),
+    // A key was saved but no configured encryption key opens it: the admin must
+    // restore the old key (CREDENTIALS_ENCRYPTION_KEY_PREVIOUS) or re-enter it.
+    keyUndecryptable,
     enabled,
     configured: Boolean(apiKey),
     active: Boolean(apiKey && enabled),
@@ -240,14 +248,35 @@ async function reconcileSucceededPayment({ storeId, txRow, paymentId, amount, pa
   }
 
   if (txRow?.sale_id) {
+    // A sale is verified only when what the gateway confirmed covers its total.
+    // Otherwise a 100 XAF charge linked to a 50,000 XAF sale would mark the whole
+    // sale as paid by Mobile Money in the owner's reports.
     const targetDb = client || pool;
-    await targetDb.query(
-      `UPDATE sales
-       SET payment_verified = true, payment_reference = COALESCE(NULLIF(payment_reference, ''), $1)
-       WHERE id = $2 AND store_id = $3`,
-      [refCode, txRow.sale_id, storeId]
-    );
-    settled.sale_verified = true;
+    const saleRes = await targetDb.query('SELECT total FROM sales WHERE id = $1 AND store_id = $2', [
+      txRow.sale_id,
+      storeId,
+    ]);
+    const sale = saleRes.rows[0];
+    if (sale) {
+      const others = await targetDb.query(
+        `SELECT COALESCE(SUM(amount), 0) AS paid FROM payment_transactions
+         WHERE store_id = $1 AND sale_id = $2 AND status = 'succeeded' AND id <> $3`,
+        [storeId, txRow.sale_id, txRow.id || 0]
+      );
+      const confirmed = clampMoney(Number(others.rows[0]?.paid || 0) + clampMoney(amount, 0), 0);
+      const total = clampMoney(sale.total, 0);
+      if (confirmed + 0.5 >= total) {
+        await targetDb.query(
+          `UPDATE sales
+           SET payment_verified = true, payment_reference = COALESCE(NULLIF(payment_reference, ''), $1)
+           WHERE id = $2 AND store_id = $3`,
+          [refCode, txRow.sale_id, storeId]
+        );
+        settled.sale_verified = true;
+      } else {
+        settled.sale_amount_short = clampMoney(total - confirmed, 0);
+      }
+    }
   }
 
   return settled;
@@ -280,6 +309,7 @@ router.get('/status', requireAuth, async (req, res) => {
     configured: cfg.configured,
     enabled: cfg.enabled,
     active: cfg.active,
+    key_undecryptable: cfg.keyUndecryptable,
     mode: cfg.mode,
     currency: cfg.currency,
     overall_status: overall,
@@ -1104,20 +1134,33 @@ async function handleMercyWebhook(req, res) {
   let secret = cleanStr(process.env.MERCY_PAY_WEBHOOK_SECRET, 255);
   let usedStoreSecret = false;
   if (targetStoreId) {
+    let rawStored = null;
     try {
       const r = await pool.query('SELECT mercy_pay_webhook_secret FROM stores WHERE id = $1', [targetStoreId]);
-      const rawStored = r.rows[0]?.mercy_pay_webhook_secret;
-      if (typeof rawStored === 'string' && rawStored.trim()) {
-        const decrypted = decryptSecret(rawStored, {
+      rawStored = r.rows[0]?.mercy_pay_webhook_secret;
+    } catch (err) {
+      if (err?.code !== '42703') throw err;
+    }
+    if (typeof rawStored === 'string' && rawStored.trim()) {
+      let decrypted = null;
+      try {
+        decrypted = decryptSecret(rawStored, {
           purpose: 'payment_credentials',
           aad: `store:${targetStoreId}:mercy_webhook_secret`,
         });
-        if (decrypted) {
-          secret = decrypted;
-          usedStoreSecret = true;
-        }
+      } catch (err) {
+        // The store has its own secret but we cannot read it. Checking the
+        // signature against the platform secret instead would only answer 401,
+        // which tells the gateway to give up; 503 makes it retry once the key
+        // problem is fixed, so no settled payment is lost.
+        console.error(`[payments] Store ${targetStoreId}: webhook secret cannot be decrypted. ${err.message}`);
+        return res.status(503).json({ error: 'Webhook secret for this store cannot be read. Retry later.' });
       }
-    } catch {}
+      if (decrypted) {
+        secret = decrypted;
+        usedStoreSecret = true;
+      }
+    }
   }
 
   if (!secret) {
