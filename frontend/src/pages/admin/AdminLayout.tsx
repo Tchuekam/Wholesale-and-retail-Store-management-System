@@ -14,7 +14,7 @@ import { LanguageToggle } from '../../components/LanguageCard';
 import { useT, type TranslationKey } from '../../lib/i18n';
 import { roleLabelKey } from '../../lib/people';
 import { capitalizeFirst } from '../../lib/format';
-import { APP_VERSION, COMMIT_HASH, forceCheckForUpdate, openDownload, type UpdateInfo } from '../../lib/appUpdate';
+import { APP_VERSION, COMMIT_HASH, shortCommit, forceCheckForUpdate, applyUpdate, type UpdateInfo } from '../../lib/appUpdate';
 
 interface NavItem {
   to: string;
@@ -69,19 +69,35 @@ export default function AdminLayout() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkMessage, setCheckMessage] = useState<string | null>(null);
+  const displayCommit = shortCommit(COMMIT_HASH);
+
+  useEffect(() => {
+    const syncSwReady = () => {
+      forceCheckForUpdate()
+        .then((found) => {
+          if (found) setUpdateInfo(found);
+        })
+        .catch(() => {});
+    };
+    if ((window as any).__magidaSwUpdateReady) syncSwReady();
+    window.addEventListener('magida:sw-update-ready', syncSwReady);
+    return () => window.removeEventListener('magida:sw-update-ready', syncSwReady);
+  }, []);
 
   async function handleCheckUpdate() {
-    if (checkingUpdate) return;
+    if (checkingUpdate || applyingUpdate) return;
     setCheckingUpdate(true);
     setCheckMessage(null);
     try {
       const found = await forceCheckForUpdate();
       if (found) {
         setUpdateInfo(found);
-        setCheckMessage(t('update.available', { version: found.version }));
+        setCheckMessage(null);
       } else {
+        setUpdateInfo(null);
         setCheckMessage(t('update.upToDate'));
         setTimeout(() => setCheckMessage(null), 3500);
       }
@@ -90,6 +106,16 @@ export default function AdminLayout() {
       setTimeout(() => setCheckMessage(null), 3500);
     } finally {
       setCheckingUpdate(false);
+    }
+  }
+
+  async function handleApplyUpdate() {
+    if (applyingUpdate) return;
+    setApplyingUpdate(true);
+    try {
+      await applyUpdate(updateInfo);
+    } finally {
+      setApplyingUpdate(false);
     }
   }
 
@@ -239,30 +265,41 @@ export default function AdminLayout() {
           </div>
 
           {/* System Version & Update Action */}
-          <div className="pt-2 border-t border-stone-200/40 dark:border-stone-800/40 flex items-center justify-between text-[10px] text-stone-400 dark:text-stone-500 font-mono">
-            <div className="flex items-center gap-1 truncate" title={`Commit: ${COMMIT_HASH}`}>
-              <span className="font-bold text-stone-700 dark:text-stone-300">v{APP_VERSION}</span>
-              <span className="text-[9px] opacity-60 truncate">#{COMMIT_HASH}</span>
+          <div className="pt-2 border-t border-stone-200/40 dark:border-stone-800/40 space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-[10px] text-stone-400 dark:text-stone-500 font-mono">
+              <div className="flex items-center gap-1 shrink-0" title={`v${APP_VERSION} (#${COMMIT_HASH})`}>
+                <span className="font-bold text-stone-700 dark:text-stone-300">v{APP_VERSION}</span>
+                <span className="text-[9px] opacity-70">#{displayCommit}</span>
+              </div>
+              <button
+                onClick={handleCheckUpdate}
+                disabled={checkingUpdate || applyingUpdate}
+                title={t('update.check')}
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-stone-200/60 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 transition shrink-0"
+              >
+                <RefreshCw size={10} className={checkingUpdate ? 'animate-spin' : ''} />
+                <span className="text-[9px]">{checkingUpdate ? t('update.checking') : t('update.label')}</span>
+              </button>
             </div>
-            <button
-              onClick={handleCheckUpdate}
-              disabled={checkingUpdate}
-              title={t('update.check')}
-              className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-stone-200/60 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 transition"
-            >
-              <RefreshCw size={10} className={checkingUpdate ? 'animate-spin' : ''} />
-              <span className="text-[9px]">{checkMessage || (checkingUpdate ? t('update.checking') : t('update.label'))}</span>
-            </button>
+            {checkMessage && !updateInfo && (
+              <div className="text-[10px] text-stone-500 dark:text-stone-400 text-right truncate">
+                {checkMessage}
+              </div>
+            )}
           </div>
 
           {updateInfo && (
-            <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-1">
-              <span className="truncate font-semibold">{t('update.ready', { version: updateInfo.version })}</span>
+            <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-1.5">
+              <span className="truncate font-semibold" title={updateInfo.commit ? `v${updateInfo.version} #${updateInfo.commit}` : `v${updateInfo.version}`}>
+                {t('update.ready', { version: updateInfo.commit ? `${updateInfo.version} #${updateInfo.commit}` : updateInfo.version })}
+              </span>
               <button
-                onClick={() => openDownload(updateInfo.url)}
-                className="px-2 py-0.5 rounded-full bg-emerald-600 text-white font-bold text-[10px] shrink-0 hover:bg-emerald-700"
+                onClick={handleApplyUpdate}
+                disabled={applyingUpdate}
+                className="px-2.5 py-1 rounded-full bg-emerald-600 text-white font-bold text-[10px] shrink-0 hover:bg-emerald-700 disabled:opacity-60 inline-flex items-center gap-1"
               >
-                {t('update.download')}
+                {applyingUpdate && <RefreshCw size={10} className="animate-spin" />}
+                {applyingUpdate ? t('update.updating') : t('update.download')}
               </button>
             </div>
           )}
@@ -382,6 +419,37 @@ export default function AdminLayout() {
                   <ShoppingBag size={12} /> {t('nav.till')}
                 </button>
               </div>
+
+              <div className="pt-2 border-t border-stone-200/40 dark:border-stone-800/40 flex items-center justify-between gap-2 text-[10px] text-stone-400 dark:text-stone-500 font-mono">
+                <div className="flex items-center gap-1 shrink-0">
+                  <span className="font-bold text-stone-700 dark:text-stone-300">v{APP_VERSION}</span>
+                  <span className="text-[9px] opacity-70">#{displayCommit}</span>
+                </div>
+                <button
+                  onClick={handleCheckUpdate}
+                  disabled={checkingUpdate || applyingUpdate}
+                  className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-stone-200/60 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 transition shrink-0"
+                >
+                  <RefreshCw size={10} className={checkingUpdate ? 'animate-spin' : ''} />
+                  <span className="text-[9px]">{checkingUpdate ? t('update.checking') : t('update.label')}</span>
+                </button>
+              </div>
+
+              {updateInfo && (
+                <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-1.5">
+                  <span className="truncate font-semibold">
+                    {t('update.ready', { version: updateInfo.commit ? `${updateInfo.version} #${updateInfo.commit}` : updateInfo.version })}
+                  </span>
+                  <button
+                    onClick={handleApplyUpdate}
+                    disabled={applyingUpdate}
+                    className="px-2.5 py-1 rounded-full bg-emerald-600 text-white font-bold text-[10px] shrink-0 hover:bg-emerald-700 disabled:opacity-60 inline-flex items-center gap-1"
+                  >
+                    {applyingUpdate && <RefreshCw size={10} className="animate-spin" />}
+                    {applyingUpdate ? t('update.updating') : t('update.download')}
+                  </button>
+                </div>
+              )}
             </div>
           </aside>
         </div>

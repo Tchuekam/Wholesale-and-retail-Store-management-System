@@ -183,7 +183,9 @@ export const fr: Record<keyof typeof en, string> = {
   // --- Sync ---
   'update.available': 'MAGIDA {version} est disponible',
   'update.hint': "Téléchargez, puis ouvrez le fichier pour l'installer",
+  'update.webHint': 'Rechargez maintenant pour passer à la dernière version',
   'update.download': 'Mettre à jour',
+  'update.updating': 'Mise à jour…',
   'update.dismiss': 'Plus tard',
   'update.check': 'Rechercher des mises à jour',
   'update.checking': 'Vérification…',

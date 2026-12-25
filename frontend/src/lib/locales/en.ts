@@ -193,7 +193,9 @@ export const en = {
   // --- App updates (Android only; the web app updates itself) ---
   'update.available': 'MAGIDA {version} is available',
   'update.hint': 'Download, then open the file to install',
+  'update.webHint': 'Reload now to switch to the latest version',
   'update.download': 'Update',
+  'update.updating': 'Updating…',
   'update.dismiss': 'Not now',
   'update.check': 'Check for updates',
   'update.checking': 'Checking…',

@@ -9,11 +9,16 @@ import { execSync } from 'node:child_process';
 // the running app compares this against the manifest on tchuekam.com.
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
-let commitSha = 'prod';
-try {
-  commitSha = execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
-} catch {
-  commitSha = process.env.GIT_COMMIT || 'latest';
+const envCommit = (process.env.RAILWAY_GIT_COMMIT_SHA || process.env.GIT_COMMIT || '').trim();
+let commitSha = '';
+if (envCommit && envCommit !== 'unknown' && envCommit !== 'latest') {
+  commitSha = envCommit.slice(0, 7);
+} else {
+  try {
+    commitSha = execSync('git rev-parse --short=7 HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim().slice(0, 7);
+  } catch {
+    commitSha = 'prod';
+  }
 }
 const buildTime = new Date().toISOString();
 

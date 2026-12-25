@@ -4,7 +4,9 @@ FROM node:22-alpine AS frontend-builder
 WORKDIR /app/frontend
 
 ARG GIT_COMMIT=unknown
+ARG RAILWAY_GIT_COMMIT_SHA=
 ENV GIT_COMMIT=$GIT_COMMIT
+ENV RAILWAY_GIT_COMMIT_SHA=$RAILWAY_GIT_COMMIT_SHA
 
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
@@ -27,7 +29,9 @@ FROM node:22-alpine AS runtime
 WORKDIR /app/backend
 
 ARG GIT_COMMIT=unknown
+ARG RAILWAY_GIT_COMMIT_SHA=
 ENV GIT_COMMIT=$GIT_COMMIT
+ENV RAILWAY_GIT_COMMIT_SHA=$RAILWAY_GIT_COMMIT_SHA
 ENV NODE_ENV=production
 ENV SERVE_STATIC=true
 ENV SERVE_COMMAND_CENTER=true
