@@ -71,6 +71,82 @@ async function listConversations({ storeId, userId, limit = 40, offset = 0 }) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// In-progress assistant turns
+// ---------------------------------------------------------------------------
+// Each turn first saves an empty assistant row with status 'streaming' and
+// fills it in when the turn ends. If the process dies (crash, deploy, power
+// cut) the row would say 'streaming' forever and the app would show
+// "Thinking..." on every reload. This process tracks the rows it is still
+// answering; any other 'streaming' row older than STALE_TURN_MS can no longer
+// finish and is closed as interrupted. The age check leaves room for another
+// instance that is still answering it during a rolling deploy.
+const activeAssistantMessages = new Set();
+const STALE_TURN_MS = 3 * 60 * 1000;
+const INTERRUPTED_CODE = 'interrupted';
+const INTERRUPTED_MESSAGE = 'This answer was interrupted before it finished (the server restarted or lost the connection). Please send the message again.';
+
+function markTurnActive(messageId) {
+  if (messageId) activeAssistantMessages.add(String(messageId));
+}
+
+function markTurnFinished(messageId) {
+  if (messageId) activeAssistantMessages.delete(String(messageId));
+}
+
+function isTurnActive(messageId) {
+  return activeAssistantMessages.has(String(messageId));
+}
+
+/** Closes streaming rows that can no longer finish. Returns how many were closed. */
+async function closeInterruptedTurns({ storeId = null, conversationId = null } = {}) {
+  try {
+    const params = [INTERRUPTED_CODE, INTERRUPTED_MESSAGE, Math.round(STALE_TURN_MS / 1000)];
+    let where = `status = 'streaming' AND updated_at < now() - make_interval(secs => $3)`;
+    if (storeId) {
+      params.push(storeId);
+      where += ` AND store_id = $${params.length}`;
+    }
+    if (conversationId) {
+      params.push(conversationId);
+      where += ` AND conversation_id = $${params.length}`;
+    }
+    const active = Array.from(activeAssistantMessages).map(Number).filter(Number.isFinite);
+    if (active.length > 0) {
+      params.push(active);
+      where += ` AND NOT (id = ANY($${params.length}::bigint[]))`;
+    }
+    const { rowCount } = await pool.query(
+      `UPDATE agent_messages
+       SET status = 'error', error_code = $1, error_message = $2, updated_at = now()
+       WHERE ${where}`,
+      params
+    );
+    return rowCount || 0;
+  } catch (err) {
+    if (err?.code === '42P01') return 0;
+    console.warn('[agent] could not close interrupted turns:', err?.message || err);
+    return 0;
+  }
+}
+
+/** The assistant row saved for one client turn, if any. */
+async function findTurnAssistantMessage({ storeId, conversationId, clientTurnId }) {
+  if (!clientTurnId) return null;
+  try {
+    const { rows } = await pool.query(
+      `SELECT * FROM agent_messages
+       WHERE conversation_id = $1 AND store_id = $2 AND client_turn_id = $3 AND role = 'assistant'
+       LIMIT 1`,
+      [conversationId, storeId, String(clientTurnId).trim().slice(0, 80)]
+    );
+    return rows[0] || null;
+  } catch (err) {
+    if (err?.code === '42P01') return null;
+    throw err;
+  }
+}
+
 async function getConversation({ storeId, userId, conversationId, messageLimit = 120 }) {
   const id = sanitizeConversationId(conversationId);
   if (!id) return null;
@@ -85,6 +161,7 @@ async function getConversation({ storeId, userId, conversationId, messageLimit =
     const conv = convRes.rows[0];
     if (!conv) return null;
 
+    await closeInterruptedTurns({ storeId, conversationId: id });
     const msgRes = await pool.query(
       `SELECT id, role, content, status, client_turn_id, provider, model, credential_source,
               tool_calls, artifacts, usage, error_code, error_message, created_at, updated_at
@@ -109,7 +186,9 @@ async function getConversation({ storeId, userId, conversationId, messageLimit =
         created_at: conv.created_at,
         updated_at: conv.updated_at,
       },
-      messages: msgRes.rows,
+      // in_progress tells the app a 'streaming' row is still being answered, so it
+      // can keep checking instead of showing "Thinking..." for ever.
+      messages: msgRes.rows.map((m) => (m.status === 'streaming' ? { ...m, in_progress: true } : m)),
     };
   } catch (err) {
     if (err?.code === '42P01') return null;
@@ -320,6 +399,17 @@ async function appendMessage({
     return { row: rows[0], deduplicated: false };
   } catch (err) {
     if (err?.code === '42P01') return { row: null, deduplicated: false };
+    // Two requests for the same turn raced past the check above: the unique
+    // index kept one row, so return that one as the duplicate it is.
+    if (err?.code === '23505' && cleanTurnId) {
+      const existing = await pool.query(
+        `SELECT * FROM agent_messages
+         WHERE conversation_id = $1 AND store_id = $2 AND client_turn_id = $3 AND role = $4
+         LIMIT 1`,
+        [conversationId, storeId, cleanTurnId, safeRole]
+      );
+      if (existing.rows[0]) return { row: existing.rows[0], deduplicated: true };
+    }
     throw err;
   }
 }
@@ -400,8 +490,11 @@ function assembleContextHistory({
   for (const m of messages) {
     if (!m || typeof m !== 'object') continue;
     const role = m.role === 'assistant' || m.role === 'model' ? 'assistant' : 'user';
-    // Skip empty/in-progress streaming placeholders or failed error banners
+    // Skip in-progress placeholders, and assistant turns that failed or were
+    // stopped: their text is an error banner or a cut-off answer, and feeding it
+    // back would have the model repeat or build on it as if it were true.
     if (m.status === 'streaming') continue;
+    if (role === 'assistant' && (m.status === 'error' || m.status === 'cancelled')) continue;
     let text = String(m.content || m.text || '').trim();
     if (!text) continue;
 
@@ -461,6 +554,13 @@ function assembleContextHistory({
 }
 
 module.exports = {
+  markTurnActive,
+  markTurnFinished,
+  isTurnActive,
+  closeInterruptedTurns,
+  findTurnAssistantMessage,
+  INTERRUPTED_CODE,
+  INTERRUPTED_MESSAGE,
   sanitizeConversationId,
   generateConversationId,
   deriveTitle,

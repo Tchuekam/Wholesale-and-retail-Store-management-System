@@ -107,6 +107,22 @@ function refreshToken(): Promise<boolean> {
   return inFlightRefresh;
 }
 
+/**
+ * For the few requests made with fetch directly (the AI agent's answer
+ * stream), which skip request() and so its session handling. Call it after a
+ * 401 with the Authorization header that was sent. Resolves true when a usable
+ * token is now stored and the request can be sent once more; otherwise ends
+ * the session the way every other screen does, and resolves false.
+ */
+export async function recoverFromUnauthorized(sentAuthorization?: string | null): Promise<boolean> {
+  const sent = String(sentAuthorization || '').replace(/^Bearer\s+/i, '') || null;
+  const current = getToken();
+  if (current && current !== sent) return true;
+  if (await refreshToken()) return true;
+  authErrorHandler?.();
+  return false;
+}
+
 interface RequestOptions extends RequestInit {
   timeout?: number;
   /** Set on the retry, and on the token endpoints themselves, to stop recursion. */

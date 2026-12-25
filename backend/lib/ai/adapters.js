@@ -36,6 +36,112 @@ function composeSignal(timeoutMs, externalSignal) {
   return ctrl.signal;
 }
 
+/**
+ * The error to raise when a provider call fails. If the caller's own signal was
+ * aborted (the user pressed Stop, closed the tab, or the request was dropped),
+ * the failure is a cancellation whatever text the abort reason carries, so it is
+ * never mistaken for an outage and never cools down a shared key.
+ */
+function toProviderError(err, { provider, model, source, signal }) {
+  if (signal?.aborted) {
+    return new AIProviderError({
+      code: ERROR_CODES.CANCELLED,
+      provider,
+      model,
+      status: 499,
+      message: 'Request cancelled by user',
+      source,
+    });
+  }
+  return normalizeProviderError(err, { provider, model, source });
+}
+
+/**
+ * How long a stream may go without sending a byte before it counts as stalled.
+ * AI_STREAM_IDLE_TIMEOUT_MS overrides the 30 s default (minimum 2 s).
+ */
+function streamIdleTimeoutMs() {
+  const n = Number.parseInt(String(process.env.AI_STREAM_IDLE_TIMEOUT_MS || ''), 10);
+  return Number.isFinite(n) && n >= 2000 ? n : 30_000;
+}
+
+function interruptedError({ provider, model, source }, detail) {
+  return new AIProviderError({
+    code: ERROR_CODES.STREAM_INTERRUPTED,
+    provider,
+    model,
+    status: 502,
+    message: `Stream ended before the provider finished: ${detail}`,
+    retryable: true,
+    source,
+  });
+}
+
+function emptyResponseError({ provider, model, source }, finishReason) {
+  return new AIProviderError({
+    code: ERROR_CODES.EMPTY_RESPONSE,
+    provider,
+    model,
+    status: 502,
+    message: `Provider returned no text (finish reason: ${finishReason || 'unknown'})`,
+    retryable: true,
+    source,
+  });
+}
+
+function blockedError({ provider, model, source }, reason) {
+  return new AIProviderError({
+    code: ERROR_CODES.CONTENT_BLOCKED,
+    provider,
+    model,
+    status: 400,
+    message: `Provider safety filter blocked the response (${reason})`,
+    retryable: false,
+    source,
+  });
+}
+
+/** A mid-stream `error` event, mapped through the same classifier as an HTTP error. */
+function streamEventError({ provider, model, source }, { status, message }) {
+  return normalizeProviderError(null, {
+    provider,
+    model,
+    status: status || 502,
+    rawMessage: message || 'Provider reported an error mid-stream',
+    source,
+  });
+}
+
+// Finish reasons meaning "the provider refused", per provider.
+const BLOCKED_FINISH = new Set(['safety', 'recitation', 'blocklist', 'prohibited_content', 'spii', 'content_filter', 'refusal']);
+
+/** Normalizes every provider's "ran out of output tokens" reason to 'length'. */
+function normalizeFinishReason(raw) {
+  const r = String(raw || '').toLowerCase();
+  if (r === 'max_tokens' || r === 'length') return 'length';
+  if (r === 'end_turn' || r === 'stop_sequence' || r === 'stop') return 'stop';
+  return r || null;
+}
+
+/**
+ * Checks a finished completion and returns { text, finishReason, truncated }.
+ * Empty text and safety refusals become errors so the pool tries the next
+ * candidate instead of handing the agent nothing as if it were an answer.
+ */
+function settleCompletion(meta, rawText, rawFinish, { allowEmpty = false } = {}) {
+  const text = String(rawText || '').trim();
+  const finishReason = normalizeFinishReason(rawFinish) || 'stop';
+  if (!text && BLOCKED_FINISH.has(finishReason)) throw blockedError(meta, finishReason);
+  if (!text && !allowEmpty) throw emptyResponseError(meta, finishReason);
+  return { text, finishReason, truncated: finishReason === 'length' };
+}
+
+// OpenAI reasoning families (o1/o3/o4…, gpt-5…) take max_completion_tokens and
+// only the default temperature; reasoning tokens also count against the budget.
+function isOpenAIReasoningModel(model) {
+  return /^(o\d|gpt-5)/i.test(String(model || ''));
+}
+
 function normalizeMessages({ messages, prompt, systemPrompt }) {
   if (Array.isArray(messages) && messages.length > 0) {
     const out = [];
@@ -82,7 +188,7 @@ function extractGeminiText(parts) {
     .join('');
 }
 
-async function readSseEvents(res, onEvent, signal) {
+async function readSseEvents(res, onEvent, signal, { idleTimeoutMs = 30_000 } = {}) {
   if (!res.body || typeof res.body.getReader !== 'function') {
     const raw = await res.text();
     for (const block of raw.split(/\r?\n\r?\n/)) {
@@ -102,6 +208,26 @@ async function readSseEvents(res, onEvent, signal) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: false });
   let buffer = '';
+  // A stream that stops sending bytes without closing would otherwise hold the
+  // turn until the overall timeout; give up once it has been silent too long.
+  const readWithIdleLimit = () =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const err = new Error(`Stream stalled: no data for ${Math.round(idleTimeoutMs / 1000)}s (timed out)`);
+        err.name = 'TimeoutError';
+        reject(err);
+      }, idleTimeoutMs);
+      reader.read().then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(timer);
+          reject(e);
+        }
+      );
+    });
 
   try {
     while (true) {
@@ -110,7 +236,7 @@ async function readSseEvents(res, onEvent, signal) {
         err.name = 'AbortError';
         throw err;
       }
-      const { value, done } = await reader.read();
+      const { value, done } = await readWithIdleLimit();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
@@ -168,10 +294,14 @@ async function callGemini({
   stream = false,
   onDelta = null,
   source = null,
+  allowEmpty = false,
 }) {
   const norm = normalizeMessages({ messages, prompt, systemPrompt });
   const caps = getModelCapabilities('gemini', model);
-  const effectiveMaxTokens = caps.thinkingControl ? Math.max(Number(maxTokens) || 800, 1024) : Number(maxTokens) || 800;
+  const errMeta = { provider: 'gemini', model, source };
+  // Thinking tokens come out of maxOutputTokens, so a small budget can be spent
+  // entirely on reasoning and leave no answer; give thinking models headroom.
+  const effectiveMaxTokens = caps.thinkingControl ? Math.max(Number(maxTokens) || 800, 2048) : Number(maxTokens) || 800;
 
   const contents = norm.messages.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
@@ -205,7 +335,7 @@ async function callGemini({
       signal: composeSignal(googleSearch ? Math.max(timeoutMs, 22_000) : timeoutMs, signal),
     });
   } catch (err) {
-    throw normalizeProviderError(err, { provider: 'gemini', model, source });
+    throw toProviderError(err, { ...errMeta, signal });
   }
 
   if (!res.ok) {
@@ -224,7 +354,7 @@ async function callGemini({
   if (stream) {
     let fullText = '';
     let usage = null;
-    let finishReason = 'stop';
+    let finishReason = null;
     const sources = [];
 
     try {
@@ -238,6 +368,15 @@ async function callGemini({
           } catch {
             return;
           }
+          if (parsed?.error) {
+            throw streamEventError(errMeta, {
+              status: Number(parsed.error.code) || 502,
+              message: parsed.error.message || parsed.error.status,
+            });
+          }
+          if (parsed?.promptFeedback?.blockReason) {
+            throw blockedError(errMeta, String(parsed.promptFeedback.blockReason).toLowerCase());
+          }
           const candidate = parsed?.candidates?.[0];
           const delta = extractGeminiText(candidate?.content?.parts);
           if (delta) {
@@ -245,13 +384,7 @@ async function callGemini({
             if (typeof onDelta === 'function') onDelta(delta);
           }
           if (candidate?.finishReason) finishReason = String(candidate.finishReason).toLowerCase();
-          if (parsed?.usageMetadata) {
-            usage = {
-              promptTokens: Number(parsed.usageMetadata.promptTokenCount) || 0,
-              completionTokens: Number(parsed.usageMetadata.candidatesTokenCount) || 0,
-              totalTokens: Number(parsed.usageMetadata.totalTokenCount) || 0,
-            };
-          }
+          if (parsed?.usageMetadata) usage = geminiUsage(parsed.usageMetadata);
           const chunks = candidate?.groundingMetadata?.groundingChunks || [];
           for (const c of chunks) {
             if (c?.web?.uri && /^https?:\/\//i.test(c.web.uri)) {
@@ -259,25 +392,24 @@ async function callGemini({
             }
           }
         },
-        signal
+        signal,
+        { idleTimeoutMs: streamIdleTimeoutMs() }
       );
     } catch (err) {
-      throw normalizeProviderError(err, { provider: 'gemini', model, source });
+      throw toProviderError(err, { ...errMeta, signal });
     }
-
-    return { text: fullText.trim(), usage, finishReason, model, provider: 'gemini', sources: sources.slice(0, 8) };
+    if (!finishReason) throw interruptedError(errMeta, 'no finishReason received');
+    const settled = settleCompletion(errMeta, fullText, finishReason, { allowEmpty });
+    return { ...settled, usage, model, provider: 'gemini', sources: sources.slice(0, 8) };
   }
 
   const data = await res.json().catch(() => ({}));
+  if (data?.promptFeedback?.blockReason && !data?.candidates?.length) {
+    throw blockedError(errMeta, String(data.promptFeedback.blockReason).toLowerCase());
+  }
   const candidate = data?.candidates?.[0];
-  const text = extractGeminiText(candidate?.content?.parts).trim();
-  const usage = data?.usageMetadata
-    ? {
-        promptTokens: Number(data.usageMetadata.promptTokenCount) || 0,
-        completionTokens: Number(data.usageMetadata.candidatesTokenCount) || 0,
-        totalTokens: Number(data.usageMetadata.totalTokenCount) || 0,
-      }
-    : null;
+  const usage = data?.usageMetadata ? geminiUsage(data.usageMetadata) : null;
+  const settled = settleCompletion(errMeta, extractGeminiText(candidate?.content?.parts), candidate?.finishReason || 'stop', { allowEmpty });
   const sources = (candidate?.groundingMetadata?.groundingChunks || [])
     .map((c) => c?.web)
     .filter((w) => w && typeof w.uri === 'string' && /^https?:\/\//i.test(w.uri))
@@ -285,13 +417,19 @@ async function callGemini({
     .slice(0, 8);
 
   return {
-    text,
+    ...settled,
     usage,
-    finishReason: String(candidate?.finishReason || 'stop').toLowerCase(),
     model,
     provider: 'gemini',
     sources,
   };
+}
+
+/** Gemini bills thinking tokens as output, so count them with the answer. */
+function geminiUsage(meta) {
+  const prompt = Number(meta.promptTokenCount) || 0;
+  const completion = (Number(meta.candidatesTokenCount) || 0) + (Number(meta.thoughtsTokenCount) || 0);
+  return { promptTokens: prompt, completionTokens: completion, totalTokens: Number(meta.totalTokenCount) || prompt + completion };
 }
 
 async function callGeminiVision({
@@ -340,7 +478,7 @@ async function callGeminiVision({
       signal: composeSignal(timeoutMs, signal),
     });
   } catch (err) {
-    throw normalizeProviderError(err, { provider: 'gemini', model, source });
+    throw toProviderError(err, { provider: 'gemini', model, source, signal });
   }
 
   const data = await res.json().catch(() => ({}));
@@ -354,15 +492,9 @@ async function callGeminiVision({
       source,
     });
   }
-  const text = extractGeminiText(data?.candidates?.[0]?.content?.parts).trim();
-  const usage = data?.usageMetadata
-    ? {
-        promptTokens: Number(data.usageMetadata.promptTokenCount) || 0,
-        completionTokens: Number(data.usageMetadata.candidatesTokenCount) || 0,
-        totalTokens: Number(data.usageMetadata.totalTokenCount) || 0,
-      }
-    : null;
-  return { text, usage, model, provider: 'gemini' };
+  const settled = settleCompletion({ provider: 'gemini', model, source }, extractGeminiText(data?.candidates?.[0]?.content?.parts), data?.candidates?.[0]?.finishReason || 'stop');
+  const usage = data?.usageMetadata ? geminiUsage(data.usageMetadata) : null;
+  return { text: settled.text, usage, model, provider: 'gemini' };
 }
 
 // ============================================================================
@@ -383,8 +515,10 @@ async function callAnthropic({
   stream = false,
   onDelta = null,
   source = null,
+  allowEmpty = false,
 }) {
   const meta = getProviderMeta('anthropic');
+  const errMeta = { provider: 'anthropic', model, source };
   const norm = normalizeMessages({ messages, prompt, systemPrompt });
   const sysText = responseJson
     ? `${norm.systemPrompt ? `${norm.systemPrompt}\n\n` : ''}Respond with STRICT valid JSON only (no markdown code fences or commentary).`
@@ -428,7 +562,7 @@ async function callAnthropic({
       signal: composeSignal(timeoutMs, signal),
     });
   } catch (err) {
-    throw normalizeProviderError(err, { provider: 'anthropic', model, source });
+    throw toProviderError(err, { ...errMeta, signal });
   }
 
   if (!res.ok) {
@@ -448,7 +582,8 @@ async function callAnthropic({
     let fullText = '';
     let promptTokens = 0;
     let completionTokens = 0;
-    let finishReason = 'stop';
+    let finishReason = null;
+    let sawMessageStop = false;
 
     try {
       await readSseEvents(
@@ -461,6 +596,14 @@ async function callAnthropic({
           } catch {
             return;
           }
+          if (parsed.type === 'error') {
+            // e.g. {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+            const errType = String(parsed.error?.type || '');
+            const status =
+              errType === 'overloaded_error' ? 529 : errType === 'rate_limit_error' ? 429 : errType === 'api_error' ? 500 : errType === 'authentication_error' ? 401 : 400;
+            throw streamEventError(errMeta, { status, message: parsed.error?.message || errType });
+          }
+          if (parsed.type === 'message_stop') sawMessageStop = true;
           if (parsed.type === 'message_start' && parsed.message?.usage) {
             promptTokens = Number(parsed.message.usage.input_tokens) || 0;
           } else if (parsed.type === 'content_block_delta' && parsed.delta?.type === 'text_delta' && typeof parsed.delta.text === 'string') {
@@ -471,25 +614,32 @@ async function callAnthropic({
             if (parsed.usage?.output_tokens) completionTokens = Number(parsed.usage.output_tokens) || completionTokens;
           }
         },
-        signal
+        signal,
+        { idleTimeoutMs: streamIdleTimeoutMs() }
       );
     } catch (err) {
-      throw normalizeProviderError(err, { provider: 'anthropic', model, source });
+      throw toProviderError(err, { ...errMeta, signal });
     }
+    if (!finishReason && !sawMessageStop) throw interruptedError(errMeta, 'no message_stop received');
 
     const usage =
       promptTokens || completionTokens
         ? { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens }
         : null;
-    return { text: fullText.trim(), usage, finishReason, model, provider: 'anthropic' };
+    const settled = settleCompletion(errMeta, fullText, finishReason || 'end_turn', { allowEmpty });
+    return { ...settled, usage, model, provider: 'anthropic' };
   }
 
   const data = await res.json().catch(() => ({}));
-  const text = (Array.isArray(data?.content) ? data.content : [])
-    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-    .map((b) => b.text)
-    .join('')
-    .trim();
+  const settled = settleCompletion(
+    errMeta,
+    (Array.isArray(data?.content) ? data.content : [])
+      .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join(''),
+    data?.stop_reason || 'end_turn',
+    { allowEmpty }
+  );
   const usage = data?.usage
     ? {
         promptTokens: Number(data.usage.input_tokens) || 0,
@@ -498,9 +648,8 @@ async function callAnthropic({
       }
     : null;
   return {
-    text,
+    ...settled,
     usage,
-    finishReason: String(data?.stop_reason || 'end_turn'),
     model,
     provider: 'anthropic',
   };
@@ -556,7 +705,7 @@ async function callAnthropicVision({
       signal: composeSignal(timeoutMs, signal),
     });
   } catch (err) {
-    throw normalizeProviderError(err, { provider: 'anthropic', model, source });
+    throw toProviderError(err, { provider: 'anthropic', model, source, signal });
   }
 
   const data = await res.json().catch(() => ({}));
@@ -570,11 +719,14 @@ async function callAnthropicVision({
       source,
     });
   }
-  const text = (Array.isArray(data?.content) ? data.content : [])
-    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-    .map((b) => b.text)
-    .join('')
-    .trim();
+  const { text } = settleCompletion(
+    { provider: 'anthropic', model, source },
+    (Array.isArray(data?.content) ? data.content : [])
+      .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join(''),
+    data?.stop_reason || 'end_turn'
+  );
   const usage = data?.usage
     ? {
         promptTokens: Number(data.usage.input_tokens) || 0,
@@ -605,6 +757,7 @@ async function callOpenAICompatible({
   onDelta = null,
   extraHeaders = {},
   source = null,
+  allowEmpty = false,
 }) {
   const meta = getProviderMeta(provider);
   if (!meta) {
@@ -628,12 +781,12 @@ async function callOpenAICompatible({
     chatMessages.push({ role: m.role, content: m.content });
   }
 
+  const errMeta = { provider: meta.id, model, source };
   const useJsonFormat = Boolean(responseJson && caps.jsonMode && !stream);
   const body = {
     model,
     messages: chatMessages,
-    temperature,
-    max_tokens: Number(maxTokens) || 800,
+    ...openAITokenAndSamplingParams(meta.id, model, { temperature, maxTokens: Number(maxTokens) || 800 }),
     ...(useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
     ...(stream ? { stream: true, ...(meta.id === 'openai' ? { stream_options: { include_usage: true } } : {}) } : {}),
   };
@@ -652,7 +805,7 @@ async function callOpenAICompatible({
       signal: composeSignal(timeoutMs, signal),
     });
   } catch (err) {
-    throw normalizeProviderError(err, { provider: meta.id, model, source });
+    throw toProviderError(err, { ...errMeta, signal });
   }
 
   if (!res.ok) {
@@ -671,18 +824,31 @@ async function callOpenAICompatible({
   if (stream) {
     let fullText = '';
     let usage = null;
-    let finishReason = 'stop';
+    let finishReason = null;
+    let sawDone = false;
 
     try {
       await readSseEvents(
         res,
         ({ data }) => {
-          if (!data || data === '[DONE]') return;
+          if (data === '[DONE]') {
+            sawDone = true;
+            return;
+          }
+          if (!data) return;
           let parsed;
           try {
             parsed = JSON.parse(data);
           } catch {
             return;
+          }
+          if (parsed?.error) {
+            // OpenAI-style mid-stream failure: data: {"error":{"message":"...","type":"server_error"}}
+            const code = String(parsed.error.code || parsed.error.type || '');
+            throw streamEventError(errMeta, {
+              status: /rate_limit/.test(code) ? 429 : Number(parsed.error.status) || 502,
+              message: parsed.error.message || code,
+            });
           }
           const choice = parsed?.choices?.[0];
           const delta = choice?.delta?.content;
@@ -699,17 +865,25 @@ async function callOpenAICompatible({
             };
           }
         },
-        signal
+        signal,
+        { idleTimeoutMs: streamIdleTimeoutMs() }
       );
     } catch (err) {
-      throw normalizeProviderError(err, { provider: meta.id, model, source });
+      throw toProviderError(err, { ...errMeta, signal });
     }
+    if (!finishReason && !sawDone) throw interruptedError(errMeta, 'no finish_reason or [DONE] received');
 
-    return { text: fullText.trim(), usage, finishReason, model, provider: meta.id };
+    const settled = settleCompletion(errMeta, fullText, finishReason || 'stop', { allowEmpty });
+    return { ...settled, usage, model, provider: meta.id };
   }
 
   const data = await res.json().catch(() => ({}));
-  const text = String(data?.choices?.[0]?.message?.content || '').trim();
+  const settled = settleCompletion(
+    errMeta,
+    String(data?.choices?.[0]?.message?.content || ''),
+    data?.choices?.[0]?.finish_reason || 'stop',
+    { allowEmpty }
+  );
   const usage = data?.usage
     ? {
         promptTokens: Number(data.usage.prompt_tokens) || 0,
@@ -718,12 +892,24 @@ async function callOpenAICompatible({
       }
     : null;
   return {
-    text,
+    ...settled,
     usage,
-    finishReason: String(data?.choices?.[0]?.finish_reason || 'stop'),
     model,
     provider: meta.id,
   };
+}
+
+/**
+ * Output-budget and sampling parameters per provider and model family.
+ * OpenAI deprecated max_tokens in favour of max_completion_tokens, and its
+ * reasoning families reject max_tokens and any non-default temperature outright;
+ * their reasoning tokens also come out of the budget, so they get headroom.
+ * OpenAI-compatible third parties (Groq, Mistral, OpenRouter...) keep max_tokens.
+ */
+function openAITokenAndSamplingParams(providerId, model, { temperature, maxTokens }) {
+  if (providerId !== 'openai') return { temperature, max_tokens: maxTokens };
+  if (isOpenAIReasoningModel(model)) return { max_completion_tokens: Math.max(maxTokens, 4096) };
+  return { temperature, max_completion_tokens: maxTokens };
 }
 
 async function callOpenAICompatibleVision({
@@ -768,8 +954,7 @@ async function callOpenAICompatibleVision({
   const body = {
     model,
     messages,
-    temperature,
-    max_tokens: Number(maxTokens) || 2048,
+    ...openAITokenAndSamplingParams(meta.id, model, { temperature, maxTokens: Number(maxTokens) || 2048 }),
     ...(responseJson && caps.jsonMode ? { response_format: { type: 'json_object' } } : {}),
   };
 
@@ -787,7 +972,7 @@ async function callOpenAICompatibleVision({
       signal: composeSignal(timeoutMs, signal),
     });
   } catch (err) {
-    throw normalizeProviderError(err, { provider: meta.id, model, source });
+    throw toProviderError(err, { provider: meta.id, model, source, signal });
   }
 
   const data = await res.json().catch(() => ({}));
@@ -801,7 +986,7 @@ async function callOpenAICompatibleVision({
       source,
     });
   }
-  const text = String(data?.choices?.[0]?.message?.content || '').trim();
+  const { text } = settleCompletion({ provider: meta.id, model, source }, String(data?.choices?.[0]?.message?.content || ''), data?.choices?.[0]?.finish_reason || 'stop');
   const usage = data?.usage
     ? {
         promptTokens: Number(data.usage.prompt_tokens) || 0,
@@ -928,9 +1113,12 @@ async function validateKey({ provider, apiKey, model = null, signal = null }) {
         prompt: 'Reply with OK',
         temperature: 0,
         maxTokens: 16,
-        timeoutMs: 12_000,
+        timeoutMs: 20_000,
         signal,
         source: 'validation',
+        // A key is valid once the provider accepts the call; a reasoning model may
+        // legitimately spend this tiny budget thinking and return no text.
+        allowEmpty: true,
       });
       return {
         ok: true,
@@ -972,4 +1160,6 @@ module.exports = {
   validateKey,
   composeSignal,
   readSseEvents,
+  isOpenAIReasoningModel,
+  toProviderError,
 };

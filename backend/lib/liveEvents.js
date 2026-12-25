@@ -170,7 +170,10 @@ function openStream(req, res) {
   }, HEARTBEAT_MS);
   client.expiry = setTimeout(() => closeClient(client), MAX_STREAM_MS);
 
+  // Both: on a GET either fires on disconnect, but the response's 'close' is
+  // the one Node always emits (the request stream may already be finished).
   req.on('close', () => closeClient(client));
+  res.on('close', () => closeClient(client));
   res.on('error', () => closeClient(client));
 }
 

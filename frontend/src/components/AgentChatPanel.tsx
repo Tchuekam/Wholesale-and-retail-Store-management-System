@@ -46,7 +46,7 @@ import {
   AlertTriangle,
   ShieldCheck,
 } from 'lucide-react';
-import { api, buildIdentityHeaders } from '../lib/api';
+import { api, buildIdentityHeaders, recoverFromUnauthorized } from '../lib/api';
 import { getApiBase } from '../lib/serverUrl';
 import { useAuth } from '../lib/auth';
 import { useI18n, type TranslationKey } from '../lib/i18n';
@@ -166,6 +166,12 @@ export interface AgentMessage {
   actions?: AgentAction[];
   pending_confirmation?: AgentConfirmation | null;
   suggestions?: string[];
+  /** The turn this answer belongs to. Retry sends the same id, so the hub never runs one turn's changes twice. */
+  client_turn_id?: string | null;
+  /** The hub returned the saved answer instead of running the turn again. */
+  replayed?: boolean;
+  /** Set when the user's own key failed and Auto mode answered with Magida Managed AI instead. */
+  credential_notice?: { kind: string; message: string } | null;
   created_at: string;
 }
 
@@ -316,6 +322,18 @@ function downloadArtifact(artifact: AgentArtifact) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// The print window shares this app's origin (and so its saved session), so the
+// document it shows may not run scripts. The hub escapes everything it puts in
+// a document; this policy holds even if some content ever slipped through.
+const PRINT_WINDOW_CSP =
+  "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:\">";
+
+function withPrintPolicy(html: string): string {
+  const content = String(html || '');
+  if (/<head[^>]*>/i.test(content)) return content.replace(/<head[^>]*>/i, (tag) => `${tag}${PRINT_WINDOW_CSP}`);
+  return `${PRINT_WINDOW_CSP}${content}`;
+}
+
 function printHtmlArtifact(artifact: AgentArtifact) {
   const win = window.open('', '_blank', 'width=900,height=700');
   if (!win) {
@@ -323,7 +341,7 @@ function printHtmlArtifact(artifact: AgentArtifact) {
     return;
   }
   win.document.open();
-  win.document.write(artifact.content);
+  win.document.write(withPrintPolicy(artifact.content));
   win.document.close();
   win.focus();
   setTimeout(() => {
@@ -331,6 +349,165 @@ function printHtmlArtifact(artifact: AgentArtifact) {
       win.print();
     } catch {}
   }, 350);
+}
+
+const PREVIEW_BOX =
+  'rounded-xl bg-white/80 dark:bg-stone-900/80 border border-amber-200/60 dark:border-amber-800/50 p-2 space-y-1 text-[11px]';
+
+function previewLabel(key: string): string {
+  const k = key.replace(/_/g, ' ').trim();
+  return k.charAt(0).toUpperCase() + k.slice(1);
+}
+
+function previewValue(v: unknown): string {
+  if (v === null || v === undefined || v === '') return '—';
+  if (typeof v === 'number') return Number.isFinite(v) ? v.toLocaleString() : String(v);
+  if (typeof v === 'boolean') return v ? '✓' : '✗';
+  if (typeof v === 'object') return JSON.stringify(v).slice(0, 80);
+  return String(v);
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+/**
+ * What an approval would change, in whatever shape the tool described it:
+ * label/value fields, a list of rows (old → new prices, purchase orders), a
+ * before/after pair, or a plain record (a new staff member, store settings).
+ */
+function ConfirmationPreview({ preview }: { preview: unknown }) {
+  const rowClass = 'flex items-start justify-between gap-2 text-stone-700 dark:text-stone-200';
+  const pv: any = preview;
+  if (!pv || typeof pv !== 'object') return null;
+
+  if (isPlainRecord(pv) && Array.isArray(pv.fields)) {
+    const fields = (pv.fields as any[]).slice(0, 8);
+    if (fields.length === 0) return null;
+    return (
+      <div className={PREVIEW_BOX}>
+        {fields.map((f, i) => (
+          <div key={i} className={rowClass}>
+            <span className="font-medium shrink-0">{previewLabel(String(f?.label ?? ''))}</span>
+            <span className="font-mono font-semibold text-right break-all">{previewValue(f?.value)}</span>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  const list: unknown[] | null = Array.isArray(pv) ? pv : isPlainRecord(pv) && Array.isArray(pv.changes) ? pv.changes : null;
+  if (list) {
+    const items = list.filter(isPlainRecord).slice(0, 8);
+    if (items.length === 0) return null;
+    return (
+      <div className={PREVIEW_BOX}>
+        {items.map((item, i) => {
+          const title = item.name ?? item.product ?? item.supplier ?? item.device_name ?? null;
+          if ('old_price' in item && 'new_price' in item) {
+            return (
+              <div key={i} className={rowClass}>
+                <span className="truncate font-medium">{previewValue(title)}</span>
+                <span className="font-mono font-semibold shrink-0">
+                  {previewValue(item.old_price)} → {previewValue(item.new_price)}
+                </span>
+              </div>
+            );
+          }
+          const rest = Object.entries(item)
+            .filter(([k, v]) => v !== title && !['name', 'product', 'supplier', 'device_name'].includes(k) && typeof v !== 'object')
+            .slice(0, 3)
+            .map(([k, v]) => `${previewLabel(k)}: ${previewValue(v)}`)
+            .join(' · ');
+          return (
+            <div key={i} className={rowClass}>
+              <span className="truncate font-medium">{previewValue(title)}</span>
+              <span className="font-mono text-right shrink-0">{rest}</span>
+            </div>
+          );
+        })}
+        {list.length > items.length && <div className="text-stone-500">+{list.length - items.length}</div>}
+      </div>
+    );
+  }
+
+  if (isPlainRecord(pv) && isPlainRecord(pv.after)) {
+    const before = isPlainRecord(pv.before) ? pv.before : {};
+    const keys = Object.keys(pv.after).slice(0, 8);
+    return (
+      <div className={PREVIEW_BOX}>
+        {typeof before.name === 'string' && <div className="font-medium text-stone-700 dark:text-stone-200">{before.name}</div>}
+        {keys.map((k) => (
+          <div key={k} className={rowClass}>
+            <span className="font-medium shrink-0">{previewLabel(k)}</span>
+            <span className="font-mono font-semibold text-right">
+              {k in before ? `${previewValue(before[k])} → ` : ''}
+              {previewValue((pv.after as Record<string, unknown>)[k])}
+            </span>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  if (isPlainRecord(pv)) {
+    const entries = Object.entries(pv)
+      .filter(([k, v]) => k !== 'reason' && v !== null && v !== undefined && typeof v !== 'object')
+      .slice(0, 8);
+    if (entries.length === 0) return null;
+    return (
+      <div className={PREVIEW_BOX}>
+        {entries.map(([k, v]) => (
+          <div key={k} className={rowClass}>
+            <span className="font-medium shrink-0">{previewLabel(k)}</span>
+            <span className="font-mono font-semibold text-right break-all">{previewValue(v)}</span>
+          </div>
+        ))}
+      </div>
+    );
+  }
+  return null;
+}
+
+/** Turns the hub's saved rows into chat messages, offering Retry on answers that did not finish. */
+function mapServerMessages(rows: any[]): AgentMessage[] {
+  let lastUserText = '';
+  return rows.map((m) => {
+    const role: AgentMessage['role'] = m.role === 'assistant' ? 'assistant' : 'user';
+    const status: AgentMessage['status'] = m.status || 'completed';
+    if (role === 'user') lastUserText = String(m.content || '');
+    const unfinished = status === 'error' || status === 'partial' || status === 'cancelled';
+    return {
+      id: `srv-${m.id}`,
+      role,
+      content: String(m.content || ''),
+      status,
+      error_code: m.error_code || null,
+      error_message: m.error_message || null,
+      retry_prompt: role === 'assistant' && unfinished && lastUserText ? lastUserText : null,
+      provider: m.provider || undefined,
+      model: m.model || null,
+      credential_source: m.credential_source || null,
+      client_turn_id: m.client_turn_id || null,
+      executed_tools: Array.isArray(m.tool_calls)
+        ? m.tool_calls.map((tc: any) => ({
+            tool: tc.name || tc.tool || 'tool',
+            status: tc.status || (tc.ok === false ? 'error' : 'ok'),
+            summary: tc.summary,
+          }))
+        : [],
+      artifacts: Array.isArray(m.artifacts) ? m.artifacts : [],
+      created_at: m.created_at || new Date().toISOString(),
+    };
+  });
+}
+
+/** The saved row for a message shown here: by its row id, or by its turn id for an answer started on this screen. */
+function findServerRow(rows: any[], msg: AgentMessage): any | null {
+  if (msg.id.startsWith('srv-')) return rows.find((r) => `srv-${r.id}` === msg.id) || null;
+  const turnId = msg.client_turn_id || (msg.id.startsWith('a-') ? msg.id.slice(2) : null);
+  if (!turnId) return null;
+  return rows.find((r) => r.role === 'assistant' && r.client_turn_id === turnId) || null;
 }
 
 function loadThreads(threadsKey: string, legacyKey: string): ChatThread[] {
@@ -450,6 +627,11 @@ export function AgentChatPanel({
   const lastExternalPromptId = useRef<number>(0);
   const streamControllersRef = useRef<Map<string, AbortController>>(new Map());
   const mountedRef = useRef(true);
+  // Conversations with a send in progress. State updates land a render later,
+  // so a double tap or Enter pressed twice would otherwise send the message twice.
+  const sendLocksRef = useRef<Set<string>>(new Set());
+  // Attachments by turn, so Retry sends the same photo or file again.
+  const turnAttachmentsRef = useRef<Map<string, AgentAttachment>>(new Map());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -612,26 +794,7 @@ export function AgentChatPanel({
             messages: Array<any>;
           }>(`/agent/conversations/${encodeURIComponent(thread.id)}`, { timeout: 8000, noRetry: true });
           if (!mountedRef.current || !res?.messages) return;
-          const mapped: AgentMessage[] = res.messages.map((m) => ({
-            id: `srv-${m.id}`,
-            role: m.role === 'assistant' ? 'assistant' : 'user',
-            content: String(m.content || ''),
-            status: m.status || 'completed',
-            error_code: m.error_code || null,
-            error_message: m.error_message || null,
-            provider: m.provider || undefined,
-            model: m.model || null,
-            credential_source: m.credential_source || null,
-            executed_tools: Array.isArray(m.tool_calls)
-              ? m.tool_calls.map((tc: any) => ({
-                  tool: tc.name || tc.tool || 'tool',
-                  status: tc.status || (tc.ok === false ? 'error' : 'ok'),
-                  summary: tc.summary,
-                }))
-              : [],
-            artifacts: Array.isArray(m.artifacts) ? m.artifacts : [],
-            created_at: m.created_at || new Date().toISOString(),
-          }));
+          const mapped = mapServerMessages(res.messages);
           setThreads((prev) =>
             prev.map((th) =>
               th.id === thread.id
@@ -652,6 +815,70 @@ export function AgentChatPanel({
     },
     [compact]
   );
+
+  // An answer can be running on the hub without this screen watching it: after
+  // a page reload, when it was started on another device, or when the hub said
+  // the message is already being answered. Check the hub until it finishes,
+  // instead of showing "Thinking..." for ever.
+  const watchingHub = Boolean(
+    activeThreadId && !activeStream && messages.some((m) => m.role === 'assistant' && m.status === 'streaming')
+  );
+  useEffect(() => {
+    if (!watchingHub || !activeThreadId) return;
+    const threadId = activeThreadId;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const startedAt = Date.now();
+    const check = async () => {
+      let rows: any[] | null = null;
+      try {
+        const res = await api.get<{ messages: any[] }>(`/agent/conversations/${encodeURIComponent(threadId)}`, {
+          timeout: 8000,
+          noRetry: true,
+        });
+        rows = Array.isArray(res?.messages) ? res.messages : [];
+      } catch (err: any) {
+        // The hub has no such conversation: the turn never reached it.
+        if (err?.status === 404) rows = [];
+      }
+      if (stopped || !mountedRef.current) return;
+      if (rows) {
+        const mapped = mapServerMessages(rows);
+        setThreads((prev) =>
+          prev.map((th) => {
+            if (th.id !== threadId) return th;
+            let changed = false;
+            const nextMessages = th.messages.map((m) => {
+              if (m.role !== 'assistant' || m.status !== 'streaming') return m;
+              const row = findServerRow(rows!, m);
+              if (row?.status === 'streaming') return m;
+              changed = true;
+              if (!row) {
+                const prevUser = [...th.messages].slice(0, th.messages.indexOf(m)).reverse().find((x) => x.role === 'user');
+                return {
+                  ...m,
+                  status: 'error' as const,
+                  error_code: 'interrupted',
+                  content: m.content || t('agent.turnInterrupted'),
+                  retry_prompt: prevUser?.content || null,
+                };
+              }
+              const saved = mapped[rows!.indexOf(row)];
+              return { ...m, ...saved, id: m.id, client_turn_id: row.client_turn_id || m.client_turn_id || null };
+            });
+            return changed ? { ...th, messages: nextMessages } : th;
+          })
+        );
+      }
+      // Every 2.5 s for the first minute, then every 5 s.
+      timer = setTimeout(check, Date.now() - startedAt < 60_000 ? 2500 : 5000);
+    };
+    timer = setTimeout(check, 600);
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [watchingHub, activeThreadId, t]);
 
   const loadMemories = useCallback(async () => {
     try {
@@ -961,41 +1188,75 @@ export function AgentChatPanel({
   }, []);
 
   const sendMessage = useCallback(
-    async (text: string, opts?: { voiceTriggered?: boolean }) => {
+    async (text: string, opts?: { voiceTriggered?: boolean; retryOf?: AgentMessage }) => {
       const clean = text.trim();
-      const currentAtt = attachment;
+      const retryOf = opts?.retryOf && opts.retryOf.role === 'assistant' ? opts.retryOf : null;
+      // Retry sends the same turn again, so the hub can tell it apart from a new
+      // request: it shows a finished answer, or runs again one that changed nothing.
+      const retryTurnId = retryOf?.client_turn_id || null;
+      const currentAtt = retryOf
+        ? (retryTurnId && turnAttachmentsRef.current.get(retryTurnId)) || null
+        : attachment;
       const targetThreadId = activeThreadId || `conv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const lockKey = activeThreadId || '__new__';
       if ((!clean && !currentAtt) || activeStreams[targetThreadId]) return;
+      if (sendLocksRef.current.has(lockKey) || sendLocksRef.current.has(targetThreadId)) return;
+      sendLocksRef.current.add(lockKey);
+      sendLocksRef.current.add(targetThreadId);
       stopSpeaking();
 
       if (!activeThreadId) setActiveThreadId(targetThreadId);
 
-      const clientTurnId = `turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const userMsg: AgentMessage = {
-        id: `u-${clientTurnId}`,
-        role: 'user',
-        content: clean || currentAtt?.name || '',
-        attachment_name: currentAtt?.name,
-        created_at: new Date().toISOString(),
-      };
-      const botMsgId = `a-${clientTurnId}`;
-      const botPlaceholder: AgentMessage = {
-        id: botMsgId,
-        role: 'assistant',
-        content: '',
-        status: 'streaming',
-        executed_tools: [],
-        created_at: new Date().toISOString(),
-      };
+      const clientTurnId = retryTurnId || `turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      if (currentAtt) turnAttachmentsRef.current.set(clientTurnId, currentAtt);
+      const threadMessages = activeThreadId ? threads.find((th) => th.id === activeThreadId)?.messages || [] : [];
+      let botMsgId = `a-${clientTurnId}`;
+      let priorMessages = threadMessages;
 
-      const priorMessages = activeThreadId
-        ? threads.find((th) => th.id === activeThreadId)?.messages || []
-        : [];
-
-      appendMessageToThread(targetThreadId, userMsg, clean || currentAtt?.name || t('agent.untitledChat'));
-      appendMessageToThread(targetThreadId, botPlaceholder);
-      setInput('');
-      setAttachment(null);
+      if (retryOf && retryTurnId && threadMessages.some((m) => m.id === retryOf.id)) {
+        // Answer the same turn again in place: no second copy of the question.
+        botMsgId = retryOf.id;
+        const at = threadMessages.findIndex((m) => m.id === retryOf.id);
+        const questionAt = at > 0 && threadMessages[at - 1].role === 'user' ? at - 1 : at;
+        priorMessages = threadMessages.slice(0, questionAt);
+        updateMessageInThread(targetThreadId, botMsgId, (cur) => ({
+          ...cur,
+          content: '',
+          status: 'streaming',
+          error_code: null,
+          error_message: null,
+          retry_prompt: null,
+          executed_tools: [],
+          pending_confirmation: null,
+          credential_notice: null,
+          replayed: false,
+          client_turn_id: clientTurnId,
+        }));
+      } else {
+        const userMsg: AgentMessage = {
+          id: `u-${clientTurnId}`,
+          role: 'user',
+          content: clean || currentAtt?.name || '',
+          attachment_name: currentAtt?.name,
+          client_turn_id: clientTurnId,
+          created_at: new Date().toISOString(),
+        };
+        const botPlaceholder: AgentMessage = {
+          id: botMsgId,
+          role: 'assistant',
+          content: '',
+          status: 'streaming',
+          executed_tools: [],
+          client_turn_id: clientTurnId,
+          created_at: new Date().toISOString(),
+        };
+        appendMessageToThread(targetThreadId, userMsg, clean || currentAtt?.name || t('agent.untitledChat'));
+        appendMessageToThread(targetThreadId, botPlaceholder);
+      }
+      if (!retryOf) {
+        setInput('');
+        setAttachment(null);
+      }
 
       const controller = new AbortController();
       streamControllersRef.current.set(targetThreadId, controller);
@@ -1016,7 +1277,13 @@ export function AgentChatPanel({
           status: res.status || 'completed',
           error_code: res.error_code || null,
           error_message: res.error_message || null,
-          retry_prompt: res.status === 'error' || res.status === 'partial' || res.status === 'cancelled' ? clean : null,
+          // A saved answer the hub would not run again (it already changed the
+          // store) gets no Retry: retrying would only show it again.
+          retry_prompt:
+            (res.status === 'error' || res.status === 'partial' || res.status === 'cancelled') && !res.replayed ? clean : null,
+          replayed: Boolean(res.replayed),
+          client_turn_id: clientTurnId,
+          credential_notice: res.credential_notice?.message ? res.credential_notice : null,
           spoken_reply: res.spoken_reply,
           provider: res.provider,
           model: res.model || null,
@@ -1040,8 +1307,9 @@ export function AgentChatPanel({
       };
 
       try {
+        // Failed and stopped answers are not context, as on the hub.
         const history = priorMessages
-          .filter((m) => m.status !== 'streaming' && m.content.trim())
+          .filter((m) => m.content.trim() && (m.role === 'user' || m.status === 'completed' || m.status === 'partial' || !m.status))
           .slice(-12)
           .map((m) => ({ role: m.role, content: m.content }));
 
@@ -1061,21 +1329,46 @@ export function AgentChatPanel({
           attachment: currentAtt || undefined,
         };
 
-        const streamResp = await fetch(`${getApiBase()}/agent/chat/stream`, {
-          method: 'POST',
-          headers: {
+        const openStream = () => {
+          const headers: Record<string, string> = {
             'Content-Type': 'application/json',
             Accept: 'text/event-stream',
             ...buildIdentityHeaders(),
-          },
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        });
+          };
+          return {
+            sentAuth: headers.Authorization || null,
+            response: fetch(`${getApiBase()}/agent/chat/stream`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(payload),
+              signal: controller.signal,
+            }),
+          };
+        };
+        let attempt = openStream();
+        let streamResp = await attempt.response;
+        // This stream does not go through api.ts, so handle an expired session
+        // here the same way: get a fresh token and send once more, or sign out.
+        if (streamResp.status === 401 && (await recoverFromUnauthorized(attempt.sentAuth))) {
+          attempt = openStream();
+          streamResp = await attempt.response;
+        }
 
         const contentType = String(streamResp.headers.get('content-type') || '').toLowerCase();
         if (!streamResp.ok) {
           const errJson = await streamResp.json().catch(() => ({}));
-          throw new Error(errJson?.error || `HTTP ${streamResp.status}`);
+          if (errJson?.code === 'turn_in_progress') {
+            // The hub is still answering this very turn (sent again before the
+            // first attempt finished): show it as running and let the check
+            // above pick up the answer when it lands.
+            receivedDone = true;
+            updateMessageInThread(currentThreadId, botMsgId, (cur) => ({ ...cur, status: 'streaming' }));
+            return;
+          }
+          throw Object.assign(new Error(errJson?.error || `HTTP ${streamResp.status}`), {
+            status: streamResp.status,
+            code: errJson?.code || null,
+          });
         }
 
         if (!contentType.includes('text/event-stream') || !streamResp.body) {
@@ -1181,12 +1474,15 @@ export function AgentChatPanel({
           if (buffer.trim()) processBlock(buffer);
 
           if (!receivedDone) {
+            // The connection closed before the hub's final message. Retry sends
+            // the same turn, so the hub decides whether it is safe to run again.
             updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
               ...cur,
               status: cur.content ? 'partial' : 'error',
-              error_message: t('agent.error'),
+              error_code: 'stream_interrupted',
+              error_message: t('agent.turnInterrupted'),
               retry_prompt: clean,
-              content: cur.content || t('agent.error'),
+              content: cur.content || t('agent.turnInterrupted'),
             }));
           }
         }
@@ -1195,12 +1491,17 @@ export function AgentChatPanel({
         updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
           ...cur,
           status: isAbort ? 'cancelled' : cur.content ? 'partial' : 'error',
+          error_code: isAbort ? 'cancelled' : err?.code || cur.error_code || null,
           error_message: isAbort ? null : err?.message || t('agent.error'),
           retry_prompt: clean,
+          client_turn_id: clientTurnId,
           content: cur.content || (isAbort ? t('agent.statusCancelled') : err?.message || t('agent.error')),
           provider: isAbort ? cur.provider : cur.provider || 'Error',
         }));
       } finally {
+        sendLocksRef.current.delete(lockKey);
+        sendLocksRef.current.delete(targetThreadId);
+        sendLocksRef.current.delete(currentThreadId);
         streamControllersRef.current.delete(currentThreadId);
         streamControllersRef.current.delete(targetThreadId);
         if (mountedRef.current) {
@@ -1334,9 +1635,21 @@ export function AgentChatPanel({
   function deleteThread(threadId: string, e: React.MouseEvent) {
     e.stopPropagation();
     stopGeneration(threadId);
+    const removed = threads.find((th) => th.id === threadId);
     setThreads((prev) => prev.filter((th) => th.id !== threadId));
     if (activeThreadId === threadId) setActiveThreadId(null);
-    void api.del(`/agent/conversations/${encodeURIComponent(threadId)}`, { timeout: 6000, noRetry: true }).catch(() => {});
+    void api.del(`/agent/conversations/${encodeURIComponent(threadId)}`, { timeout: 6000, noRetry: true }).catch((err: any) => {
+      // Already gone from the hub, or never saved there: nothing to put back.
+      if (!removed?.server_synced || err?.status === 404 || !mountedRef.current) return;
+      // Otherwise it is still on the hub and would come back on the next
+      // visit: show it again now and say the delete did not happen.
+      setThreads((prev) =>
+        prev.some((th) => th.id === threadId)
+          ? prev
+          : [...prev, removed].sort((a, b) => (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0))
+      );
+      toast.error(t('agent.deleteChatFailed'));
+    });
   }
 
   const filteredThreads = useMemo(() => {
@@ -1913,6 +2226,8 @@ export function AgentChatPanel({
                 {messages.map((msg) => (
                   <div
                     key={msg.id}
+                    data-message-role={msg.role}
+                    data-message-status={msg.status || 'completed'}
                     className={`flex flex-col gap-2.5 ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
                   >
                     {msg.role === 'user' ? (
@@ -1953,13 +2268,33 @@ export function AgentChatPanel({
                               {msg.retry_prompt && !loading && (
                                 <button
                                   type="button"
-                                  onClick={() => void sendMessage(msg.retry_prompt!)}
+                                  onClick={() => void sendMessage(msg.retry_prompt!, { retryOf: msg })}
                                   className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 hover:bg-black dark:hover:bg-white transition"
                                 >
                                   <RotateCcw size={10} />
                                   <span>{t('agent.retryMessage')}</span>
                                 </button>
                               )}
+                            </div>
+                          )}
+
+                          {msg.credential_notice?.message && (
+                            <div
+                              role="note"
+                              className="flex items-start gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-medium bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200 border border-sky-200/80 dark:border-sky-800/60"
+                            >
+                              <KeyRound size={12} className="shrink-0 mt-0.5" />
+                              <span>{msg.credential_notice.message}</span>
+                            </div>
+                          )}
+
+                          {msg.replayed && msg.status && msg.status !== 'completed' && (
+                            <div
+                              role="note"
+                              className="flex items-start gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-medium bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-200 border border-stone-200 dark:border-stone-700"
+                            >
+                              <ShieldCheck size={12} className="shrink-0 mt-0.5" />
+                              <span>{t('agent.retryNotRerun')}</span>
                             </div>
                           )}
 
@@ -1998,18 +2333,7 @@ export function AgentChatPanel({
                                   <div>{msg.pending_confirmation.summary}</div>
                                 </div>
                               </div>
-                              {Array.isArray((msg.pending_confirmation.preview as any)?.changes) && (
-                                <div className="rounded-xl bg-white/80 dark:bg-stone-900/80 border border-amber-200/60 dark:border-amber-800/50 p-2 space-y-1 text-[11px]">
-                                  {((msg.pending_confirmation.preview as any).changes as any[]).slice(0, 6).map((ch, ci) => (
-                                    <div key={ci} className="flex items-center justify-between gap-2 text-stone-700 dark:text-stone-200">
-                                      <span className="truncate font-medium">{ch.name}</span>
-                                      <span className="font-mono font-semibold shrink-0">
-                                        {Number(ch.old_price).toLocaleString()} → {Number(ch.new_price).toLocaleString()}
-                                      </span>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
+                              <ConfirmationPreview preview={msg.pending_confirmation.preview} />
                               {msg.pending_confirmation.resolved === 'approved' ? (
                                 <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
                                   <CheckCircle2 size={14} /> {t('agent.approved')}
@@ -2535,7 +2859,7 @@ export function AgentChatPanel({
                               </div>
                               {isPreferred && (
                                 <div className="text-[9px] font-bold uppercase tracking-wider mt-1 text-emerald-500">
-                                  Active
+                                  {t('agent.providerActive')}
                                 </div>
                               )}
                             </button>
@@ -2588,8 +2912,8 @@ export function AgentChatPanel({
                                 <Check size={12} />
                                 <span>
                                   {providerOverview.preferences.preferred_provider === prov.id
-                                    ? 'Active Provider'
-                                    : `Use ${prov.name}`}
+                                    ? t('agent.providerActiveBtn')
+                                    : t('agent.providerUseBtn', { provider: prov.name })}
                                 </span>
                               </button>
                             </div>

@@ -24,8 +24,14 @@ function extractClientIp(req) {
   return clientIp(req) || 'unknown-ip';
 }
 
+/**
+ * `keyGenerator(req)` chooses what is counted (default: the client address).
+ * Authenticated, per-user limits should key on the signed-in user: mobile
+ * carriers put many customers behind one shared address (carrier-grade NAT),
+ * and an address-keyed limit would let one shop exhaust another's allowance.
+ */
 function createRateLimiter(options) {
-  const { windowMs, max, message = 'Too many requests. Please try again later.' } = options;
+  const { windowMs, max, message = 'Too many requests. Please try again later.', keyGenerator = null } = options;
   /** @type {Map<string, { count: number, resetTime: number }>} */
   const store = new Map();
 
@@ -40,7 +46,7 @@ function createRateLimiter(options) {
   if (typeof sweep.unref === 'function') sweep.unref();
 
   return (req, res, next) => {
-    const ip = extractClientIp(req);
+    const ip = (typeof keyGenerator === 'function' && keyGenerator(req)) || extractClientIp(req);
     const now = Date.now();
 
     const current = store.get(ip);

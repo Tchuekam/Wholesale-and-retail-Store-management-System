@@ -21,7 +21,31 @@ const ERROR_CODES = {
   PROVIDER_UNAVAILABLE: 'provider_unavailable',
   BYOK_NOT_CONFIGURED: 'byok_not_configured',
   BAD_REQUEST: 'bad_request',
+  // The provider answered 200 but with no usable text (e.g. a thinking model spent
+  // its whole output budget on reasoning). Worth trying the next candidate.
+  EMPTY_RESPONSE: 'empty_response',
+  // The provider's safety filter refused the prompt or the answer.
+  CONTENT_BLOCKED: 'content_blocked',
+  // A stream stopped (error event, dropped connection, stall) before the provider
+  // said it was finished, so whatever arrived is incomplete.
+  STREAM_INTERRUPTED: 'stream_interrupted',
+  // This store has used today's allowance of developer-funded (Magida Managed) AI.
+  PLATFORM_LIMIT: 'platform_limit_reached',
 };
+
+/**
+ * Failures caused by the request itself rather than by the key or the provider.
+ * They say nothing about whether a shared developer key is healthy, so they must
+ * never put that key (or one of its models) on cooldown for every other store.
+ */
+const REQUEST_SCOPED_CODES = new Set([
+  ERROR_CODES.BAD_REQUEST,
+  ERROR_CODES.CONTEXT_TOO_LONG,
+  ERROR_CODES.EMPTY_RESPONSE,
+  ERROR_CODES.CONTENT_BLOCKED,
+  ERROR_CODES.CANCELLED,
+  ERROR_CODES.PLATFORM_LIMIT,
+]);
 
 function parseRetryAfterMs(headers) {
   if (!headers || typeof headers.get !== 'function') return null;
@@ -126,6 +150,14 @@ function buildUserFriendlyMessage(code, provider, model, retryAfterMs) {
       return `Could not reach ${name} over the network. Check internet connectivity and retry.`;
     case ERROR_CODES.BAD_REQUEST:
       return `${name} rejected the request parameters. Please retry or switch models.`;
+    case ERROR_CODES.EMPTY_RESPONSE:
+      return `${name} returned an empty response. Please retry or switch models.`;
+    case ERROR_CODES.CONTENT_BLOCKED:
+      return `${name} declined to answer this request (its safety filter blocked it). Rephrase the request or switch providers.`;
+    case ERROR_CODES.STREAM_INTERRUPTED:
+      return `${name} stopped sending the response before it finished, so the reply may be incomplete. Please retry.`;
+    case ERROR_CODES.PLATFORM_LIMIT:
+      return "Today's Magida Managed AI allowance for this store has been used up. It resets tomorrow; to keep going now, add your own API key in AI Settings.";
     default:
       return `${name} is temporarily unavailable. Please retry shortly or switch providers.`;
   }
@@ -318,6 +350,7 @@ function normalizeProviderError(err, { provider = 'unknown', model = null, statu
 
 module.exports = {
   ERROR_CODES,
+  REQUEST_SCOPED_CODES,
   AIProviderError,
   normalizeProviderError,
   parseRetryAfterMs,

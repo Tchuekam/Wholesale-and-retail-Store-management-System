@@ -277,13 +277,20 @@ async function searchWikipedia(query, language = 'en') {
     .filter((r) => r.url);
 }
 
-async function performWebResearch(query, { language = 'en', extraGeminiKeys = [] } = {}) {
+/**
+ * `plan` (the caller's resolved credential plan) decides which Gemini key may
+ * ground the search: with a plan, a BYOK-only user is never searched through
+ * the platform's keys. Without one (legacy callers) the store keys and the
+ * platform pool are used as before.
+ */
+async function performWebResearch(query, { language = 'en', extraGeminiKeys = [], plan = null, signal = null } = {}) {
   const cleanQuery = String(query || '').trim().slice(0, 300);
   if (!cleanQuery) return { query: '', source: 'none', summary: null, results: [], error: 'Query is empty' };
 
   const geminiSearch = await aiPool
-    .searchWebWithGemini(cleanQuery, { language, extraGeminiKeys })
+    .searchWebWithGemini(cleanQuery, { language, extraGeminiKeys, plan, signal })
     .catch(() => null);
+  if (signal?.aborted) return { query: cleanQuery, source: 'none', summary: null, results: [], error: 'Cancelled' };
   if (geminiSearch?.answer) {
     return {
       query: cleanQuery,
@@ -410,7 +417,7 @@ async function fetchWebPage(rawUrl, { signal } = {}) {
  * Multi-angle autonomous deep research: searches multiple facets in parallel,
  * deduplicates sources, and optionally extracts text from the top public page.
  */
-async function deepResearch(topic, { language = 'en', extraGeminiKeys = [] } = {}) {
+async function deepResearch(topic, { language = 'en', extraGeminiKeys = [], plan = null, signal = null } = {}) {
   const clean = String(topic || '').trim().slice(0, 220);
   if (!clean) return { topic: '', findings: [], results: [], error: 'Research topic is required' };
 
@@ -419,7 +426,7 @@ async function deepResearch(topic, { language = 'en', extraGeminiKeys = [] } = {
     : [clean, `${clean} wholesale price suppliers`, `${clean} retail margin trends`];
 
   const settled = await Promise.all(
-    queries.map((q) => performWebResearch(q, { language, extraGeminiKeys }).catch(() => null))
+    queries.map((q) => performWebResearch(q, { language, extraGeminiKeys, plan, signal }).catch(() => null))
   );
 
   const findings = [];
@@ -441,7 +448,7 @@ async function deepResearch(topic, { language = 'en', extraGeminiKeys = [] } = {
   let topPageExcerpt = null;
   const firstHttps = results.find((r) => r.url?.startsWith('https://'));
   if (firstHttps) {
-    const page = await fetchWebPage(firstHttps.url).catch(() => null);
+    const page = signal?.aborted ? null : await fetchWebPage(firstHttps.url, { signal }).catch(() => null);
     if (page?.ok && page.excerpt) {
       topPageExcerpt = { title: page.title, url: page.url, excerpt: page.excerpt.slice(0, 1600) };
     }

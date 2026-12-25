@@ -21,8 +21,40 @@
 
 const { complete, stream, completeVision, validateKey } = require('./ai/adapters');
 const { getModelCapabilities, normalizeProviderId, getProviderMeta } = require('./ai/catalog');
-const { AIProviderError, ERROR_CODES, normalizeProviderError } = require('./ai/errors');
+const { AIProviderError, ERROR_CODES, REQUEST_SCOPED_CODES, normalizeProviderError } = require('./ai/errors');
 const { fingerprintSecret, redactSecretsFromText } = require('./cryptoSecrets');
+const { reservePlatformCall, settlePlatformCall } = require('./ai/platformUsage');
+
+function platformLimitError(step) {
+  return new AIProviderError({
+    code: ERROR_CODES.PLATFORM_LIMIT,
+    provider: step.provider,
+    model: step.model,
+    status: 429,
+    message: "This store's daily Magida Managed AI allowance is used up",
+    retryable: false,
+    source: 'platform',
+  });
+}
+
+/**
+ * Whether a failed call still cost the key's owner output tokens: the provider
+ * produced something (an empty or refused answer, or part of a stream) before
+ * it failed. Rejected, unreachable or rate-limited calls are not billed.
+ */
+function failureWasBilled(normErr, emittedChars = 0) {
+  if (emittedChars > 0) return true;
+  return (
+    normErr?.code === ERROR_CODES.EMPTY_RESPONSE ||
+    normErr?.code === ERROR_CODES.CONTENT_BLOCKED ||
+    normErr?.code === ERROR_CODES.STREAM_INTERRUPTED
+  );
+}
+
+/** A short, secret-free record of a candidate that failed before another answered. */
+function describeFailedStep(step, normErr) {
+  return { provider: step.provider, model: step.model, source: step.source, code: normErr?.code || 'unknown' };
+}
 
 const DEFAULT_KEYS = [];
 
@@ -375,7 +407,8 @@ class AIFallbackPool {
     return true;
   }
 
-  _sortCandidates(statePool, provider, model) {
+  /** Keys usable for this model now (least recently used first), and the ones cooling down. */
+  _partitionCandidates(statePool, provider, model) {
     const now = Date.now();
     const healthy = [];
     const cooling = [];
@@ -385,6 +418,12 @@ class AIFallbackPool {
       else cooling.push({ state: s, until: slotUntil });
     }
     healthy.sort((a, b) => a.lastUsed - b.lastUsed);
+    return { healthy, cooling };
+  }
+
+  _sortCandidates(statePool, provider, model) {
+    const now = Date.now();
+    const { healthy, cooling } = this._partitionCandidates(statePool, provider, model);
     // If healthy candidates exist, ONLY return healthy ones so cooled/broken slots are actually skipped!
     if (healthy.length > 0) return healthy;
     // If every slot is cooling and none has a hard auth failure, allow trying the earliest-expiring one only if cooldown <= 15s
@@ -522,25 +561,37 @@ class AIFallbackPool {
   getPlatformEntries({ purpose = 'chat', routingTier = 'balanced' } = {}) {
     const providerOrder = ['gemini', 'openai', 'anthropic', 'groq', 'openrouter', 'cerebras', 'mistral', 'github'];
     const entries = [];
+    const now = Date.now();
+    const toEntry = (providerId, model, ks) => ({
+      source: 'platform',
+      provider: providerId,
+      model,
+      apiKey: ks.key,
+      keyId: `platform:${providerId}:${ks.index}`,
+      fingerprint: ks.fingerprint,
+      keyState: ks,
+      label: `Platform Key #${ks.index}`,
+    });
     for (const providerId of providerOrder) {
       const statePool = this._statePoolFor(providerId);
       if (statePool.length === 0) continue;
       const models = this._modelsFor(providerId, purpose, routingTier);
+      // A model cooling down (rate-limited, or a name the provider said does
+      // not exist) is skipped while any other model or key of this provider
+      // can answer. Only when none can is the slot that frees up first tried,
+      // so the user gets the provider's real answer rather than silence.
+      const usable = [];
+      let lastResort = null;
       for (const model of models) {
-        const candidates = this._sortCandidates(statePool, providerId, model);
-        for (const ks of candidates) {
-          entries.push({
-            source: 'platform',
-            provider: providerId,
-            model,
-            apiKey: ks.key,
-            keyId: `platform:${providerId}:${ks.index}`,
-            fingerprint: ks.fingerprint,
-            keyState: ks,
-            label: `Platform Key #${ks.index}`,
-          });
+        const { healthy, cooling } = this._partitionCandidates(statePool, providerId, model);
+        for (const ks of healthy) usable.push(toEntry(providerId, model, ks));
+        for (const c of cooling) {
+          if ((c.state.authFailedUntil || 0) > now) continue;
+          if (!lastResort || c.until < lastResort.until) lastResort = { model, ks: c.state, until: c.until };
         }
       }
+      if (usable.length > 0) entries.push(...usable);
+      else if (lastResort) entries.push(toEntry(providerId, lastResort.model, lastResort.ks));
     }
     return entries;
   }
@@ -572,6 +623,39 @@ class AIFallbackPool {
    * Execute a completion using a resolved credentialStore plan (Platform, BYOK, or Auto).
    * Never silently hides BYOK auth/quota failures when mode === 'byok'.
    */
+  /**
+   * Cool down a key only for failures that say something about the key or the
+   * provider. A cancelled call, a refused prompt or an oversized request is about
+   * this one request, and must not take a shared developer key away from every
+   * other store.
+   */
+  _recordStepFailure(step, normErr) {
+    if (!normErr || REQUEST_SCOPED_CODES.has(normErr.code)) return;
+    if (step.keyState) this._recordFailure(step.keyState, normErr, normErr.isRateLimit, step.model);
+    else this._recordByokFailure(step.provider, step.fingerprint, step.model, normErr);
+  }
+
+  /**
+   * Reserve one call from the store's daily platform allowance before a
+   * developer-funded step. Returns null when the step may run, or the error.
+   */
+  async _reservePlanStep(plan, step, state) {
+    if (step.source !== 'platform') return null;
+    if (state.platformLimited) return state.platformLimited;
+    if (await reservePlatformCall(plan?.storeId)) return null;
+    state.platformLimited = platformLimitError(step);
+    return state.platformLimited;
+  }
+
+  async _settlePlanStep(plan, step, { ok, usage = null, normErr = null, emittedChars = 0 }) {
+    if (step.source !== 'platform') return;
+    await settlePlatformCall(plan?.storeId, {
+      billed: ok || failureWasBilled(normErr, emittedChars),
+      promptTokens: usage?.promptTokens || 0,
+      completionTokens: usage?.completionTokens || 0,
+    });
+  }
+
   async executeWithPlan(plan, options = {}) {
     this.stats.totalRequests += 1;
     const routingTier =
@@ -607,6 +691,8 @@ class AIFallbackPool {
     }
 
     const errors = [];
+    const failedSteps = [];
+    const stepState = { platformLimited: null };
     let primaryError = null;
 
     for (const step of steps) {
@@ -631,6 +717,13 @@ class AIFallbackPool {
         };
       }
 
+      const limitErr = await this._reservePlanStep(plan, step, stepState);
+      if (limitErr) {
+        if (!primaryError) primaryError = limitErr;
+        if (!errors.includes(limitErr.message)) errors.push(limitErr.message);
+        continue;
+      }
+
       const startedAt = Date.now();
       try {
         const res = await complete({
@@ -651,6 +744,7 @@ class AIFallbackPool {
         const latencyMs = Date.now() - startedAt;
         if (step.keyState) this._recordSuccess(step.keyState, step.model);
         this._bumpProviderStat(step.provider, step.source);
+        await this._settlePlanStep(plan, step, { ok: true, usage: res.usage });
         const usage = this._recordTelemetry({
           usage: res.usage,
           latencyMs,
@@ -670,6 +764,9 @@ class AIFallbackPool {
           routingTier,
           usage,
           latencyMs,
+          truncated: Boolean(res.truncated),
+          finishReason: res.finishReason || null,
+          failedSteps,
           tier: step.source === 'platform' ? 1 : 0,
         };
       } catch (err) {
@@ -678,6 +775,7 @@ class AIFallbackPool {
           model: step.model,
           source: step.source,
         });
+        await this._settlePlanStep(plan, step, { ok: false, normErr });
         if (!primaryError) primaryError = normErr;
         if (normErr.code === ERROR_CODES.CANCELLED) {
           return {
@@ -693,11 +791,8 @@ class AIFallbackPool {
             tier: 3,
           };
         }
-        if (step.keyState) {
-          this._recordFailure(step.keyState, normErr, normErr.isRateLimit, step.model);
-        } else {
-          this._recordByokFailure(step.provider, step.fingerprint, step.model, normErr);
-        }
+        this._recordStepFailure(step, normErr);
+        failedSteps.push(describeFailedStep(step, normErr));
         errors.push(`${step.provider} [${step.model}]: ${normErr.message}`);
       }
     }
@@ -711,6 +806,7 @@ class AIFallbackPool {
       credentialSource: plan?.mode || 'auto',
       error: primaryError,
       errors,
+      failedSteps,
       tier: 3,
     };
   }
@@ -754,9 +850,38 @@ class AIFallbackPool {
     }
 
     const errors = [];
+    const failedSteps = [];
+    const stepState = { platformLimited: null };
     let primaryError = null;
 
     for (const step of steps) {
+      if (options.signal?.aborted) {
+        const cancelErr = new AIProviderError({
+          code: ERROR_CODES.CANCELLED,
+          provider: step.provider,
+          model: step.model,
+          status: 499,
+          message: 'Request cancelled by user',
+        });
+        return {
+          success: false,
+          cancelled: true,
+          text: null,
+          providerId: step.provider,
+          provider: step.provider,
+          model: step.model,
+          credentialSource: step.source,
+          error: cancelErr,
+          errors: [cancelErr.userMessage],
+        };
+      }
+      const limitErr = await this._reservePlanStep(plan, step, stepState);
+      if (limitErr) {
+        if (!primaryError) primaryError = limitErr;
+        if (!errors.includes(limitErr.message)) errors.push(limitErr.message);
+        continue;
+      }
+
       let emittedText = '';
       const startedAt = Date.now();
       try {
@@ -770,7 +895,9 @@ class AIFallbackPool {
           temperature: options.temperature ?? 0.2,
           maxTokens: options.maxTokens ?? 1200,
           responseJson: false,
-          timeoutMs: options.timeoutMs ?? 45_000,
+          // A long answer may legitimately stream for minutes; the stream's
+          // idle timeout (no bytes for 30s) catches a stalled provider instead.
+          timeoutMs: options.timeoutMs ?? 180_000,
           signal: options.signal || null,
           source: step.source,
           onDelta: (chunk) => {
@@ -781,6 +908,7 @@ class AIFallbackPool {
         const latencyMs = Date.now() - startedAt;
         if (step.keyState) this._recordSuccess(step.keyState, step.model);
         this._bumpProviderStat(step.provider, step.source);
+        await this._settlePlanStep(plan, step, { ok: true, usage: res.usage });
         const usage = this._recordTelemetry({
           usage: res.usage,
           latencyMs,
@@ -799,6 +927,9 @@ class AIFallbackPool {
           routingTier,
           usage,
           latencyMs,
+          truncated: Boolean(res.truncated),
+          finishReason: res.finishReason || null,
+          failedSteps,
         };
       } catch (err) {
         const normErr = normalizeProviderError(err, {
@@ -806,12 +937,9 @@ class AIFallbackPool {
           model: step.model,
           source: step.source,
         });
+        await this._settlePlanStep(plan, step, { ok: false, normErr, emittedChars: emittedText.length });
         if (!primaryError) primaryError = normErr;
-        if (step.keyState) {
-          this._recordFailure(step.keyState, normErr, normErr.isRateLimit, step.model);
-        } else {
-          this._recordByokFailure(step.provider, step.fingerprint, step.model, normErr);
-        }
+        this._recordStepFailure(step, normErr);
         // If user cancelled OR partial chunks were already streamed to client, stop cleanly without mangling output
         if (normErr.code === ERROR_CODES.CANCELLED || emittedText.length > 0) {
           return {
@@ -825,8 +953,10 @@ class AIFallbackPool {
             credentialSource: step.source,
             error: normErr,
             errors: [normErr.userMessage],
+            failedSteps,
           };
         }
+        failedSteps.push(describeFailedStep(step, normErr));
         errors.push(`${step.provider} [${step.model}]: ${normErr.message}`);
       }
     }
@@ -840,6 +970,7 @@ class AIFallbackPool {
       credentialSource: plan?.mode || 'auto',
       error: primaryError,
       errors,
+      failedSteps,
     };
   }
 
@@ -989,7 +1120,7 @@ class AIFallbackPool {
                 errors: [norm.userMessage],
               };
             }
-            if (!keyState.ephemeral) this._recordFailure(keyState, norm, norm.isRateLimit, model);
+            if (!keyState.ephemeral && !REQUEST_SCOPED_CODES.has(norm.code)) this._recordFailure(keyState, norm, norm.isRateLimit, model);
             errors.push(`${group.labelPrefix} #${keyState.index} [${model}]: ${norm.message}`);
           }
         }
@@ -1007,7 +1138,8 @@ class AIFallbackPool {
     };
   }
 
-  async searchWebWithGemini(query, { language = 'en', extraGeminiKeys = [], signal = null } = {}) {
+  async searchWebWithGemini(query, { language = 'en', extraGeminiKeys = [], signal = null, plan = null } = {}) {
+    if (plan) return this._searchWebWithPlan(query, { language, signal, plan });
     const storeGemini = this._buildExtraStates(extraGeminiKeys, 'gemini', 8);
     if (storeGemini.length === 0 && this.geminiState.length === 0) return null;
 
@@ -1042,8 +1174,56 @@ class AIFallbackPool {
         } catch (err) {
           const norm = normalizeProviderError(err, { provider: 'gemini', model });
           if (norm.code === ERROR_CODES.CANCELLED) return null;
-          if (!keyState.ephemeral) this._recordFailure(keyState, norm, norm.isRateLimit, model);
+          if (!keyState.ephemeral && !REQUEST_SCOPED_CODES.has(norm.code)) this._recordFailure(keyState, norm, norm.isRateLimit, model);
         }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Google Search grounding through a credential plan, so web research obeys the
+   * user's AI mode like every other call: BYOK-only users search with their own
+   * Gemini key or not at all, and platform searches count against the store's
+   * daily allowance. Only Gemini offers search grounding here.
+   */
+  async _searchWebWithPlan(query, { language = 'en', signal = null, plan }) {
+    if (!plan || plan.error) return null;
+    const steps = (plan.steps || []).filter((st) => st.provider === 'gemini' && getModelCapabilities('gemini', st.model).googleSearch);
+    if (steps.length === 0) return null;
+    const langName = language === 'fr' ? 'French' : 'English';
+    const stepState = { platformLimited: null };
+    for (const step of steps) {
+      if (signal?.aborted) return null;
+      if (await this._reservePlanStep(plan, step, stepState)) continue;
+      try {
+        const res = await complete({
+          provider: 'gemini',
+          model: step.model,
+          apiKey: step.apiKey,
+          googleSearch: true,
+          temperature: 0.2,
+          maxTokens: 900,
+          systemPrompt: `You are a concise retail & business research assistant. Search the web for accurate, up-to-date information and answer in ${langName}. Cite factual prices, dates, and brands carefully.`,
+          prompt: String(query || '').slice(0, 400),
+          timeoutMs: 20_000,
+          signal,
+          source: step.source,
+        });
+        if (step.keyState) this._recordSuccess(step.keyState, step.model);
+        await this._settlePlanStep(plan, step, { ok: true, usage: res.usage });
+        this.stats.webSearchGroundings += 1;
+        return {
+          answer: res.text,
+          sources: res.sources || [],
+          provider: `Gemini Search (${step.model}) [${step.label}]`,
+          credentialSource: step.source,
+        };
+      } catch (err) {
+        const norm = normalizeProviderError(err, { provider: 'gemini', model: step.model, source: step.source });
+        await this._settlePlanStep(plan, step, { ok: false, normErr: norm });
+        if (norm.code === ERROR_CODES.CANCELLED) return null;
+        this._recordStepFailure(step, norm);
       }
     }
     return null;
@@ -1227,10 +1407,16 @@ Output JSON only in this format:
     plan = null,
     signal = null,
   }) {
-    if (plan && Array.isArray(plan.steps) && plan.steps.length > 0) {
-      for (const step of plan.steps) {
+    if (plan) {
+      // A resolved plan is the user's routing decision. If it has no
+      // vision-capable step (e.g. BYOK-only with a text-only key), the answer is
+      // "no vision available", never a quiet detour through the platform keys.
+      const stepState = { platformLimited: null };
+      for (const step of Array.isArray(plan.steps) ? plan.steps : []) {
         const caps = getModelCapabilities(step.provider, step.model);
         if (!caps.vision) continue;
+        if (signal?.aborted) return null;
+        if (await this._reservePlanStep(plan, step, stepState)) continue;
         try {
           const res = await completeVision({
             provider: step.provider,
@@ -1247,18 +1433,21 @@ Output JSON only in this format:
             source: step.source,
           });
           if (step.keyState) this._recordSuccess(step.keyState, step.model);
+          await this._settlePlanStep(plan, step, { ok: true, usage: res.usage });
           this._bumpProviderStat(step.provider, step.source);
           this.stats.totalRequests += 1;
           const meta = getProviderMeta(step.provider);
           return {
             parsed: this._parseJsonText(res.text),
             provider: `${meta?.name || step.provider} Vision (${step.model}) [${step.label}]`,
+            credentialSource: step.source,
             tier: 1,
           };
         } catch (err) {
-          const norm = normalizeProviderError(err, { provider: step.provider, model: step.model });
+          const norm = normalizeProviderError(err, { provider: step.provider, model: step.model, source: step.source });
+          await this._settlePlanStep(plan, step, { ok: false, normErr: norm });
           if (norm.code === ERROR_CODES.CANCELLED) return null;
-          if (step.keyState) this._recordFailure(step.keyState, norm, norm.isRateLimit, step.model);
+          this._recordStepFailure(step, norm);
         }
       }
       this.stats.localFallback += 1;
@@ -1338,7 +1527,7 @@ Output JSON only in this format:
           } catch (err) {
             const norm = normalizeProviderError(err, { provider: group.provider, model });
             if (norm.code === ERROR_CODES.CANCELLED) return null;
-            if (!keyState.ephemeral) this._recordFailure(keyState, norm, norm.isRateLimit, model);
+            if (!keyState.ephemeral && !REQUEST_SCOPED_CODES.has(norm.code)) this._recordFailure(keyState, norm, norm.isRateLimit, model);
           }
         }
       }

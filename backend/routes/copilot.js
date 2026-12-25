@@ -431,13 +431,15 @@ router.post('/ask', requireAuth, requireManager, copilotAskLimiter, async (req, 
   const question = typeof req.body?.question === 'string' ? req.body.question.slice(0, 300) : '';
   if (!question.trim()) return res.status(400).json({ error: 'A question is required' });
 
+  // If the plan cannot be built, answer from the local rule engine rather than
+  // falling back to the platform's keys behind a BYOK-only user's back.
   const executionPlan = await resolveExecutionPlan({
     storeId: req.user.store_id,
     userId: req.user.id,
     purpose: 'chat',
     routingTier: 'fast',
     aiPool,
-  }).catch(() => null);
+  }).catch(() => ({ mode: 'auto', storeId: req.user.store_id, steps: [], error: null }));
 
   let parsed = parseQuestion(question);
   let resolvedIntent = parsed.intent;

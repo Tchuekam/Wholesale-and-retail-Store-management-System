@@ -18,6 +18,36 @@ const { fetchWebPage, deepResearch, getExchangeRates } = require('./webResearch'
 const { generateArtifact } = require('./documentGenerator');
 const { STORE_TZ: TZ } = require('./storeTime');
 
+/**
+ * The vision plan for this turn: the same credential mode as the chat (so a
+ * BYOK-only user's photo is never sent through the platform's keys), with the
+ * steps filtered to vision-capable models. Null only when there is no chat plan
+ * (legacy callers), which keeps the old store-keys-then-platform behaviour.
+ */
+async function resolveTurnVisionPlan(ctx) {
+  if (!ctx.executionPlan) return null;
+  const { resolveExecutionPlan } = require('./ai/credentialStore');
+  try {
+    return await resolveExecutionPlan({
+      storeId: ctx.storeId,
+      userId: ctx.userId,
+      requestedMode: ctx.executionPlan.mode,
+      purpose: 'vision',
+      aiPool,
+    });
+  } catch (err) {
+    console.warn('[agent] vision plan unavailable:', err?.message || err);
+    return { mode: ctx.executionPlan.mode, storeId: ctx.storeId, steps: [], error: null };
+  }
+}
+
+function noVisionMessage(plan, what) {
+  if (plan?.mode === 'byok') {
+    return `None of your own AI keys can read images, so I can't ${what}. Add a Gemini, OpenAI or Claude key in AI Settings, or switch to Magida Managed AI.`;
+  }
+  return `No AI provider that can read images is available right now, so I can't ${what}. Add GEMINI_API_KEYS or GROQ_API_KEYS on the hub, or add your own key in AI Settings.`;
+}
+
 const localDate = (col) => `(${col} AT TIME ZONE '${TZ}')::date`;
 const todaySql = () => `(now() AT TIME ZONE '${TZ}')::date`;
 
@@ -934,6 +964,8 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
       ]);
       const base64 = String(att.data).replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
       const mimeType = att.mimeType || 'image/jpeg';
+      const visionPlan = await resolveTurnVisionPlan(ctx);
+      const visionCommon = { plan: visionPlan, signal: ctx.signal || null };
 
       if (mode === 'receipt') {
         const res = await aiPool.aiScanReceiptImage({
@@ -947,8 +979,9 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
           language,
           extraGeminiKeys: ctx.extraGeminiKeys,
           extraGroqKeys: ctx.extraGroqKeys,
+          ...visionCommon,
         });
-        if (!res) return { error: 'Cloud Vision keys (Gemini or Groq) are needed to read receipt images. Add GEMINI_API_KEYS or GROQ_API_KEYS.' };
+        if (!res) return { error: noVisionMessage(visionPlan, 'read this receipt') };
         return { mode, provider: res.provider, receipt: res.receipt, navigate: '/admin/vision' };
       }
       if (mode === 'shelf') {
@@ -960,8 +993,9 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
           language,
           extraGeminiKeys: ctx.extraGeminiKeys,
           extraGroqKeys: ctx.extraGroqKeys,
+          ...visionCommon,
         });
-        if (!res) return { error: 'Cloud Vision keys (Gemini or Groq) are needed to audit shelf photos.' };
+        if (!res) return { error: noVisionMessage(visionPlan, 'audit this shelf photo') };
         return { mode, provider: res.provider, scene_summary: res.scene_summary, items: res.items, navigate: '/admin/vision' };
       }
       const res = await aiPool.aiDigitizeProductImage({
@@ -973,8 +1007,9 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
         language,
         extraGeminiKeys: ctx.extraGeminiKeys,
         extraGroqKeys: ctx.extraGroqKeys,
+        ...visionCommon,
       });
-      if (!res) return { error: 'Cloud Vision keys (Gemini or Groq) are needed to digitize product photos.' };
+      if (!res) return { error: noVisionMessage(visionPlan, 'digitize this product photo') };
       return { mode, provider: res.provider, product: res.product, navigate: '/admin/products' };
     }
 
@@ -982,13 +1017,15 @@ async function executeAdvancedTool(toolName, args, ctx, { confirmed = false, exe
     // 6. DEEP ONLINE RESEARCH, SAFE PAGE READER & LIVE FX RATES
     // =========================================================================
     case 'fetch_web_page': {
-      return fetchWebPage(args.url);
+      return fetchWebPage(args.url, { signal: ctx.signal || null });
     }
 
     case 'deep_research': {
       return deepResearch(args.topic || args.query, {
         language,
         extraGeminiKeys: ctx.extraGeminiKeys,
+        plan: ctx.executionPlan || null,
+        signal: ctx.signal || null,
       });
     }
 

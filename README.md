@@ -645,6 +645,41 @@ answer.
 Matching is whole-word with prefix matching from four characters, which matters
 in French: a substring test would match "an" (year) inside "dem**ain**".
 
+#### The AI agent: providers, own keys and approvals
+
+The chat panel on the same screen (and the floating widget) is a tool-using agent:
+it reads and changes the store through the same checks as the rest of the app
+(`backend/lib/agentEngine.js`), never with more rights than the signed-in user.
+Sellers cannot use it.
+
+- **Providers.** OpenAI, Anthropic (Claude) and Google Gemini each have their own
+  request, streaming and error handling (`backend/lib/ai/adapters.js`); Groq,
+  OpenRouter, Cerebras, Mistral and GitHub Models use the OpenAI format.
+- **Who pays.** *Magida Managed AI* uses the keys in `backend/.env`
+  (`OPENAI_API_KEYS`, `ANTHROPIC_API_KEYS`, `GEMINI_API_KEYS`, …). Each store gets a
+  daily allowance of those (`PLATFORM_AI_DAILY_CALLS_PER_STORE`, default 400 calls,
+  and `PLATFORM_AI_DAILY_TOKENS_PER_STORE`, default 2,000,000 tokens; 0 turns a
+  limit off). Calls a provider never answered are not counted. Platform keys only
+  run the models configured or listed in the catalog, never a model a user types in.
+- **Own keys (BYOK).** A manager can save their own key per provider in AI
+  settings. It is checked with the provider before it is saved, stored encrypted
+  with `CREDENTIALS_ENCRYPTION_KEY`, and only ever shown masked. In **BYOK** mode
+  the agent never falls back to platform keys. In **Auto** mode it does when the
+  user's key fails, and the answer says so.
+- **Approvals.** Bigger changes always wait for **Approve**, with a preview of
+  what will change: a price moved by more than 20%, hiding a product, bulk price
+  changes and imports, receiving a purchase order, staff, store settings and
+  devices. After
+  the agent has read outside content (an attached file or photo, a web page) or a
+  store record containing text addressed to it ("ignore previous instructions…"),
+  every change in that turn waits for approval, so planted text cannot act with
+  the reader's permissions.
+- **Reliability.** Stop and closed connections cancel the provider request; a
+  stream that goes silent for `AI_STREAM_IDLE_TIMEOUT_MS` (default 30 s) ends as
+  *partial*, never as a complete answer. Retry sends the same turn again: an answer
+  that already changed the store is shown again rather than run twice. A user can
+  run three answers at once.
+
 ### C. Purchasing (`/admin/purchasing`)
 
 Suppliers, forecast-driven reorder suggestions, purchase orders and receiving.
@@ -746,6 +781,26 @@ MAGIDA_ADMIN_EMAIL=... MAGIDA_ADMIN_PASSWORD=... node test-live-sync.mjs [baseUr
                                      # two devices on the live feed: each change reaches
                                      # the other within a second; reads, rejected writes
                                      # and sign-ins stay silent; stream is uncompressed
+```
+
+The AI agent suite starts the real server against local stand-ins for the OpenAI,
+Anthropic and Gemini APIs and checks each provider's wire format, streaming,
+cancellation, failover, own keys, approvals, the daily allowance and user
+isolation (about 150 checks). It calls no real provider, so run the agent once
+with real keys before relying on a provider:
+
+```bash
+DATABASE_URL=postgresql://... node backend/test-agent-providers.mjs
+```
+
+The agent screen has its own real-browser suite, against the same stand-ins: an answer
+streaming in and surviving a reload, a change made with a tool, Stop, a reload in the
+middle of an answer followed by Retry, the approval card, saving, using and removing an
+own key, a provider outage, two conversations at once and an expired session:
+
+```bash
+cd frontend && npm run build && cd ..
+DATABASE_URL=postgresql://... node test-e2e-agent.mjs
 ```
 
 The Mercy Pay suite runs against a local simulated gateway unless `MERCY_PAY_API_KEY` is set

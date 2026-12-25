@@ -19,6 +19,7 @@ const {
   normalizeProviderId,
   getProviderMeta,
   getModelCapabilities,
+  getProviderModels,
   SUPPORTED_PROVIDER_IDS,
   listPublicCatalog,
 } = require('./catalog');
@@ -496,10 +497,18 @@ async function resolveExecutionPlan({
     }
   };
 
+  // Developer-funded keys only run models the operator offers: the catalog's
+  // models plus whatever the pool was configured with. A user-typed model ID
+  // (say, the most expensive model a provider sells) is honoured on their own
+  // key, never on the platform's.
+  const platformModelAllowed = (provId, model) =>
+    getProviderModels(provId).some((m) => m.id === model) ||
+    platformPoolEntries.some((e) => e.provider === provId && e.model === model);
+
   const addPlatformForProvider = (provId, explicitModel = null) => {
     const entries = platformPoolEntries.filter((e) => e.provider === provId);
     for (const e of entries) {
-      if (explicitModel) {
+      if (explicitModel && platformModelAllowed(provId, explicitModel)) {
         pushStep({ ...e, model: explicitModel });
       }
       pushStep(e);
@@ -525,6 +534,7 @@ async function resolveExecutionPlan({
         preferredProvider,
         preferredModel,
         fallbackEnabled,
+        storeId,
         steps: [],
         error: new AIProviderError({
           code: ERROR_CODES.BYOK_NOT_CONFIGURED,
@@ -565,6 +575,7 @@ async function resolveExecutionPlan({
     preferredProvider,
     preferredModel,
     fallbackEnabled,
+    storeId,
     steps,
     error: null,
   };

@@ -22,6 +22,23 @@ const { aiPool } = require('../lib/aiFallbackPool');
 const { wrapRouter, parsePositiveInt, isSafeImageUrl, isValidIsoDate } = require('../middleware/asyncHandler');
 const { storeToday } = require('../lib/storeTime');
 const { encryptSecret, decryptSecret } = require('../lib/cryptoSecrets');
+const { resolveExecutionPlan } = require('../lib/ai/credentialStore');
+
+/**
+ * The caller's vision credential plan. Photo features follow the same AI mode
+ * as the assistant: a BYOK-only user's photos are never sent through the
+ * platform's keys, and platform calls count against the store's daily
+ * allowance. Store vision keys saved in Settings are part of the plan.
+ * If the plan cannot be built, no cloud vision is used (fail closed).
+ */
+async function resolveVisionPlan(req) {
+  try {
+    return await resolveExecutionPlan({ storeId: req.user.store_id, userId: req.user.id, purpose: 'vision', aiPool });
+  } catch (err) {
+    console.warn('[vision] credential plan unavailable, not using cloud vision:', err?.message || err);
+    return { mode: 'auto', storeId: req.user.store_id, steps: [], error: null };
+  }
+}
 
 const router = express.Router();
 
@@ -483,6 +500,7 @@ router.post('/analyze', requireAuth, requireManager, visionAiLimiter, async (req
     customHint: typeof prompt_hint === 'string' && prompt_hint.trim() ? prompt_hint.trim().slice(0, 220) : null,
     extraGeminiKeys: storeKeys.geminiKeys,
     extraGroqKeys: storeKeys.groqKeys,
+    plan: await resolveVisionPlan(req),
   });
 
   if (!aiResult) {
@@ -852,6 +870,7 @@ router.post('/digitize', requireAuth, requireManager, visionAiLimiter, async (re
     barcodeHint: cleanBarcodeHint,
     extraGeminiKeys: storeKeys.geminiKeys,
     extraGroqKeys: storeKeys.groqKeys,
+    plan: await resolveVisionPlan(req),
   });
 
   if (!aiResult || !aiResult.product) {
@@ -1305,6 +1324,7 @@ router.post('/receipt/scan', requireAuth, requireManager, visionAiLimiter, async
     language: language || 'en',
     extraGeminiKeys: storeKeys.geminiKeys,
     extraGroqKeys: storeKeys.groqKeys,
+    plan: await resolveVisionPlan(req),
   });
 
   if (!aiResult || !aiResult.receipt) {
@@ -2060,6 +2080,7 @@ router.post('/inspect', requireAuth, requireManager, visionAiLimiter, async (req
     language,
     extraGeminiKeys: storeKeys.geminiKeys,
     extraGroqKeys: storeKeys.groqKeys,
+    plan: await resolveVisionPlan(req),
   });
 
   if (!aiRes || !aiRes.result) {

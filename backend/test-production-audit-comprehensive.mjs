@@ -199,7 +199,7 @@ await test('Google Gemini adapter: native systemInstruction, thought filtering &
     if (url.includes('streamGenerateContent')) {
       return makeSseResponse([
         'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"secret reasoning"},{"text":"Gemini "}]}}]}\n\n',
-        'data: {"candidates":[{"content":{"parts":[{"text":"live!"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3,"totalTokenCount":11}}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"text":"live!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3,"totalTokenCount":11}}\n\n',
       ]);
     }
     return new Response(
@@ -242,6 +242,27 @@ await test('Google Gemini adapter: native systemInstruction, thought filtering &
     assert.strictEqual(s.text, 'Gemini live!');
     assert.deepStrictEqual(deltas, ['Gemini ', 'live!']);
   });
+});
+
+await test('Gemini adapter: a stream that stops before its finishReason is reported as interrupted, not complete', async () => {
+  await withMockFetch(
+    async () => makeSseResponse(['data: {"candidates":[{"content":{"parts":[{"text":"Half an ans"}]}}]}\n\n']),
+    async () => {
+      const deltas = [];
+      await assert.rejects(
+        adapters.stream({
+          provider: 'gemini',
+          model: 'gemini-3.8-flash',
+          apiKey: 'AIza_test_key_2222',
+          systemPrompt: 'Store helper',
+          prompt: 'Hello',
+          onDelta: (d) => deltas.push(d),
+        }),
+        (err) => err?.code === 'stream_interrupted'
+      );
+      assert.deepStrictEqual(deltas, ['Half an ans'], 'what did arrive was still shown as it came');
+    }
+  );
 });
 
 await test('Anthropic Claude adapter: headers, completion, SSE streaming & vision base64', async () => {
@@ -477,6 +498,7 @@ function createInMemoryDbRouter() {
     confirmations: new Map(),
     revokedTokens: new Set(),
     auditLogs: [],
+    platformUsage: new Map(),
     nextId: 100,
   };
 
@@ -692,7 +714,48 @@ function createInMemoryDbRouter() {
       return { rows: [{ id: params[0] }], rowCount: 1 };
     }
 
+    // Daily allowance for developer-funded AI (lib/ai/platformUsage.js), with
+    // the same rules as the SQL: a reservation fails once a limit is reached.
+    if (sql.startsWith('INSERT INTO ai_platform_usage (store_id, usage_date, calls) VALUES')) {
+      const sid = Number(params[0]);
+      const limitCalls = Number(params[2]);
+      const limitTokens = Number(params[3]);
+      const u = db.platformUsage.get(sid);
+      if (!u) {
+        db.platformUsage.set(sid, { calls: 1, prompt_tokens: 0, completion_tokens: 0 });
+        return { rows: [{ calls: 1 }], rowCount: 1 };
+      }
+      if ((limitCalls === 0 || u.calls < limitCalls) && (limitTokens === 0 || u.prompt_tokens + u.completion_tokens < limitTokens)) {
+        u.calls += 1;
+        return { rows: [{ calls: u.calls }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.startsWith('INSERT INTO ai_platform_usage (store_id, usage_date, calls, prompt_tokens, completion_tokens)')) {
+      const sid = Number(params[0]);
+      if (!db.platformUsage.has(sid)) db.platformUsage.set(sid, { calls: params[4] ? 1 : 0, prompt_tokens: 0, completion_tokens: 0 });
+      const u = db.platformUsage.get(sid);
+      u.prompt_tokens += Number(params[2]) || 0;
+      u.completion_tokens += Number(params[3]) || 0;
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.startsWith('UPDATE ai_platform_usage SET calls = GREATEST(calls - 1, 0)')) {
+      const u = db.platformUsage.get(Number(params[0]));
+      if (u) u.calls = Math.max(0, u.calls - 1);
+      return { rows: [], rowCount: u ? 1 : 0 };
+    }
+    if (sql.includes('FROM ai_platform_usage WHERE store_id = $1')) {
+      const u = db.platformUsage.get(Number(params[0]));
+      return { rows: u ? [{ calls: u.calls, tokens: u.prompt_tokens + u.completion_tokens }] : [], rowCount: u ? 1 : 0 };
+    }
+
     // Messages
+    if (sql.includes("FROM agent_messages WHERE conversation_id = $1 AND store_id = $2 AND client_turn_id = $3 AND role = 'assistant'")) {
+      const found = db.messages.find(
+        (m) => m.conversation_id === params[0] && m.store_id === Number(params[1]) && m.client_turn_id === params[2] && m.role === 'assistant'
+      );
+      return { rows: found ? [{ ...found }] : [], rowCount: found ? 1 : 0 };
+    }
     if (sql.includes('FROM agent_messages WHERE conversation_id = $1 AND store_id = $2 AND client_turn_id = $3 AND role = $4')) {
       const found = db.messages.find(
         (m) => m.conversation_id === params[0] && m.store_id === Number(params[1]) && m.client_turn_id === params[2] && m.role === params[3]
@@ -925,7 +988,8 @@ try {
       assert.strictEqual(body.stream, true, 'Conversational turn must stream live SSE tokens');
       return makeSseResponse([
         'data: {"choices":[{"delta":{"content":"Welcome "}}]}\n\n',
-        'data: {"choices":[{"delta":{"content":"to Magida AI!"}}],"usage":{"prompt_tokens":25,"completion_tokens":6,"total_tokens":31}}\n\n',
+        'data: {"choices":[{"delta":{"content":"to Magida AI!"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":" Ready."},"finish_reason":"stop"}],"usage":{"prompt_tokens":25,"completion_tokens":8,"total_tokens":33}}\n\n',
         'data: [DONE]\n\n',
       ]);
     }, async () => {
@@ -937,10 +1001,13 @@ try {
       assert.strictEqual(streamRes.status, 200);
       assert.strictEqual(seenAuth, 'Bearer sk-platform-dev-managed-key-999999', 'Must route via developer-managed server key');
       const deltas = streamRes.events.filter((e) => e.event === 'delta').map((e) => e.data.text);
-      assert.deepStrictEqual(deltas, ['Welcome ', 'to Magida AI!']);
+      // The start of a quick-chat reply is held until it shows whether the
+      // model asked for the store's tools instead (lib/agentEngine.js); after
+      // that, each piece is passed on as it arrives.
+      assert.deepStrictEqual(deltas, ['Welcome to Magida AI!', ' Ready.']);
       const doneEvt = streamRes.events.find((e) => e.event === 'done');
       assert.ok(doneEvt, 'Must emit final done event');
-      assert.strictEqual(doneEvt.data.response.reply, 'Welcome to Magida AI!');
+      assert.strictEqual(doneEvt.data.response.reply, 'Welcome to Magida AI! Ready.');
       assert.strictEqual(doneEvt.data.response.credential_source, 'platform');
       savedConvId = doneEvt.data.response.conversation_id;
       assert.ok(savedConvId);
@@ -955,7 +1022,7 @@ try {
     assert.strictEqual(detailRes.status, 200);
     assert.strictEqual(detailRes.data.messages.length, 2, 'Must store exactly 1 user + 1 assistant message (no streaming duplication!)');
     assert.strictEqual(detailRes.data.messages[1].status, 'completed');
-    assert.strictEqual(detailRes.data.messages[1].content, 'Welcome to Magida AI!');
+    assert.strictEqual(detailRes.data.messages[1].content, 'Welcome to Magida AI! Ready.');
   });
 
   // Scenarios 5, 6, 7: Connect & validate OpenAI, Gemini, and Anthropic Claude BYOK keys

@@ -8,6 +8,7 @@ const cors = require('cors');
 const compression = require('compression');
 
 const { runMigrations } = require('./lib/migrate');
+const { closeInterruptedTurns } = require('./lib/agentConversations');
 const { rotateCredentialsOnStartup } = require('./lib/credentialRotation');
 const { usesDedicatedEncryptionKey } = require('./lib/cryptoSecrets');
 const { startHubDiscovery, stopHubDiscovery, getHubInfo, getLocalIPv4Addresses } = require('./lib/discovery');
@@ -374,6 +375,11 @@ async function startServer() {
 
   // 1. Auto-run database schema migrations idempotently
   await runMigrations();
+
+  // 1a. Agent answers that were still being written when the server last
+  //     stopped can never finish; close them so the app stops waiting on them.
+  const interrupted = await closeInterruptedTurns();
+  if (interrupted > 0) console.log(`[agent] Closed ${interrupted} answer(s) interrupted by the last shutdown.`);
 
   // 1b. Move stored payment/AI keys onto the current encryption key, and say
   //     loudly if any can no longer be decrypted (see lib/credentialRotation.js).

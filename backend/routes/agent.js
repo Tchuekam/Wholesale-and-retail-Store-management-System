@@ -10,6 +10,7 @@ const { scanProactiveIntelligence, buildBusinessContextSnapshot } = require('../
 const { encryptSecret, decryptSecret } = require('../lib/cryptoSecrets');
 const { normalizeProviderId, getProviderMeta } = require('../lib/ai/catalog');
 const { validateKey } = require('../lib/ai/adapters');
+const { getPlatformUsage } = require('../lib/ai/platformUsage');
 const {
   getUserPreferences,
   saveUserPreferences,
@@ -28,17 +29,52 @@ const {
 
 const router = express.Router();
 
+// Signed-in routes count per user (see createRateLimiter on shared addresses).
+const perUserKey = (req) => (req.user?.id ? `user:${req.user.store_id}:${req.user.id}` : null);
+
 const agentRateLimiter = createRateLimiter({
   windowMs: 5 * 60 * 1000,
   max: 60,
   message: 'AI Agent rate limit reached. Please wait a moment and try again.',
+  keyGenerator: perUserKey,
 });
 
 const credentialRateLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
   max: 40,
   message: 'Too many AI credential requests. Please wait a moment before trying again.',
+  keyGenerator: perUserKey,
 });
+
+// How many agent turns one user may have running at once. Each holds a provider
+// connection and a database client for its tools; a stuck client retrying in a
+// loop must not be able to starve the hub.
+const MAX_CONCURRENT_TURNS_PER_USER = 3;
+const runningTurns = new Map();
+
+function acquireTurnSlot(req, res, next) {
+  const key = perUserKey(req) || 'anonymous';
+  const running = runningTurns.get(key) || 0;
+  if (running >= MAX_CONCURRENT_TURNS_PER_USER) {
+    res.setHeader('Retry-After', '5');
+    return res.status(429).json({
+      error: 'You already have several AI requests running. Wait for one to finish, or stop it, and try again.',
+      code: 'too_many_concurrent_turns',
+    });
+  }
+  runningTurns.set(key, running + 1);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    const left = (runningTurns.get(key) || 1) - 1;
+    if (left <= 0) runningTurns.delete(key);
+    else runningTurns.set(key, left);
+  };
+  // 'close' fires once the response is finished or the client went away.
+  res.on('close', release);
+  next();
+}
 
 function sanitizeAttachment(attachment) {
   if (!attachment || typeof attachment !== 'object') return null;
@@ -65,7 +101,7 @@ function sanitizeAttachment(attachment) {
 // ============================================================================
 
 // POST /api/agent/chat — Autonomous omnipresent AI agent turn (JSON response)
-router.post('/chat', requireAuth, requireManager, agentRateLimiter, async (req, res) => {
+router.post('/chat', requireAuth, requireManager, agentRateLimiter, acquireTurnSlot, async (req, res) => {
   const {
     message,
     history,
@@ -107,13 +143,13 @@ router.post('/chat', requireAuth, requireManager, agentRateLimiter, async (req, 
   });
 
   if (result?.error && result?.status) {
-    return res.status(result.status).json({ error: result.error });
+    return res.status(result.status).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
   }
   res.json(result);
 });
 
 // POST /api/agent/chat/stream — Real-time Server-Sent Events (SSE) agent execution
-router.post('/chat/stream', requireAuth, requireManager, agentRateLimiter, async (req, res) => {
+router.post('/chat/stream', requireAuth, requireManager, agentRateLimiter, acquireTurnSlot, async (req, res) => {
   const {
     message,
     history,
@@ -153,13 +189,10 @@ router.post('/chat/stream', requireAuth, requireManager, agentRateLimiter, async
     }
   };
 
-  req.on('close', () => {
-    if (!res.writableEnded) {
-      closed = true;
-      abortCtrl.abort(new Error('Request cancelled by client'));
-    }
-  });
-
+  // Listen on the response, not the request: by the time this handler runs the
+  // JSON body has been read and the request stream has already closed, so
+  // req 'close' never fires on a disconnect and Stop would never reach the
+  // provider. The response's 'close' fires when the client goes away.
   const keepalive = setInterval(() => {
     if (!closed && !res.writableEnded) {
       try {
@@ -170,6 +203,14 @@ router.post('/chat/stream', requireAuth, requireManager, agentRateLimiter, async
     }
   }, 15_000);
   keepalive.unref?.();
+
+  res.on('close', () => {
+    clearInterval(keepalive);
+    if (!res.writableEnded) {
+      closed = true;
+      abortCtrl.abort(new Error('Request cancelled by client'));
+    }
+  });
 
   try {
     const result = await runAgentTurn({
@@ -197,7 +238,7 @@ router.post('/chat/stream', requireAuth, requireManager, agentRateLimiter, async
     });
 
     if (result?.error && result?.status) {
-      sendSse('error', { code: 'bad_request', status: result.status, message: result.error });
+      sendSse('error', { code: result.code || 'bad_request', status: result.status, message: result.error });
     }
   } catch (err) {
     if (!closed) {
@@ -638,6 +679,8 @@ router.get('/status', requireAuth, requireManager, async (req, res) => {
     preferences: overview?.preferences || null,
     platform_ai_available: overview?.platform_ai_available ?? status.platformAvailable,
     byok_ai_available: overview?.byok_ai_available ?? false,
+    // Today's use of developer-funded AI by this store, against its allowance.
+    platform_usage: await getPlatformUsage(req.user.store_id),
   });
 });
 

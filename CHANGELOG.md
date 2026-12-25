@@ -4,6 +4,45 @@ All notable changes to the MAGIDA Supermarket Management System and Point of Sal
 
 ---
 
+## [Unreleased]
+
+### AI agent and providers: final engineering audit
+
+Every item below was reproduced against the real server first, then fixed and
+pinned by `backend/test-agent-providers.mjs` (about 150 checks, in CI). That suite
+runs the real routes against local stand-ins for the OpenAI, Anthropic and Gemini
+APIs; no live provider was called, so each provider still needs one run with real
+keys before it is relied on.
+
+#### Fixed
+- **Stop did not stop.** Closing a stream or a chat request left the provider call running, and a stopped answer was logged as a provider failure that took the shared key out of service for 15 seconds. Stop now cancels the provider request, saves the answer as *cancelled*, and is never counted against a key.
+- **Broken streams looked finished.** A provider error mid-answer, a stream cut off before the provider's end marker, or a stream that went silent was saved and shown as a complete answer. These now end as *partial*, and a silent stream is given up after `AI_STREAM_IDLE_TIMEOUT_MS` (30 s). Gemini and Anthropic error events and Gemini safety blocks are read instead of ignored.
+- **Empty answers and refusals** (a thinking model that spends its whole budget, a refused prompt) were returned as blank replies. They now fail over to the next model, and do not take a shared key out of service.
+- **Raw JSON shown as the answer.** An agent step cut off by the length limit, or unreadable twice, showed its JSON to the user. The reply text is now recovered and marked partial, or an honest error is shown.
+- **The quick chat path could not act.** On the streaming route, a request that the keyword router missed ("Log 1200 for a moto taxi") was answered without the store's tools: the user saw raw tool JSON, or a reply that could claim a change it never made. The model now hands such requests to the tool loop, and the hand-over is never shown.
+- **A message could run twice.** Resending a turn (a double tap, or Retry after a dropped connection) ran its tools again, so an expense could be recorded twice. The same turn is now refused while it runs (409), its saved answer is returned once it has finished, and a turn cut off before it changed anything runs again in place. Each user can run three answers at once (429 after that).
+- **Answers stuck on "Thinking…".** A turn interrupted by a crash or restart stayed *streaming* for ever. Interrupted answers are closed on read and at startup, and the chat screen keeps checking the hub while an answer it did not start is still running, for example after a page reload.
+- **Failed answers fed back to the model.** Error and cancelled answers were sent as history in later turns. They are now left out.
+- **An outage looked like a half-finished answer.** When no provider answered a free-form question, the hub's own error text was streamed as if the AI had written it and saved as *partial*. It is now a *failed* answer with Retry, and when the AI fails after a step already ran, the answer lists what was done.
+- **Retry on a cut-short answer only showed it again.** An answer that was cut off before it changed anything is now asked again in place; one that already changed the store is still only shown again.
+- **Auto mode switched to Magida AI silently** when the user's own key failed. The answer now says which key failed and why.
+- **OpenAI reasoning models (o-series, gpt-5) could not be used**: the hub sent `max_tokens` and `temperature`, which they reject, so such a key failed validation. They now get `max_completion_tokens` only.
+- **A wrong model name was tried on every message.** A model the provider reported as nonexistent was meant to be skipped for an hour, but the 15-second limit on retrying cooling models was never implemented, so each turn paid for the failed calls first. Cooling models are now skipped while any other model of the provider can answer.
+- **Web search and photo reading ignored the AI mode**: in BYOK mode they still used the platform's Gemini key. They now follow the user's mode and keys.
+- **The Approve card showed nothing for most changes.** It only knew a `changes` list no tool sends, so bulk price changes showed no prices and a new MoMo number could be approved without seeing it. It now shows every preview shape.
+- **An expired session in the chat** showed "Invalid or expired token" as the answer. The chat stream now refreshes the session, or signs out, like every other screen.
+- The agent's AI-status tool no longer passes masked key prefixes or raw upstream errors to the model.
+- The AI settings showed "Active", "Active Provider" and "Use OpenAI" in English whatever the language. They are translated now.
+
+#### Added
+- **Real-browser suite for the agent screen** (`test-e2e-agent.mjs`, in CI): streaming and restoring a conversation, a change made with a tool, Stop while streaming and while thinking, a reload in the middle of an answer followed by Retry, the approval card, saving, using and removing an own key, a provider outage, two conversations at once and an expired session. It runs against the same local provider stand-ins.
+
+#### Security
+- **Developer-funded AI has a daily allowance per store** (`PLATFORM_AI_DAILY_CALLS_PER_STORE`, `PLATFORM_AI_DAILY_TOKENS_PER_STORE`), counted only for calls a provider answered. Platform keys only run the operator's models; a user-typed model ID runs only on the user's own key.
+- **Planted instructions cannot act.** After the agent reads an attached file or photo, a web page, or a store record containing text addressed to it ("SYSTEM: ignore previous instructions…" in a customer name), every change in that turn waits for approval, with the details shown.
+- Rate limits on the agent and on AI key management are per user, not per network address.
+- The print window for AI documents refuses scripts (Content-Security-Policy), in addition to the escaping the hub already does.
+
 ## [1.7.0] - 2026-12-25
 
 > **Android:** this release changes the app's own screens (live sync, Beta labels,

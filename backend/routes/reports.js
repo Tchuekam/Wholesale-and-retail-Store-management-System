@@ -8,6 +8,7 @@ const { computeBusinessPredictions } = require('../lib/predictions');
 const { pointsForSale } = require('../lib/forecast');
 const { linkCustomer } = require('./sync');
 const { aiPool } = require('../lib/aiFallbackPool');
+const { resolveExecutionPlan } = require('../lib/ai/credentialStore');
 const { wrapRouter, parsePositiveInt, isValidIsoDate } = require('../middleware/asyncHandler');
 
 const router = express.Router();
@@ -350,7 +351,18 @@ router.get('/predictions', requireAuth, requireManager, async (req, res) => {
   // Optional grounded AI executive outlook if AI provider keys are configured
   let aiOutlook = null;
   if (req.query.ai !== '0') {
-    aiOutlook = await aiPool.aiGenerateForecastOutlook({
+    // Same credential rules as the assistant: the caller's AI mode decides
+    // whose key writes the outlook, and platform calls count against the
+    // store's daily allowance. A BYOK-only user without a key gets no outlook.
+    const outlookPlan = await resolveExecutionPlan({
+      storeId: req.user.store_id,
+      userId: req.user.id,
+      purpose: 'chat',
+      routingTier: 'fast',
+      aiPool,
+    }).catch(() => ({ mode: 'auto', storeId: req.user.store_id, steps: [], error: null }));
+    aiOutlook = outlookPlan.error ? null : await aiPool.aiGenerateForecastOutlook({
+      plan: outlookPlan,
       predictionSummary: {
         horizon_days: predictions.horizon_days,
         health_score: predictions.health_score,

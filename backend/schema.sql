@@ -1179,6 +1179,18 @@ ALTER TABLE ai_user_preferences DROP CONSTRAINT IF EXISTS ai_user_preferences_mo
 ALTER TABLE ai_user_preferences ADD CONSTRAINT ai_user_preferences_mode_check
   CHECK (credential_mode IN ('platform', 'byok', 'auto'));
 
+-- Daily per-store usage of developer-funded (Magida Managed) AI, so one store
+-- cannot spend the shared platform budget (see lib/ai/platformUsage.js).
+CREATE TABLE IF NOT EXISTS ai_platform_usage (
+  store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  usage_date DATE NOT NULL,
+  calls INTEGER NOT NULL DEFAULT 0,
+  prompt_tokens BIGINT NOT NULL DEFAULT 0,
+  completion_tokens BIGINT NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (store_id, usage_date)
+);
+
 -- Persistent, owner-isolated AI Agent conversations.
 CREATE TABLE IF NOT EXISTS agent_conversations (
   id TEXT PRIMARY KEY,

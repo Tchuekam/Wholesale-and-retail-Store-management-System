@@ -106,6 +106,9 @@ jobs:
           # Without MERCY_PAY_API_KEY this runs against a local simulated gateway.
           node test-mercy-pay.mjs
           node test-credential-encryption.mjs
+          # The AI agent and its providers, against local stand-ins for the
+          # OpenAI, Anthropic and Gemini APIs. No real provider is called.
+          node test-agent-providers.mjs
 
       # A real hub on its own fresh database, driven over HTTP the way a shop's
       # devices drive it: the admin -> seller -> admin round trip, and live sync
@@ -142,6 +145,14 @@ jobs:
         env:
           DATABASE_URL: postgresql://magida:magida_ci_password@127.0.0.1:5432/magida_test
         run: node test-e2e-browser.mjs
+
+      # The AI agent screen in Chromium against local stand-ins for the
+      # OpenAI, Anthropic and Gemini APIs: streaming, Stop, reload, Retry,
+      # approvals, own keys, two conversations at once, expired sessions.
+      - name: Real-Browser AI Agent Suite
+        env:
+          DATABASE_URL: postgresql://magida:magida_ci_password@127.0.0.1:5432/magida_test
+        run: node test-e2e-agent.mjs
 
       - name: Verify Backend Version Helpers
         run: |
