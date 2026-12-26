@@ -329,7 +329,7 @@ function Metric({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0">
       <div className="text-[11px] text-ink/40 truncate">{label}</div>
-      <div className="font-semibold text-sm tabular-nums truncate">{value}</div>
+      <div className="font-semibold text-sm tabular-nums break-words">{value}</div>
     </div>
   );
 }
@@ -389,7 +389,7 @@ function PasswordField({
           {copied ? <Check size={16} className="text-success" /> : <Copy size={16} />}
         </button>
       </div>
-      <button type="button" onClick={() => onChange(suggestPassword())} className="text-xs font-semibold text-ink-900 underline mt-1.5">
+      <button type="button" onClick={() => onChange(suggestPassword())} className="text-xs font-semibold text-ink-900 underline py-1.5 -mb-1.5">
         {t('staff.suggestPassword')}
       </button>
     </div>
@@ -1053,7 +1053,7 @@ function SummaryTile({ label, value, small = false }: { label: string; value: st
   return (
     <div className="inset-well p-3 text-center min-w-0">
       <div className="text-[11px] text-ink/50 truncate">{label}</div>
-      <div className={`${small ? 'text-xs font-semibold mt-1' : 'font-display font-bold text-lg'} text-ink-900 tabular-nums truncate`}>
+      <div className={`${small ? 'text-xs font-semibold mt-1' : 'font-display font-bold text-lg'} text-ink-900 tabular-nums break-words`}>
         {value}
       </div>
     </div>

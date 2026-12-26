@@ -387,10 +387,14 @@ export default function Purchasing() {
                       {t('purchasing.lineCount', { count: o.line_count })}
                     </div>
                   </div>
-                  <span className={`badge ${STATUS_TONE[o.status] || 'badge-neutral'} shrink-0`}>
-                    {t(`purchasing.status_${o.status}` as TranslationKey)}
-                  </span>
-                  <div className="text-sm font-bold tabular-nums shrink-0">{formatMoney(o.expected_total)}</div>
+                  {/* On a phone the status sits under the amount, so the order's
+                      reference keeps enough room to be read. */}
+                  <div className="shrink-0 flex flex-col items-end gap-1 sm:flex-row-reverse sm:items-center sm:gap-3">
+                    <div className="text-sm font-bold tabular-nums">{formatMoney(o.expected_total)}</div>
+                    <span className={`badge ${STATUS_TONE[o.status] || 'badge-neutral'}`}>
+                      {t(`purchasing.status_${o.status}` as TranslationKey)}
+                    </span>
+                  </div>
                   <ChevronRight size={16} className="text-ink/20 shrink-0" />
                 </button>
               ))}

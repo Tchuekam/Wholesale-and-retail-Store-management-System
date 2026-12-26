@@ -374,14 +374,17 @@ export default function Products() {
             ))}
           </div>
 
-          {/* Desktop: dense table. */}
-          <div className="card overflow-hidden hidden lg:block">
+          {/* Desktop: dense table. Between 1024 and 1280 px there is no room for
+              separate category and supplier columns, so they sit under the
+              product's name; the card scrolls sideways rather than clip a
+              column if a name is still too long. */}
+          <div className="card overflow-x-auto hidden lg:block">
             <table className="w-full text-sm">
               <thead>
                 <tr className="text-left text-ink/40 text-xs border-b border-black/5">
                   <th scope="col" className="px-4 py-3 font-semibold">{t('products.colProduct')}</th>
-                  <th scope="col" className="px-4 py-3 font-semibold">{t('products.category')}</th>
-                  <th scope="col" className="px-4 py-3 font-semibold">{t('products.supplier')}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold hidden xl:table-cell">{t('products.category')}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold hidden xl:table-cell">{t('products.supplier')}</th>
                   <th scope="col" className="px-4 py-3 font-semibold text-right">{t('products.colCost')}</th>
                   <th scope="col" className="px-4 py-3 font-semibold text-right">{t('products.colPrice')}</th>
                   <th scope="col" className="px-4 py-3 font-semibold text-right">{t('products.stock')}</th>
@@ -406,14 +409,19 @@ export default function Products() {
                           <div className="text-xs text-ink/40">
                             {[p.sku, p.barcode].filter(Boolean).join(' · ') || '—'}
                           </div>
+                          {(p.category_name || p.supplier) && (
+                            <div className="xl:hidden text-xs text-ink/60">
+                              {[p.category_name, p.supplier].filter(Boolean).join(' · ')}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </td>
-                    <td className="px-4 py-3 text-ink/60">{p.category_name || '—'}</td>
-                    <td className="px-4 py-3 text-ink/60">{p.supplier || '—'}</td>
-                    <td className="px-4 py-3 text-right text-ink/60 tabular-nums">{formatMoney(p.cost)}</td>
-                    <td className="px-4 py-3 text-right font-semibold tabular-nums">{formatMoney(p.price)}</td>
-                    <td className="px-4 py-3 text-right tabular-nums">
+                    <td className="px-4 py-3 text-ink/60 hidden xl:table-cell">{p.category_name || '—'}</td>
+                    <td className="px-4 py-3 text-ink/60 hidden xl:table-cell">{p.supplier || '—'}</td>
+                    <td className="px-4 py-3 text-right text-ink/60 tabular-nums whitespace-nowrap">{formatMoney(p.cost)}</td>
+                    <td className="px-4 py-3 text-right font-semibold tabular-nums whitespace-nowrap">{formatMoney(p.price)}</td>
+                    <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
                       <StockLabel product={p} t={t} />
                     </td>
                     <td className="px-4 py-3">

@@ -257,7 +257,7 @@ export default function Customers() {
         subtitle={t('customers.subtitle')}
         actions={
           <>
-            <button onClick={() => setAdding(true)} className="btn-secondary !py-2 !px-3 !min-h-[40px] text-xs">
+            <button onClick={() => setAdding(true)} aria-label={t('customers.add')} title={t('customers.add')} className="btn-secondary !py-2 !px-3 !min-h-[40px] text-xs">
               <UserPlus size={14} /> <span className="hidden sm:inline">{t('customers.add')}</span>
             </button>
             <button onClick={() => load()} disabled={loading} className="btn-ghost !py-2 !px-3 !min-h-[40px] text-xs">
@@ -716,7 +716,7 @@ function AddCustomer({ onClose, onDone }: { onClose: () => void; onDone: () => v
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 sm:p-4" onClick={onClose}>
       <form
         onSubmit={save}
-        className="bg-white w-full sm:max-w-sm rounded-t-2xl sm:rounded-2xl p-4 space-y-3"
+        className="bg-white w-full sm:max-w-sm rounded-t-2xl sm:rounded-2xl max-h-[92dvh] overflow-y-auto p-4 space-y-3"
         onClick={(e) => e.stopPropagation()}
       >
         <h2 className="font-display font-bold">{t('customers.add')}</h2>

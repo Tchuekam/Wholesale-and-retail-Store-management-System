@@ -86,7 +86,7 @@ export async function readSse(res, { onEvent } = {}) {
   return events;
 }
 
-export async function startAgentHub({ env = {}, label = 'agent', owner = null } = {}) {
+export async function startAgentHub({ env = {}, label = 'agent', owner = null, storeName = 'Agent Test Shop' } = {}) {
   const sourceUrl = process.env.DATABASE_URL;
   if (!sourceUrl) throw Object.assign(new Error('DATABASE_URL is not set'), { skip: true });
 
@@ -214,7 +214,7 @@ export async function startAgentHub({ env = {}, label = 'agent', owner = null } 
   }
 
   const ownerCreds = owner || { name: 'Agent Owner', email: `owner-${crypto.randomBytes(3).toString('hex')}@agent.test`, password: 'agent-secret-123' };
-  const setup = await api('/setup/init', { method: 'POST', body: { store: { name: 'Agent Test Shop' }, owner: ownerCreds } });
+  const setup = await api('/setup/init', { method: 'POST', body: { store: { name: storeName }, owner: ownerCreds } });
   if (setup.status >= 300 || !setup.body?.token) {
     await stopServer();
     await mock.close().catch(() => {});

@@ -45,12 +45,16 @@ import {
   Check,
   AlertTriangle,
   ShieldCheck,
+  Info,
 } from 'lucide-react';
 import { api, buildIdentityHeaders, recoverFromUnauthorized } from '../lib/api';
 import { getApiBase } from '../lib/serverUrl';
 import { useAuth } from '../lib/auth';
 import { useI18n, type TranslationKey } from '../lib/i18n';
 import { useToast } from './ui/Toast';
+import { MarkdownText } from './ui/MarkdownText';
+import { markdownToPlainText } from '../lib/markdown';
+import { toolActivity, toolActivityKey } from '../lib/agentActivity';
 
 export interface AgentArtifact {
   filename: string;
@@ -85,6 +89,21 @@ export interface AgentConfirmation {
   summary: string;
   preview?: unknown;
   resolved?: 'approved' | 'cancelled';
+}
+
+/**
+ * The card for a change that needs approval can arrive twice: as soon as the
+ * change is prepared, and again with the finished answer. The user may
+ * approve or cancel in between, so a later copy of the same card must not
+ * bring the buttons back.
+ */
+export function mergeConfirmation(
+  current: AgentConfirmation | null | undefined,
+  incoming: AgentConfirmation | null | undefined
+): AgentConfirmation | null {
+  if (!incoming) return current ?? null;
+  if (current?.resolved && current.token === incoming.token) return { ...incoming, resolved: current.resolved };
+  return incoming;
 }
 
 export interface AgentVisual {
@@ -309,6 +328,28 @@ const SKILL_PROMPTS: Record<string, TranslationKey> = {
   documents: 'agent.qExecPack',
   memory: 'agent.qMemories',
 };
+
+/**
+ * The steps under an answer, one per activity: three product searches read as
+ * "Looking up products ×3", not three chips. A step failed if any of its
+ * tool calls failed, and is still running while any of them is.
+ */
+function groupAgentSteps(tools: AgentToolLog[] | undefined) {
+  const groups: { activity: string; status: string; tools: string[]; count: number }[] = [];
+  for (const tl of tools || []) {
+    const activity = toolActivity(tl.tool);
+    let group = groups.find((g) => g.activity === activity);
+    if (!group) {
+      group = { activity, status: 'ok', tools: [], count: 0 };
+      groups.push(group);
+    }
+    group.count += 1;
+    if (!group.tools.includes(tl.tool)) group.tools.push(tl.tool);
+    if (tl.status === 'error') group.status = 'error';
+    else if (tl.status === 'running' && group.status !== 'error') group.status = 'running';
+  }
+  return groups;
+}
 
 function downloadArtifact(artifact: AgentArtifact) {
   const blob = new Blob([artifact.content], { type: artifact.mime_type || 'text/plain;charset=utf-8' });
@@ -619,6 +660,17 @@ export function AgentChatPanel({
   const [listening, setListening] = useState(false);
   const [voiceReplyEnabled, setVoiceReplyEnabled] = useState(true);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  // Which answers show their technical details (the AI that answered, tokens,
+  // time). Hidden by default: a shop owner reads the answer, not the telemetry.
+  const [detailsShown, setDetailsShown] = useState<Set<string>>(() => new Set());
+  const toggleDetails = useCallback((id: string) => {
+    setDetailsShown((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
 
   const recognitionRef = useRef<any>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -670,10 +722,12 @@ export function AgentChatPanel({
 
   const speakText = useCallback(
     (text: string, msgId: string) => {
-      if (!ttsSupported || !text.trim()) return;
+      // Read the words, not the Markdown marks ("asterisk asterisk…").
+      const spoken = markdownToPlainText(text);
+      if (!ttsSupported || !spoken.trim()) return;
       try {
         window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(text);
+        const utter = new SpeechSynthesisUtterance(spoken);
         utter.lang = language === 'fr' ? 'fr-FR' : 'en-US';
         utter.rate = 1.04;
         utter.onend = () => setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
@@ -1295,7 +1349,7 @@ export function AgentChatPanel({
           visuals: res.visuals || [],
           citations: res.citations || [],
           actions: res.actions || [],
-          pending_confirmation: res.pending_confirmation ?? cur.pending_confirmation ?? null,
+          pending_confirmation: mergeConfirmation(cur.pending_confirmation, res.pending_confirmation),
           suggestions: res.suggestions || [],
         }));
         if (opts?.voiceTriggered && voiceReplyEnabled && (res.spoken_reply || res.reply) && res.status !== 'cancelled') {
@@ -1426,7 +1480,7 @@ export function AgentChatPanel({
             } else if (evtName === 'confirmation_required' && data.pending_confirmation) {
               updateMessageInThread(currentThreadId, botMsgId, (cur) => ({
                 ...cur,
-                pending_confirmation: data.pending_confirmation,
+                pending_confirmation: mergeConfirmation(cur.pending_confirmation, data.pending_confirmation),
               }));
             } else if (evtName === 'done' && data.response) {
               applyFinalResponse(data.response);
@@ -1692,7 +1746,7 @@ export function AgentChatPanel({
       : null;
     const modeTag =
       prefs.credential_mode === 'byok'
-        ? 'BYOK'
+        ? t('agent.modeByokShort')
         : prefs.credential_mode === 'platform'
           ? t('agent.modePlatform')
           : t('agent.modeAuto');
@@ -1735,7 +1789,7 @@ export function AgentChatPanel({
             <button
               type="button"
               onClick={() => setActiveModal('pool')}
-              className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline shrink-0"
+              className="tap-target text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline shrink-0"
             >
               {t('agent.ribbonAction')}
             </button>
@@ -2104,8 +2158,11 @@ export function AgentChatPanel({
 
         {/* BODY: Either Centered Serene Orb Hero OR Active Conversation Stream */}
         {isHeroEmpty ? (
-          <div className="flex-1 overflow-y-auto flex flex-col items-center justify-center px-4 sm:px-8 py-8">
-            <div className={`w-full ${compact ? 'max-w-md' : 'max-w-2xl'} mx-auto flex flex-col items-center space-y-6`}>
+          <div className="flex-1 overflow-y-auto flex flex-col items-center px-4 sm:px-8 py-8">
+            {/* my-auto, not justify-center: centred when it fits, and when it
+                does not (a short screen) it starts at the top instead of
+                pushing the orb and greeting out of reach above the toolbar. */}
+            <div className={`w-full ${compact ? 'max-w-md' : 'max-w-2xl'} mx-auto my-auto flex flex-col items-center space-y-6`}>
               {/* Sculptural Luminous MAGIDA Orb */}
               <div
                 className={`magida-orb ${compact ? 'w-16 h-16' : 'w-20 h-20 sm:w-24 sm:h-24'}`}
@@ -2167,7 +2224,7 @@ export function AgentChatPanel({
                       onClick={() => void loadProactiveAlerts(true)}
                       disabled={proactiveLoading}
                       aria-label={t('agent.proactiveRefresh')}
-                      className="text-stone-400 hover:text-stone-800 dark:hover:text-stone-100 transition p-1"
+                      className="text-stone-400 hover:text-stone-800 dark:hover:text-stone-100 transition p-2 -m-1"
                     >
                       <RefreshCw size={12} className={proactiveLoading ? 'animate-spin' : ''} />
                     </button>
@@ -2299,13 +2356,18 @@ export function AgentChatPanel({
                           )}
 
                           {msg.content ? (
-                            <div className="text-sm leading-relaxed text-ink-900 dark:text-ink-50 whitespace-pre-wrap break-words">
-                              {msg.content}
-                            </div>
+                            <MarkdownText
+                              text={msg.content}
+                              className="text-sm leading-relaxed text-ink-900 dark:text-ink-50"
+                              onInternalLink={(path) => {
+                                navigate(path);
+                                onNavigate?.();
+                              }}
+                            />
                           ) : msg.status === 'streaming' ? (
                             <div className="text-xs font-medium text-stone-500">
                               {activeStream?.phase === 'tool' && activeStream.activeTool
-                                ? t('agent.phaseRunningTool', { tool: activeStream.activeTool })
+                                ? t('agent.phaseRunningTool', { tool: t(toolActivityKey(activeStream.activeTool)) })
                                 : activeStream?.phase === 'streaming'
                                   ? t('agent.phaseStreaming')
                                   : t('agent.phaseThinking')}
@@ -2475,14 +2537,34 @@ export function AgentChatPanel({
                             </div>
                           )}
 
-                          {/* Provider, Efficiency Telemetry, Spoken Playback & Tools Metadata Strip */}
+                          {/* Spoken playback, the steps taken, and (on request) the answer's technical details */}
                           {msg.provider && (
                             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800/60">
-                                <Zap size={9} className="text-amber-500" />
-                                {msg.provider}
-                              </span>
-                              {msg.metrics && (
+                              <button
+                                type="button"
+                                onClick={() => toggleDetails(msg.id)}
+                                aria-expanded={detailsShown.has(msg.id)}
+                                aria-label={t('agent.answerDetails')}
+                                title={t('agent.answerDetails')}
+                                data-answer-details-toggle
+                                className={`inline-flex items-center justify-center p-2 -m-1.5 rounded-full transition ${
+                                  detailsShown.has(msg.id)
+                                    ? 'text-emerald-700 dark:text-emerald-300'
+                                    : 'text-stone-400 hover:text-stone-600 dark:text-stone-500 dark:hover:text-stone-300'
+                                }`}
+                              >
+                                <Info size={12} />
+                              </button>
+                              {detailsShown.has(msg.id) && (
+                                <span
+                                  data-answer-details
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800/60"
+                                >
+                                  <Zap size={9} className="text-amber-500" />
+                                  {msg.provider}
+                                </span>
+                              )}
+                              {detailsShown.has(msg.id) && msg.metrics && (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300">
                                   <Cpu size={9} className="text-emerald-600 dark:text-emerald-400" />
                                   {msg.metrics.deterministic
@@ -2494,13 +2576,13 @@ export function AgentChatPanel({
                                   {msg.metrics.latency_ms ? ` · ${msg.metrics.latency_ms}ms` : ''}
                                 </span>
                               )}
-                              {msg.metrics && (msg.metrics.parallel_batches || 0) > 0 && (
+                              {detailsShown.has(msg.id) && msg.metrics && (msg.metrics.parallel_batches || 0) > 0 && (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300">
                                   <Layers size={9} />
                                   {t('agent.metricsParallel', { count: msg.metrics.parallel_batches || 0 })}
                                 </span>
                               )}
-                              {msg.metrics && (msg.metrics.cache_hits || 0) > 0 && (
+                              {detailsShown.has(msg.id) && msg.metrics && (msg.metrics.cache_hits || 0) > 0 && (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300">
                                   {t('agent.metricsCache', { count: msg.metrics.cache_hits || 0 })}
                                 </span>
@@ -2520,10 +2602,12 @@ export function AgentChatPanel({
                                   {speakingMsgId === msg.id ? <VolumeX size={9} /> : <Volume2 size={9} />}
                                 </button>
                               )}
-                              {msg.executed_tools?.map((tl, idx) => (
+                              {groupAgentSteps(msg.executed_tools).map((tl, idx) => (
                                 <span
                                   key={idx}
-                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono ${
+                                  title={detailsShown.has(msg.id) ? tl.tools.join(', ') : undefined}
+                                  data-agent-step={tl.activity}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium ${
                                     tl.status === 'error'
                                       ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
                                       : tl.status === 'running'
@@ -2538,7 +2622,8 @@ export function AgentChatPanel({
                                   ) : (
                                     <Wrench size={9} />
                                   )}
-                                  {tl.tool}
+                                  {t(toolActivityKey(tl.tools[0]))}
+                                  {tl.count > 1 && <span className="opacity-60">×{tl.count}</span>}
                                 </span>
                               ))}
                             </div>
@@ -2547,10 +2632,11 @@ export function AgentChatPanel({
                           {/* Live tool pills while still streaming (before provider label arrives) */}
                           {!msg.provider && msg.executed_tools && msg.executed_tools.length > 0 && (
                             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                              {msg.executed_tools.map((tl, idx) => (
+                              {groupAgentSteps(msg.executed_tools).map((tl, idx) => (
                                 <span
                                   key={idx}
-                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono ${
+                                  data-agent-step={tl.activity}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium ${
                                     tl.status === 'error'
                                       ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
                                       : tl.status === 'running'
@@ -2565,7 +2651,8 @@ export function AgentChatPanel({
                                   ) : (
                                     <Check size={9} />
                                   )}
-                                  {tl.tool}
+                                  {t(toolActivityKey(tl.tools[0]))}
+                                  {tl.count > 1 && <span className="opacity-60">×{tl.count}</span>}
                                 </span>
                               ))}
                             </div>
@@ -2597,7 +2684,7 @@ export function AgentChatPanel({
                     <div className="magida-orb-sm magida-orb-thinking w-6 h-6 shrink-0" aria-hidden="true" />
                     <span className="text-xs font-medium text-stone-500">
                       {activeStream?.phase === 'tool' && activeStream.activeTool
-                        ? t('agent.phaseRunningTool', { tool: activeStream.activeTool })
+                        ? t('agent.phaseRunningTool', { tool: t(toolActivityKey(activeStream.activeTool)) })
                         : activeStream?.phase === 'streaming'
                           ? t('agent.phaseStreaming')
                           : t('agent.thinking')}
@@ -3081,7 +3168,7 @@ function VisualBlock({ visual }: { visual: AgentVisual }) {
               className="px-3 py-2.5 rounded-xl bg-white dark:bg-stone-900 border border-stone-200/60 dark:border-stone-700/60"
             >
               <div className="text-[10px] text-stone-500 truncate">{item.label}</div>
-              <div className="text-xs font-bold tabular-nums text-ink-900 dark:text-ink-50 truncate mt-0.5">
+              <div className="text-xs font-bold tabular-nums text-ink-900 dark:text-ink-50 break-words mt-0.5">
                 {item.value}
               </div>
             </div>

@@ -772,6 +772,30 @@ async function callOpenAICompatible({
   }
 
   const caps = getModelCapabilities(meta.id, model);
+  if (stream && responseJson && caps.jsonMode && meta.id !== 'openai') {
+    // A streamed JSON step. OpenAI keeps JSON mode while streaming; the other
+    // OpenAI-style providers are not all documented to, so the step is asked
+    // for whole, in JSON mode, and passed on in one piece.
+    const whole = await callOpenAICompatible({
+      provider,
+      model,
+      apiKey,
+      messages,
+      prompt,
+      systemPrompt,
+      temperature,
+      maxTokens,
+      responseJson,
+      timeoutMs: Math.min(Number(timeoutMs) || 30_000, 30_000),
+      signal,
+      stream: false,
+      extraHeaders,
+      source,
+      allowEmpty,
+    });
+    if (typeof onDelta === 'function' && whole.text) onDelta(whole.text);
+    return whole;
+  }
   const norm = normalizeMessages({ messages, prompt, systemPrompt });
   const chatMessages = [];
   if (norm.systemPrompt) {
@@ -782,7 +806,7 @@ async function callOpenAICompatible({
   }
 
   const errMeta = { provider: meta.id, model, source };
-  const useJsonFormat = Boolean(responseJson && caps.jsonMode && !stream);
+  const useJsonFormat = Boolean(responseJson && caps.jsonMode && (!stream || meta.id === 'openai'));
   const body = {
     model,
     messages: chatMessages,

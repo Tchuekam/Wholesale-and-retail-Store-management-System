@@ -317,12 +317,15 @@ export default function Login() {
                     type="button"
                     onClick={() => handleStaffPick(member)}
                     disabled={loading && selectedStaff?.id === member.id}
-                    className="inset-well p-3.5 flex flex-col items-center text-center group hover:border-stone-400 dark:hover:border-stone-600 transition active:scale-95"
+                    title={member.name}
+                    className="inset-well p-3 xs:p-3.5 flex flex-col items-center text-center group hover:border-stone-400 dark:hover:border-stone-600 transition active:scale-95"
                   >
                     <div className="w-11 h-11 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 font-display font-bold text-sm flex items-center justify-center mb-2 group-hover:scale-105 transition-transform shadow-xs">
                       {member.name.slice(0, 2).toUpperCase()}
                     </div>
-                    <span className="text-xs font-bold text-ink-900 dark:text-ink-50 line-clamp-1">
+                    {/* Two lines, so cashiers who share a first name can still
+                        tell their tiles apart on a small phone. */}
+                    <span className="text-xs font-bold text-ink-900 dark:text-ink-50 line-clamp-2 break-words">
                       {member.name}
                     </span>
                     <span className="text-[10px] font-medium text-stone-400 mt-0.5">
@@ -518,7 +521,7 @@ export default function Login() {
                   onClick={() => setShowPassword(!showPassword)}
                   aria-label={t('auth.password')}
                   aria-pressed={showPassword}
-                  className="absolute right-3.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-600"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-2 text-stone-400 hover:text-stone-600"
                 >
                   {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                 </button>
@@ -566,7 +569,7 @@ export default function Login() {
           <button
             type="button"
             onClick={() => setShowAdvanced(!showAdvanced)}
-            className="text-[11px] font-medium text-stone-400 hover:text-stone-800 dark:hover:text-stone-200 flex items-center justify-center gap-1 mx-auto"
+            className="tap-target text-[11px] font-medium text-stone-400 hover:text-stone-800 dark:hover:text-stone-200 flex items-center justify-center gap-1 mx-auto"
           >
             <Server size={12} /> {showAdvanced ? t('auth.hideNetwork') : t('auth.advancedNetwork')}
           </button>

@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { formatMoney, formatNumber } from '../../lib/format';
+import { useT } from '../../lib/i18n';
 
 /**
  * Charts are hand-rolled SVG rather than a charting library: the app must work
@@ -33,7 +34,13 @@ function useWidth<T extends HTMLElement>() {
   useLayoutEffect(() => {
     const target = ref.current?.parentElement;
     if (!target) return;
-    const measure = () => setWidth(target.clientWidth);
+    // clientWidth includes the parent's padding; the chart only gets the
+    // content box, or its right edge is clipped by the padding's width.
+    const measure = () => {
+      const style = getComputedStyle(target);
+      const padding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      setWidth(Math.max(0, Math.floor(target.clientWidth - padding)));
+    };
     const observer = new ResizeObserver(measure);
     observer.observe(target);
     measure();
@@ -334,6 +341,7 @@ export function Sparkline({
  * only way to read the numbers.
  */
 export function TrendTable({ points }: { points: TrendPoint[] }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   useEffect(() => setOpen(false), [points]);
 
@@ -344,17 +352,17 @@ export function TrendTable({ points }: { points: TrendPoint[] }) {
         className="text-xs font-semibold text-royal-600 py-2"
         aria-expanded={open}
       >
-        {open ? 'Hide table' : 'View as table'}
+        {open ? t('reports.hideTable') : t('reports.viewTable')}
       </button>
       {open && (
         <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0 mt-1">
           <table className="w-full text-sm min-w-[380px]">
             <thead>
               <tr className="text-left text-ink/40 text-xs border-b border-black/5">
-                <th className="py-2 pr-3 font-semibold">Period</th>
-                <th className="py-2 px-3 font-semibold text-right">Sales</th>
-                <th className="py-2 px-3 font-semibold text-right">Revenue</th>
-                <th className="py-2 pl-3 font-semibold text-right">Profit</th>
+                <th className="py-2 pr-3 font-semibold">{t('reports.period')}</th>
+                <th className="py-2 px-3 font-semibold text-right">{t('nav.sales')}</th>
+                <th className="py-2 px-3 font-semibold text-right">{t('dash.revenue')}</th>
+                <th className="py-2 pl-3 font-semibold text-right">{t('reports.profitKept')}</th>
               </tr>
             </thead>
             <tbody>
@@ -362,8 +370,8 @@ export function TrendTable({ points }: { points: TrendPoint[] }) {
                 <tr key={p.bucket} className="border-b border-black/5 last:border-0">
                   <td className="py-2 pr-3">{p.label}</td>
                   <td className="py-2 px-3 text-right tabular-nums">{formatNumber(p.sales_count, 0)}</td>
-                  <td className="py-2 px-3 text-right tabular-nums">{formatMoney(p.revenue)}</td>
-                  <td className="py-2 pl-3 text-right tabular-nums">{formatMoney(p.profit)}</td>
+                  <td className="py-2 px-3 text-right tabular-nums whitespace-nowrap">{formatMoney(p.revenue)}</td>
+                  <td className="py-2 pl-3 text-right tabular-nums whitespace-nowrap">{formatMoney(p.profit)}</td>
                 </tr>
               ))}
             </tbody>

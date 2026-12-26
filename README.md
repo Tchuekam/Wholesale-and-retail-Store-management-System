@@ -765,6 +765,12 @@ node test-i18n-regressions.mjs            # shared receipts in the till's langua
                                           # falls back to English, never French
 node test-ui-integrity.mjs                # every Tailwind class in the UI exists; no emoji
 node test-offline-architecture.mjs        # offline queueing & sync lifecycle
+node test-agent-markdown.mjs              # the agent's Markdown answers render as
+                                          # formatting, never as HTML; every tool has a
+                                          # plain-language step label in EN and FR
+node backend/test-agent-replies.mjs       # built-in answers (basic mode, instant answers,
+                                          # playbooks) read naturally, with no jargon
+node backend/test-agent-reply-stream.mjs  # a streamed JSON step shows only its reply text
 ```
 
 The PostgreSQL suites need `DATABASE_URL` (and run in CI against a Postgres 16 service):
@@ -785,22 +791,38 @@ MAGIDA_ADMIN_EMAIL=... MAGIDA_ADMIN_PASSWORD=... node test-live-sync.mjs [baseUr
 
 The AI agent suite starts the real server against local stand-ins for the OpenAI,
 Anthropic and Gemini APIs and checks each provider's wire format, streaming,
-cancellation, failover, own keys, approvals, the daily allowance and user
-isolation (about 150 checks). It calls no real provider, so run the agent once
-with real keys before relying on a provider:
+cancellation, failover, own keys, approvals, the daily allowance, user
+isolation, tool answers that stream in, and the assistant's instructions (about
+175 checks). It calls no real provider, so run the agent once with real keys
+before relying on a provider:
 
 ```bash
 DATABASE_URL=postgresql://... node backend/test-agent-providers.mjs
 ```
 
 The agent screen has its own real-browser suite, against the same stand-ins: an answer
-streaming in and surviving a reload, a change made with a tool, Stop, a reload in the
-middle of an answer followed by Retry, the approval card, saving, using and removing an
-own key, a provider outage, two conversations at once and an expired session:
+streaming in and surviving a reload, a change made with a tool, an answer from the
+store's figures streaming in as a real table with plain-language step labels, Stop, a
+reload in the middle of an answer followed by Retry, the approval card (also approved
+while the answer is still being written), saving, using and removing an own key, a
+provider outage, two conversations at once and an expired session:
 
 ```bash
 cd frontend && npm run build && cd ..
 DATABASE_URL=postgresql://... node test-e2e-agent.mjs
+```
+
+The layout suite opens every screen (owner, seller and signed-out) with a realistic
+store, long names and amounts in the millions, at seven sizes from a 320 px phone to a
+1920 px desktop. It fails when text or a control is cut off, a dialog control is below
+the screen with no way to scroll to it, or a button or link on a touch screen is under
+24 x 24 px. It takes about six minutes:
+
+```bash
+cd frontend && npm run build && cd ..
+DATABASE_URL=postgresql://... node test-e2e-responsive.mjs
+RESPONSIVE_ONLY=pos,dues RESPONSIVE_SIZES=phone-320 DATABASE_URL=... node test-e2e-responsive.mjs
+RESPONSIVE_SHOTS=/tmp/shots DATABASE_URL=... node test-e2e-responsive.mjs   # screenshots
 ```
 
 The Mercy Pay suite runs against a local simulated gateway unless `MERCY_PAY_API_KEY` is set

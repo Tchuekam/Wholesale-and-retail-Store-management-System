@@ -257,7 +257,7 @@ export function MercyPaySettingsCard() {
             onClick={() => void loadAccount()}
             disabled={loading}
             aria-label={t('common.refresh')}
-            className="w-8 h-8 rounded-full bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 dark:hover:bg-stone-700 flex items-center justify-center transition"
+            className="w-8 h-8 shrink-0 rounded-full bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 dark:hover:bg-stone-700 flex items-center justify-center transition"
           >
             <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
           </button>

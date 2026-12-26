@@ -38,6 +38,7 @@ const pool = require('../db');
 const { STORE_TZ: TZ } = require('./storeTime');
 const { listStoreMemories } = require('./agentAdvancedTools');
 const { generateArtifact } = require('./documentGenerator');
+const { money, count, num, md } = require('./agentReplies');
 
 const localDate = (col) => `(${col} AT TIME ZONE '${TZ}')::date`;
 const todaySql = () => `(now() AT TIME ZONE '${TZ}')::date`;
@@ -1342,6 +1343,120 @@ async function applyPriceOptimizations(args, ctx, { confirmed = false } = {}) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// What the playbooks say. These run without an AI model, so their summary is
+// the answer the user reads: plain words, the main point first, Markdown.
+// ---------------------------------------------------------------------------
+
+function briefingSummary({ mode, storeName, proactive, plan, debt, pricing, cur, isFr }) {
+  const alerts = Number(proactive.alert_count) || 0;
+  const urgent = Number(proactive.critical_count) || 0;
+  const restock = Number(plan.allocated_count) || 0;
+  const owed = Number(debt.total_receivables_exposure) || 0;
+  const reminders = Number(debt.whatsapp_ready_count) || 0;
+  const prices = Number(pricing.candidates_count) || 0;
+  const head = isFr
+    ? mode === 'monthly_rescue'
+      ? `Voici le bilan du mois pour ${md(storeName)} :`
+      : `Voici ce qu’il faut préparer pour demain à ${md(storeName)} :`
+    : mode === 'monthly_rescue'
+      ? `Here’s this month’s review for ${md(storeName)}:`
+      : `Here’s what to get ready for tomorrow at ${md(storeName)}:`;
+  const lines = isFr
+    ? [
+        alerts > 0
+          ? `- **${count(alerts, 'alerte', 'alertes', isFr)}** à regarder${urgent > 0 ? ` (dont ${num(urgent, isFr)} ${urgent > 1 ? 'urgentes' : 'urgente'})` : ''}`
+          : '- Aucune alerte urgente',
+        restock > 0 ? `- **${count(restock, 'produit', 'produits', isFr)}** à réapprovisionner, pour ${money(plan.allocated_cost, cur, isFr)}` : '- Rien à réapprovisionner pour l’instant',
+        owed > 0
+          ? `- **${money(owed, cur, isFr)}** dus par vos clients${reminders > 0 ? ` (${count(reminders, 'rappel WhatsApp prêt', 'rappels WhatsApp prêts', isFr)})` : ''}`
+          : '- Aucun client ne vous doit d’argent',
+        prices > 0 ? `- **${count(prices, 'changement de prix proposé', 'changements de prix proposés', isFr)}** pour protéger vos marges` : null,
+      ]
+    : [
+        alerts > 0 ? `- **${count(alerts, 'alert', 'alerts', isFr)}** to look at${urgent > 0 ? ` (${num(urgent, isFr)} urgent)` : ''}` : '- No urgent alerts',
+        restock > 0 ? `- **${count(restock, 'product', 'products', isFr)}** to restock, for ${money(plan.allocated_cost, cur, isFr)}` : '- Nothing to restock right now',
+        owed > 0
+          ? `- **${money(owed, cur, isFr)}** owed by customers${reminders > 0 ? ` (${count(reminders, 'WhatsApp reminder', 'WhatsApp reminders', isFr)} ready)` : ''}`
+          : '- No customer owes you money',
+        prices > 0 ? `- **${count(prices, 'price change', 'price changes', isFr)}** suggested to protect your margins` : null,
+      ];
+  const top = (Array.isArray(proactive.alerts) ? proactive.alerts : []).slice(0, 4).map((a, i) => {
+    const flag = a.severity === 'critical' ? (isFr ? ' (urgent)' : ' (urgent)') : '';
+    return `${i + 1}. **${md(a.title)}**${flag}${isFr ? ' :' : ':'} ${md(a.recommended_action)}`;
+  });
+  const parts = [head, '', lines.filter(Boolean).join('\n')];
+  if (top.length > 0) parts.push('', isFr ? '**Le plus important d’abord :**' : '**Most important first:**', '', top.join('\n'));
+  return parts.join('\n');
+}
+
+function profitRecoverySummary({ leaks, pricing, staged, cur, isFr }) {
+  const total = Number(leaks.total_identified_leak) || 0;
+  const losers = Number(leaks.money_losers_count) || 0;
+  const shrink = Number(leaks.shrinkage_loss) || 0;
+  const prices = Number(pricing.candidates_count) || 0;
+  const lift = money(pricing.projected_monthly_profit_lift, cur, isFr);
+  const found = isFr
+    ? total > 0
+      ? `J’ai repéré environ **${money(total, cur, isFr)}** de profit perdu sur les 30 derniers jours${losers > 0 ? ` : ${count(losers, 'produit est vendu', 'produits sont vendus', isFr)} à perte` : ''}${shrink > 0 ? `${losers > 0 ? ', et' : ', dont'} ${money(shrink, cur, isFr)} de marchandise abîmée ou perdue` : ''}.`
+      : 'Bonne nouvelle : je n’ai trouvé aucune perte de profit sur les 30 derniers jours.'
+    : total > 0
+      ? `I found about **${money(total, cur, isFr)}** in lost profit in the last 30 days${losers > 0 ? `: ${losers === 1 ? '1 product sells' : `${num(losers, isFr)} products sell`} at a loss` : ''}${shrink > 0 ? `${losers > 0 ? ', and' : ', including'} ${money(shrink, cur, isFr)} in damaged or lost stock` : ''}.`
+      : 'Good news: I found no lost profit in the last 30 days.';
+  let fix = '';
+  if (prices > 0) {
+    fix = isFr
+      ? `\n\nJe propose ${count(prices, 'changement de prix sûr', 'changements de prix sûrs', isFr)}, qui pourraient rapporter environ **${lift}** de plus par mois. ${staged ? 'Vérifiez-les ci-dessous, puis appuyez sur **Approuver et exécuter** pour les appliquer.' : 'Ce ne sont que des suggestions : aucun prix n’a changé.'}`
+      : `\n\nI suggest ${count(prices, 'safe price change', 'safe price changes', isFr)} that could add about **${lift}** a month. ${staged ? 'Check them below, then press **Approve & Run** to apply them.' : 'These are suggestions only: no prices have changed.'}`;
+  }
+  return `${found}${fix}`;
+}
+
+function stockTakeoverSummary({ plan, deadStock, hasDocument, cur, isFr }) {
+  const need = Number(plan.total_skus_needed) || 0;
+  const fit = Number(plan.allocated_count) || 0;
+  const suppliers = Array.isArray(plan.by_supplier) ? plan.by_supplier.length : 0;
+  const dead = Number(deadStock) || 0;
+  if (need === 0) {
+    const base = isFr ? 'Votre stock est en bon état : rien à commander pour le moment.' : 'Your stock is in good shape: nothing needs ordering right now.';
+    if (dead === 0) return base;
+    return isFr
+      ? `${base} ${count(dead, 'produit ne se vend', 'produits ne se vendent', isFr)} plus depuis longtemps : pensez à une promotion.`
+      : `${base} ${count(dead, 'product hasn’t', 'products haven’t', isFr)} sold for a long time: consider a promotion.`;
+  }
+  const parts = [];
+  if (isFr) {
+    parts.push(`**${count(need, 'produit est', 'produits sont', isFr)} à réapprovisionner.** ${fit > 0 ? `${num(fit, isFr)} ${fit > 1 ? 'rentrent' : 'rentre'} dans votre budget, pour **${money(plan.allocated_cost, cur, isFr)}**, chez ${count(suppliers, 'fournisseur', 'fournisseurs', isFr)}.` : 'Votre budget actuel ne permet pas encore de les commander.'}`);
+    if (hasDocument) parts.push('Votre liste de commande est prête ci-dessous.');
+    if (dead > 0) parts.push(`${count(dead, 'produit ne se vend', 'produits ne se vendent', isFr)} plus depuis longtemps : pensez à une promotion pour libérer de la trésorerie.`);
+  } else {
+    parts.push(`**${count(need, 'product needs', 'products need', isFr)} restocking.** ${fit > 0 ? `${num(fit, isFr)} ${fit === 1 ? 'fits' : 'fit'} your budget, for **${money(plan.allocated_cost, cur, isFr)}**, from ${count(suppliers, 'supplier', 'suppliers', isFr)}.` : 'Your current budget doesn’t cover any of them yet.'}`);
+    if (hasDocument) parts.push('Your order list is ready below.');
+    if (dead > 0) parts.push(`${count(dead, 'product hasn’t', 'products haven’t', isFr)} sold for a long time: a promotion could free up some cash.`);
+  }
+  return parts.join(' ');
+}
+
+function vipSummary({ customers, atRisk, isFr }) {
+  const n = Number(customers) || 0;
+  const risky = Array.isArray(atRisk) ? atRisk : [];
+  if (n === 0) {
+    return isFr
+      ? 'Je n’ai pas encore assez d’historique d’achats pour repérer vos meilleurs clients.'
+      : 'There isn’t enough purchase history yet to spot your best customers.';
+  }
+  const products = [...new Set(risky.map((r) => r.product_name))];
+  if (products.length === 0) {
+    return isFr
+      ? `J’ai vérifié vos ${count(n, 'meilleur client', 'meilleurs clients', isFr)} : tout ce qu’ils achètent d’habitude est en stock.`
+      : `I checked your ${count(n, 'best customer', 'best customers', isFr)}: everything they usually buy is in stock.`;
+  }
+  const names = products.slice(0, 5).map((x) => `- ${md(x)}`).join('\n');
+  return isFr
+    ? `J’ai vérifié vos ${count(n, 'meilleur client', 'meilleurs clients', isFr)}. **${count(products.length, 'produit qu’ils achètent souvent est', 'produits qu’ils achètent souvent sont', isFr)} en stock faible ou en rupture** : réapprovisionnez vite pour ne pas les perdre.\n\n${names}`
+    : `I checked your ${count(n, 'best customer', 'best customers', isFr)}. **${count(products.length, 'product they often buy is', 'products they often buy are', isFr)} low or out of stock**: restock soon so they don’t go elsewhere.\n\n${names}`;
+}
+
 /**
  * Autonomous Multi-Step Executive Playbook Orchestrator.
  * Executes independent read diagnostics in parallel, synthesizes verified
@@ -1379,9 +1494,7 @@ async function runExecutivePlaybook(args, ctx) {
       pricing_plan: pricing,
       staged_confirmation: pendingPreview?.needs_confirmation ? pendingPreview : null,
       visual: pricing.candidates_count > 0 ? pricing.visual : leaks.visual,
-      summary: isFr
-        ? `Récupération rentabilité : ${Math.round(leaks.total_identified_leak).toLocaleString()} ${cur} de fuites détectées (${leaks.money_losers_count} SKU à perte, ${Math.round(leaks.shrinkage_loss).toLocaleString()} ${cur} de casse). ${pricing.candidates_count} ajustement(s) de prix sûr(s) prêts (+${Math.round(pricing.projected_monthly_profit_lift).toLocaleString()} ${cur}/mois projeté).`
-        : `Profit Recovery Diagnostic: ${Math.round(leaks.total_identified_leak).toLocaleString()} ${cur} in identified leaks (${leaks.money_losers_count} money-losing SKUs, ${Math.round(leaks.shrinkage_loss).toLocaleString()} ${cur} shrinkage). ${pricing.candidates_count} safe price update(s) ready for approval (+${Math.round(pricing.projected_monthly_profit_lift).toLocaleString()} ${cur}/mo projected lift).`,
+      summary: profitRecoverySummary({ leaks, pricing, staged: Boolean(pendingPreview?.needs_confirmation), cur, isFr }),
     };
   }
 
@@ -1429,9 +1542,7 @@ async function runExecutivePlaybook(args, ctx) {
       dead_stock_count: proactive.raw_signals.dead_stock.length,
       artifact,
       visual: plan.visual,
-      summary: isFr
-        ? `Prise en charge stock : ${plan.total_skus_needed} produit(s) à recommander (${plan.allocated_count} financés pour ${Math.round(plan.allocated_cost).toLocaleString()} ${cur} sur ${plan.by_supplier.length} fournisseur(s)). ${proactive.raw_signals.dead_stock.length} article(s) en stock dormant détecté(s).`
-        : `Stock Takeover Complete: ${plan.total_skus_needed} SKU(s) need replenishment (${plan.allocated_count} prioritized within budget at ${Math.round(plan.allocated_cost).toLocaleString()} ${cur} across ${plan.by_supplier.length} supplier(s)). ${proactive.raw_signals.dead_stock.length} dead-stock SKU(s) flagged.`,
+      summary: stockTakeoverSummary({ plan, deadStock: proactive.raw_signals.dead_stock.length, hasDocument: Boolean(artifact), cur, isFr }),
     };
   }
 
@@ -1481,9 +1592,7 @@ async function runExecutivePlaybook(args, ctx) {
       at_risk_favorite_skus: atRiskVipProducts,
       all_vip_favorites: vipR.rows.slice(0, 15),
       visual,
-      summary: isFr
-        ? `Protection clients VIP : ${uniqueVips.length} meilleur(s) client(s) analysé(s). ${atRiskVipProducts.length} de leurs produits habituels sont en stock faible ou rupture.`
-        : `VIP Protection Audit: Analyzed ${uniqueVips.length} top customer(s). ${atRiskVipProducts.length} of their regularly purchased product(s) are low or out of stock.`,
+      summary: vipSummary({ customers: uniqueVips.length, atRisk: atRiskVipProducts, isFr }),
     };
   }
 
@@ -1512,16 +1621,14 @@ async function runExecutivePlaybook(args, ctx) {
   const snap = proactive.snapshot;
   const visual = {
     kind: 'kpi_grid',
-    title: isFr ? `Tableau Exécutif Autonome — ${ctx.store.name}` : `Autonomous Executive Command — ${ctx.store.name}`,
+    title: isFr ? `${ctx.store.name} en un coup d’œil` : `${ctx.store.name} at a glance`,
     items: [
-      { label: '30d Net Profit', value: `${Math.round(snap.net_profit_30d).toLocaleString()} ${cur}` },
-      { label: 'Critical Alerts', value: `${proactive.critical_count} / ${proactive.alert_count}` },
-      { label: 'Restock Plan', value: `${plan.allocated_count} SKUs (${Math.round(plan.allocated_cost).toLocaleString()} ${cur})` },
-      { label: 'Debt to Collect', value: `${Math.round(debt.total_receivables_exposure).toLocaleString()} ${cur}` },
+      { label: isFr ? 'Bénéfice net (30 jours)' : 'Net profit (30 days)', value: money(snap.net_profit_30d, cur, isFr) },
+      { label: isFr ? 'Alertes urgentes' : 'Urgent alerts', value: `${num(proactive.critical_count, isFr)} / ${num(proactive.alert_count, isFr)}` },
+      { label: isFr ? 'À réapprovisionner' : 'To restock', value: `${count(plan.allocated_count, isFr ? 'produit' : 'product', isFr ? 'produits' : 'products', isFr)} (${money(plan.allocated_cost, cur, isFr)})` },
+      { label: isFr ? 'Dû par les clients' : 'Owed by customers', value: money(debt.total_receivables_exposure, cur, isFr) },
     ],
   };
-
-  const topActions = proactive.alerts.slice(0, 4).map((a, idx) => `${idx + 1}. [${a.severity.toUpperCase()}] ${a.title} — ${a.recommended_action}`);
 
   return {
     mode,
@@ -1547,9 +1654,7 @@ async function runExecutivePlaybook(args, ctx) {
     },
     staged_confirmation: stagedConfirmation?.needs_confirmation ? stagedConfirmation : null,
     visual,
-    summary: isFr
-      ? `Synthèse autonome (${ctx.store.name}) : ${proactive.alert_count} alerte(s) (${proactive.critical_count} critique(s)), ${plan.allocated_count} produit(s) à réapprovisionner (${Math.round(plan.allocated_cost).toLocaleString()} ${cur}), ${Math.round(debt.total_receivables_exposure).toLocaleString()} ${cur} de créances à recouvrer (${debt.whatsapp_ready_count} relance(s) WhatsApp prête(s)), et ${pricing.candidates_count} optimisation(s) de prix préparée(s).\n${topActions.join('\n')}`
-      : `Autonomous Executive Briefing (${ctx.store.name}): ${proactive.alert_count} alert(s) (${proactive.critical_count} critical), ${plan.allocated_count} SKU(s) prioritized for restock (${Math.round(plan.allocated_cost).toLocaleString()} ${cur}), ${Math.round(debt.total_receivables_exposure).toLocaleString()} ${cur} in customer receivables (${debt.whatsapp_ready_count} WhatsApp reminder(s) ready), and ${pricing.candidates_count} safe price update(s) prepared.\n${topActions.join('\n')}`,
+    summary: briefingSummary({ mode, storeName: ctx.store.name, proactive, plan, debt, pricing, cur, isFr }),
   };
 }
 
@@ -1564,4 +1669,6 @@ module.exports = {
   optimizeProductPricing,
   applyPriceOptimizations,
   runExecutivePlaybook,
+  // What the playbooks say, exported for the reply tests.
+  playbookSummaries: { briefingSummary, profitRecoverySummary, stockTakeoverSummary, vipSummary },
 };

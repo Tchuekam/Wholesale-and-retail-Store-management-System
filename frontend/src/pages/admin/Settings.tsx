@@ -547,11 +547,11 @@ function AdminAccountSection({
         <AdminPinStatus onSetPin={() => setShowPinModal(true)} />
 
         {/* Action Buttons: Sign out / Switch Account */}
-        <div className="pt-3 border-t border-black/5 flex flex-wrap items-center justify-between gap-2">
+        <div className="pt-3 border-t border-black/5 flex flex-wrap items-center justify-between gap-x-2 gap-y-3">
           <button
             type="button"
             onClick={() => navigate('/login')}
-            className="text-xs text-stone-600 dark:text-stone-400 hover:text-stone-900 font-semibold flex items-center gap-1.5"
+            className="tap-target text-xs text-stone-600 dark:text-stone-400 hover:text-stone-900 font-semibold flex items-center gap-1.5"
           >
             <User size={13} />
             <span>{t('settings.switchAccount')}</span>
@@ -562,7 +562,7 @@ function AdminAccountSection({
           <button
             type="button"
             onClick={handleLogout}
-            className="text-xs text-rose-600 dark:text-rose-400 hover:underline font-semibold flex items-center gap-1"
+            className="tap-target text-xs text-rose-600 dark:text-rose-400 hover:underline font-semibold flex items-center gap-1"
             data-testid="admin-logout"
           >
             <LogOut size={13} />
@@ -574,7 +574,7 @@ function AdminAccountSection({
       {/* Password Modal */}
       {showPasswordModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 animate-fade-in">
-          <div className="w-full max-w-sm card p-5 space-y-4 bg-white dark:bg-stone-900 shadow-xl border border-stone-200 dark:border-stone-800 animate-pop-in">
+          <div className="w-full max-w-sm max-h-[92dvh] overflow-y-auto card p-5 space-y-4 bg-white dark:bg-stone-900 shadow-xl border border-stone-200 dark:border-stone-800 animate-pop-in">
             <div className="flex items-center justify-between">
               <h3 className="font-display font-bold text-sm text-ink-900 dark:text-ink-50">
                 {user?.has_password ? t('settings.changePassword') : t('settings.setPassword')}
@@ -650,7 +650,7 @@ function AdminAccountSection({
       {/* PIN Modal */}
       {showPinModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 animate-fade-in">
-          <div className="w-full max-w-xs card p-5 space-y-4 bg-white dark:bg-stone-900 shadow-xl border border-stone-200 dark:border-stone-800 animate-pop-in">
+          <div className="w-full max-w-xs max-h-[92dvh] overflow-y-auto card p-5 space-y-4 bg-white dark:bg-stone-900 shadow-xl border border-stone-200 dark:border-stone-800 animate-pop-in">
             <div className="flex items-center justify-between">
               <h3 className="font-display font-bold text-sm text-ink-900 dark:text-ink-50">
                 {t('settings.pinTitle')}
@@ -980,7 +980,7 @@ function NetworkConnectionSection({ toast }: { toast: ReturnType<typeof useToast
           <button
             type="button"
             onClick={() => navigate('/admin/connection')}
-            className="text-xs font-semibold text-royal-600 dark:text-royal-400 hover:underline ml-auto flex items-center gap-1"
+            className="tap-target text-xs font-semibold text-royal-600 dark:text-royal-400 hover:underline ml-auto flex items-center gap-1"
           >
             <Smartphone size={13} />
             <span>{t('settings.manageDevices')}</span>

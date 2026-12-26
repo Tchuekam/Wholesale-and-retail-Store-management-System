@@ -296,7 +296,7 @@ function detectDeterministicFastPath(message, attachment = null) {
   }
 
   // AI Pool status check
-  if (/^(?:check |show )?(?:ai )?(?:fallback )?pool(?: status)?$|^v[eé]rifier le pool/i.test(lower)) {
+  if (/^(?:check |show )?(?:ai )?(?:fallback )?pool(?: status)?$|^v[eé]rifier le pool|^(?:check |show )?(?:the |my )?ai (?:status|keys?)\??$|^v[eé]rifier (?:l[’']?)?[eé]tat de l[’']?ia\??$/i.test(lower)) {
     return { kind: 'pool_status' };
   }
 

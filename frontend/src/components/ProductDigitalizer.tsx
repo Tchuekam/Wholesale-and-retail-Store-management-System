@@ -1024,6 +1024,7 @@ export function ProductDigitalizer({ embedded = false, fromPos = false, onClose,
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   disabled={capturing}
+                  aria-label={t('digitalizer.uploadPhoto')}
                   className="btn-secondary !px-3.5"
                 >
                   <Upload size={15} />

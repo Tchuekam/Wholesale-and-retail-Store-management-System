@@ -6,6 +6,35 @@ All notable changes to the MAGIDA Supermarket Management System and Point of Sal
 
 ## [Unreleased]
 
+### Every screen on every size, and an assistant that talks like one
+
+#### Screens
+Found and pinned by the new layout suite (`test-e2e-responsive.mjs`, in CI), which
+opens every screen in Chromium at seven sizes, from a 320 px phone to a 1920 px
+desktop, and fails when text or a control is cut off, a dialog control cannot be
+reached, or a tap target on a touch screen is under 24 px.
+- **Tablets got a squeezed desktop layout.** At 768 px the sidebar took a third of the screen. The sidebar now starts at 1024 px; below that, tablets use the bottom dock and the menu drawer, like phones.
+- **Dialogs taller than a small phone** hid their buttons below the screen. Dialogs now scroll inside the screen.
+- **Amounts were cut short** on the Dues cards ("3,450,00…" reads as another number). Large amounts now wrap the currency onto its own line instead.
+- **Charts lost their right edge** on narrow screens: they measured the container including its padding.
+- **The Ask Magida button covered rows** and their Edit and Remove buttons on phones and tablets. It now tucks away while the page scrolls down and comes back on the way up; on phones it is a round button.
+- Purchase orders, staff tiles, the sign-in screen, settings, products, backups and the dashboard no longer cut off names, references or buttons on small phones. On a 1024 px tablet the products table shows category and supplier under the product's name instead of clipping its last column.
+- **148 tap targets under 24 px** on touch screens (text links, small icon buttons) now have a hit area of at least 24 px. Text links keep their look: the extra area is invisible padding.
+- The chart's "View as table" and its column names were always in English. They are translated now.
+
+#### The assistant's answers
+- **Answers are formatted.** Replies are Markdown: tables, lists, bold text and headings now show as formatting, not as `|---|` and `**`. Links open safely, and a reply can never insert HTML.
+- **Answers that needed the store's figures now stream in** as they are written, like quick answers, instead of appearing all at once at the end. The model's JSON is never shown. OpenAI-style providers other than OpenAI (such as Groq) are still asked for each step whole in JSON mode, so with them the answer appears at once.
+- **A new voice.** The assistant's instructions now have it introduce itself as Magida, answer the question in the first sentence, write like a colleague, reply in the user's language (English, French or Pidgin), and never talk about tools, JSON or providers. Its safety rules are unchanged. How well a given model follows this is not yet checked with a live provider.
+- **The built-in answers read naturally.** Basic mode (no AI key) and the instant answers (sales today, what to reorder, who owes money, saved memories, AI status and the daily playbooks) were terse lists of figures with words like "SKU", "tier" and "fallback pool". They are now short sentences and tables in plain English or French.
+- **Plain words while it works.** The steps it takes show as "Checking sales" or "Preparing the change" instead of tool names, in English and French. The AI that answered, its tokens and its timing are behind an "Answer details" button.
+- **Spoken answers** read lists as sentences, and skip table lines and escaped symbols.
+- **Approving a change while the answer was still being written** brought the Approve button back when the answer finished, as if nothing had been approved, although the change had run. The approval now stays.
+- The photo-reading error no longer tells shop owners to set hub environment variables.
+
+#### Added
+- `test-e2e-responsive.mjs`, `test-agent-markdown.mjs`, `backend/test-agent-replies.mjs` and `backend/test-agent-reply-stream.mjs`, all in CI. The agent suites (`backend/test-agent-providers.mjs`, `test-e2e-agent.mjs`) now also check that tool answers stream, render as formatting and are labelled in plain words, and that an approval made mid-answer stays approved.
+
 ### AI agent and providers: final engineering audit
 
 Every item below was reproduced against the real server first, then fixed and

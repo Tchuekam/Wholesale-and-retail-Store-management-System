@@ -80,6 +80,12 @@ jobs:
           node backend/test-production-audit-comprehensive.mjs
           node test-frontend-forensic-regressions.mjs
           node test-offline-mode-comprehensive.mjs
+          # The agent's answers: Markdown shown as formatting, plain-language
+          # step labels, natural built-in replies, and streamed answers that
+          # never show the model's JSON.
+          node test-agent-markdown.mjs
+          node backend/test-agent-reply-stream.mjs
+          node backend/test-agent-replies.mjs
 
       - name: Backend & PostgreSQL 16 Production Audit Suite
         env:
@@ -153,6 +159,14 @@ jobs:
         env:
           DATABASE_URL: postgresql://magida:magida_ci_password@127.0.0.1:5432/magida_test
         run: node test-e2e-agent.mjs
+
+      # Every screen at seven sizes, from a 320 px phone to a 1920 px desktop:
+      # nothing cut off or past the edge of the screen, every dialog control
+      # reachable, and every tap target on a touch screen at least 24 px.
+      - name: Real-Browser Layout Suite
+        env:
+          DATABASE_URL: postgresql://magida:magida_ci_password@127.0.0.1:5432/magida_test
+        run: node test-e2e-responsive.mjs
 
       - name: Verify Backend Version Helpers
         run: |

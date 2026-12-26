@@ -41,11 +41,13 @@ async function resolveTurnVisionPlan(ctx) {
   }
 }
 
+// Shown to the shop owner, so it names what they can do in the app, not the
+// hub's settings.
 function noVisionMessage(plan, what) {
   if (plan?.mode === 'byok') {
-    return `None of your own AI keys can read images, so I can't ${what}. Add a Gemini, OpenAI or Claude key in AI Settings, or switch to Magida Managed AI.`;
+    return `None of your own AI keys can read photos, so I can't ${what}. Add a Gemini, OpenAI or Claude key in AI settings, or switch to Magida Managed.`;
   }
-  return `No AI provider that can read images is available right now, so I can't ${what}. Add GEMINI_API_KEYS or GROQ_API_KEYS on the hub, or add your own key in AI Settings.`;
+  return `No AI that can read photos is connected right now, so I can't ${what}. Add a Gemini, OpenAI or Claude key in AI settings, then try again.`;
 }
 
 const localDate = (col) => `(${col} AT TIME ZONE '${TZ}')::date`;

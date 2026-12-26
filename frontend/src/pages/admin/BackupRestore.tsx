@@ -279,7 +279,7 @@ function StatusTile({ label, value, className = '' }: { label: string; value: st
       {value === null ? (
         <div className="skeleton h-7 w-20 mt-1.5" aria-hidden="true" />
       ) : (
-        <div className="stat-value mt-1 truncate">{value}</div>
+        <div className="stat-value mt-1 break-words">{value}</div>
       )}
     </div>
   );

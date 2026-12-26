@@ -506,7 +506,7 @@ export default function Dashboard() {
           </div>
           <Link
             to="/admin/inventory"
-            className="inline-flex items-center gap-1 text-xs font-semibold text-stone-900 dark:text-stone-100 hover:underline"
+            className="tap-target inline-flex items-center gap-1 text-xs font-semibold text-stone-900 dark:text-stone-100 hover:underline"
           >
             {t('common.manage')} <ChevronRight size={14} />
           </Link>
@@ -525,7 +525,7 @@ export default function Dashboard() {
           icon={<AlertTriangle size={17} className="text-amber-500" />}
           action={
             (data.low_stock || []).length > 0 ? (
-              <Link to="/admin/inventory" className="text-xs font-semibold text-stone-500 hover:text-stone-900 dark:hover:text-stone-100">
+              <Link to="/admin/inventory" className="tap-target text-xs font-semibold text-stone-500 hover:text-stone-900 dark:hover:text-stone-100">
                 {t('common.viewAll')}
               </Link>
             ) : null
@@ -626,7 +626,7 @@ export default function Dashboard() {
             <Receipt size={18} className="text-stone-400" />
             <h2 className="section-title">{t('dash.recentSales')}</h2>
           </div>
-          <Link to="/admin/sales" className="inline-flex items-center gap-1 text-xs font-semibold text-stone-900 dark:text-stone-100 hover:underline">
+          <Link to="/admin/sales" className="tap-target inline-flex items-center gap-1 text-xs font-semibold text-stone-900 dark:text-stone-100 hover:underline">
             {t('dash.allSales')} <ChevronRight size={14} />
           </Link>
         </div>
@@ -742,7 +742,7 @@ function StatCard({
       <div className="min-w-0">
         <div className="meta-label mb-0.5">{label}</div>
         <div
-          className={`font-display font-extrabold text-lg sm:text-2xl tabular-nums truncate ${
+          className={`font-display font-extrabold text-lg sm:text-2xl tabular-nums break-words ${
             negative ? 'text-danger' : 'text-ink-900 dark:text-ink-50'
           }`}
         >

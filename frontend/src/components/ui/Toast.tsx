@@ -59,7 +59,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       {/* Anchored to the bottom on phones so it never covers the top bar, and
           above the tab bar so it never covers navigation. */}
       <div
-        className="fixed inset-x-0 bottom-20 md:bottom-6 z-[60] flex flex-col items-center gap-2 px-4 pointer-events-none print-hide"
+        className="fixed inset-x-0 bottom-20 lg:bottom-6 z-[60] flex flex-col items-center gap-2 px-4 pointer-events-none print-hide"
         role="status"
         aria-live="polite"
       >

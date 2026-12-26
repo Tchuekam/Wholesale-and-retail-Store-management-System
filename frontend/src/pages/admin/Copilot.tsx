@@ -205,6 +205,7 @@ export default function Copilot() {
           <button
             type="submit"
             disabled={loading}
+            aria-label={t('copilot.ask')}
             className="pill-action shrink-0"
           >
             {loading ? <Loader2 size={15} className="animate-spin" /> : <Send size={14} />}

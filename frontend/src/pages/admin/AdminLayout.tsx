@@ -173,9 +173,9 @@ export default function AdminLayout() {
   const roleLabel = user?.role ? user.role.charAt(0).toUpperCase() + user.role.slice(1) : '';
 
   return (
-    <CanvasField className="md:flex min-h-screen">
+    <CanvasField className="lg:flex min-h-screen">
       {/* ---- Desktop Sidebar (tablet and up) ---- */}
-      <aside className="hidden md:flex md:w-64 md:flex-col shrink-0 md:sticky md:top-0 md:h-dvh z-20
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col shrink-0 lg:sticky lg:top-0 lg:h-dvh z-20
                         bg-white/80 dark:bg-stone-900/80 backdrop-blur-xl border-r border-stone-200/70 dark:border-stone-800 pt-safe">
         {/* Brand Header */}
         <div className="flex items-center gap-3 px-5 py-6">
@@ -275,7 +275,7 @@ export default function AdminLayout() {
                 onClick={handleCheckUpdate}
                 disabled={checkingUpdate || applyingUpdate}
                 title={t('update.check')}
-                className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-stone-200/60 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 transition shrink-0"
+                className="flex items-center gap-1 px-1.5 py-1.5 -my-1 rounded hover:bg-stone-200/60 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 transition shrink-0"
               >
                 <RefreshCw size={10} className={checkingUpdate ? 'animate-spin' : ''} />
                 <span className="text-[9px]">{checkingUpdate ? t('update.checking') : t('update.label')}</span>
@@ -308,7 +308,7 @@ export default function AdminLayout() {
 
       {/* ---- Slide-Over Mobile Navigation Drawer ---- */}
       {mobileMenuOpen && (
-        <div className="md:hidden fixed inset-0 z-50 flex" role="dialog" aria-modal="true" aria-label={t('nav.menu')}>
+        <div className="lg:hidden fixed inset-0 z-50 flex" role="dialog" aria-modal="true" aria-label={t('nav.menu')}>
           {/* Backdrop */}
           <div
             className="fixed inset-0 bg-black/50 backdrop-blur-sm transition-opacity animate-fade-in"
@@ -335,7 +335,7 @@ export default function AdminLayout() {
               </div>
               <button
                 onClick={() => setMobileMenuOpen(false)}
-                className="w-8 h-8 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 flex items-center justify-center hover:bg-stone-200 dark:hover:bg-stone-700 transition active:scale-95"
+                className="w-8 h-8 shrink-0 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 flex items-center justify-center hover:bg-stone-200 dark:hover:bg-stone-700 transition active:scale-95"
                 aria-label={t('common.close')}
               >
                 <X size={16} />
@@ -428,7 +428,7 @@ export default function AdminLayout() {
                 <button
                   onClick={handleCheckUpdate}
                   disabled={checkingUpdate || applyingUpdate}
-                  className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-stone-200/60 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 transition shrink-0"
+                  className="flex items-center gap-1 px-1.5 py-1.5 -my-1 rounded hover:bg-stone-200/60 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 transition shrink-0"
                 >
                   <RefreshCw size={10} className={checkingUpdate ? 'animate-spin' : ''} />
                   <span className="text-[9px]">{checkingUpdate ? t('update.checking') : t('update.label')}</span>
@@ -463,7 +463,7 @@ export default function AdminLayout() {
         >
           <div className="flex items-center justify-between gap-3">
             {/* Mobile Header: Menu Hamburger + Store Branding */}
-            <div className="flex items-center gap-2.5 md:hidden min-w-0">
+            <div className="flex items-center gap-2.5 lg:hidden min-w-0">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
@@ -488,8 +488,8 @@ export default function AdminLayout() {
             </div>
 
             {/* Desktop Header Breadcrumb */}
-            <div className="hidden md:flex items-center gap-2">
-              <span className="text-xs font-semibold text-stone-400 uppercase tracking-wider">
+            <div className="hidden lg:flex items-center gap-2 min-w-0">
+              <span className="text-xs font-semibold text-stone-400 uppercase tracking-wider truncate" title={store?.name || 'Store Hub'}>
                 {store?.name || 'Store Hub'}
               </span>
             </div>
@@ -500,7 +500,7 @@ export default function AdminLayout() {
               <LanguageToggle className="hidden sm:inline-flex" />
               <button
                 onClick={() => navigate('/pos')}
-                className="hidden md:inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-xs font-semibold shadow-sm hover:bg-black dark:hover:bg-white transition active:scale-95"
+                className="hidden lg:inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-xs font-semibold shadow-sm hover:bg-black dark:hover:bg-white transition active:scale-95"
               >
                 <ShoppingBag size={14} /> {t('nav.openTill')}
               </button>
@@ -508,12 +508,12 @@ export default function AdminLayout() {
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 md:p-8 min-w-0 pb-28 md:pb-8">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 min-w-0 pb-40 lg:pb-8">
           <Outlet />
         </main>
 
         {/* ---- Floating Bottom Pill Dock (Mobile & Tablets) ---- */}
-        <div className="md:hidden fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-30 w-[calc(100%-1.5rem)] max-w-sm">
+        <div className="lg:hidden fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-30 w-[calc(100%-1.5rem)] max-w-sm">
           <div className="glass-dock flex items-center justify-between gap-0.5 px-1.5 py-1.5">
             {bottomBarItems.map(({ to, end, icon: Icon, labelKey, shortLabelKey }) => (
               <NavLink
@@ -521,7 +521,7 @@ export default function AdminLayout() {
                 to={to}
                 end={end}
                 className={({ isActive }) =>
-                  `flex-1 min-w-0 flex flex-col items-center justify-center gap-0.5 px-1 h-11 rounded-full transition-all duration-200 active:scale-95 ${
+                  `flex-1 min-w-0 flex flex-col items-center justify-center gap-0.5 px-0.5 h-11 rounded-full transition-all duration-200 active:scale-95 ${
                     isActive
                       ? 'bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 shadow-sm'
                       : 'text-stone-500 hover:text-stone-900 dark:hover:text-stone-100'
@@ -531,7 +531,7 @@ export default function AdminLayout() {
                 {({ isActive }) => (
                   <>
                     <Icon size={18} strokeWidth={isActive ? 2.4 : 1.8} />
-                    <span className="text-[9px] font-semibold leading-none truncate max-w-full">{t(shortLabelKey ?? labelKey)}</span>
+                    <span className="text-[9px] font-semibold leading-none tracking-tight truncate max-w-full">{t(shortLabelKey ?? labelKey)}</span>
                   </>
                 )}
               </NavLink>
@@ -543,14 +543,14 @@ export default function AdminLayout() {
               onClick={() => setMobileMenuOpen(true)}
               title={t('nav.more')}
               aria-label={t('nav.more')}
-              className={`flex-1 min-w-0 flex flex-col items-center justify-center gap-0.5 px-1 h-11 rounded-full transition-all duration-200 active:scale-95 ${
+              className={`flex-1 min-w-0 flex flex-col items-center justify-center gap-0.5 px-0.5 h-11 rounded-full transition-all duration-200 active:scale-95 ${
                 isSecondaryActive || mobileMenuOpen
                   ? 'bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 shadow-sm'
                   : 'text-stone-500 hover:text-stone-900 dark:hover:text-stone-100'
               }`}
             >
               <MoreHorizontal size={18} strokeWidth={isSecondaryActive || mobileMenuOpen ? 2.4 : 1.8} />
-              <span className="text-[9px] font-semibold leading-none truncate max-w-full">{t('nav.more')}</span>
+              <span className="text-[9px] font-semibold leading-none tracking-tight truncate max-w-full">{t('nav.more')}</span>
             </button>
 
             {/* Quick Action Trigger Button for POS Till */}

@@ -9,7 +9,9 @@
  * signs in through the sign-in screen and drives the chat screen in Chromium:
  *
  *   1. an answer streams in piece by piece, and is still there after a reload
- *   2. a request that changes the store runs its tool once and says what it did
+ *   2. a request that changes the store runs its tool once and says what it did;
+ *      an answer that needed a tool streams in too, shows as a real table and
+ *      bold text, and its steps are labelled in plain words
  *   3. Stop ends the answer as Cancelled and closes the provider request
  *   4. a reload in the middle of an answer never leaves it on "Thinking…", and
  *      Retry then answers in place without the question appearing twice
@@ -214,6 +216,61 @@ try {
   check('the expense exists exactly once', exp2[0].n === 1, exp2[0]);
   check('the model was asked for the tool step in JSON mode', logSince(mark2).some((e) => e.provider === 'openai' && /response_format/.test(JSON.stringify(e.body || {}))), logSince(mark2).length);
 
+  // An answer written from a tool's figures streams in as well, and its
+  // Markdown shows as formatting, not as "**" and "|---|".
+  await page.getByRole('button', { name: 'New chat' }).first().click();
+  const q2b = 'Compare my best sellers this week for the review';
+  const a2b =
+    'Your best seller this week is **Riz Parfumé 25kg**, well ahead of the rest.\n\n| Product | Sold | Revenue |\n|---|--:|--:|\n| Riz Parfumé 25kg | 12 | 300,000 XAF |\n| Huile 5L | 7 | 49,000 XAF |\n\n- Reorder rice before Friday, when the market is busiest.';
+  script(/best sellers this week for the review/i, (ctx) => {
+    const { json, obs } = ctx;
+    if (!json) return plain(ctx, a2b);
+    if (!obs) return tool('get_sales_report', { period: 'week' });
+    // A short spoken version, as models write it, so the reply itself spans
+    // the stand-in's chunks and arrives in several pieces.
+    return {
+      text: JSON.stringify({ action: 'final', reply: a2b, spoken_reply: 'Rice is your best seller this week.', suggestions: [] }),
+      gapMs: 300,
+    };
+  });
+  await ask(q2b);
+  const seen2b = new Set();
+  const started2b = Date.now();
+  while (Date.now() - started2b < 15_000) {
+    const txt = ((await lastAnswer().innerText().catch(() => '')) || '').trim();
+    if (txt.includes('Your best seller')) seen2b.add(txt.slice(0, 400));
+    if (txt.includes('market is busiest')) break;
+    await sleep(60);
+  }
+  check(
+    'an answer that needed a tool appears piece by piece too',
+    [...seen2b].filter((t) => !t.includes('market is busiest')).length >= 2,
+    `distinct partial renders: ${seen2b.size}`
+  );
+  check('…and finishes as completed', await waitForAnswerStatus('completed'));
+  const shown2b = await lastAnswer().innerText().catch(() => '');
+  check('…without any of the JSON the model wrote', !/"action"|"reply"|\{|\}/.test(shown2b), shown2b.slice(0, 300));
+  const md2b = lastAnswer().locator('[data-markdown]');
+  check(
+    'the table is a real table',
+    (await md2b.locator('table').count()) === 1 && (await md2b.locator('th').first().innerText()).trim() === 'Product' && (await md2b.locator('tbody tr').count()) === 2
+  );
+  check('bold text is bold, and no Markdown marks are left', (await md2b.locator('strong', { hasText: 'Riz Parfumé 25kg' }).count()) === 1 && !/\*\*|\|---|--:/.test(shown2b), shown2b.slice(0, 300));
+  check('the list is a real list', (await md2b.locator('li', { hasText: 'Reorder rice before Friday' }).count()) === 1);
+  const step2b = lastAnswer().locator('[data-agent-step="sales"]');
+  check(
+    'the step it took is labelled in plain words, not by its code name',
+    (await step2b.count()) === 1 && /Checking sales/.test(await step2b.innerText()) && !/get_sales_report/.test(shown2b),
+    { steps: await lastAnswer().locator('[data-agent-step]').allInnerTexts().catch(() => []) }
+  );
+  check(
+    'the technical details (model, tokens, time) stay out of the way until asked for',
+    (await lastAnswer().locator('[data-answer-details]').count()) === 0 && !/\d+ms\b|\btokens?\b|\btok\b|gpt-/.test(shown2b),
+    shown2b.slice(-200)
+  );
+  await lastAnswer().locator('[data-answer-details-toggle]').click();
+  check('…and the details button shows which AI answered', /gpt-4\.1-mini/.test(await lastAnswer().locator('[data-answer-details]').innerText().catch(() => '')));
+
   // --- 3. Stop ------------------------------------------------------------------
   console.log('\n[3] Stop');
   await page.getByRole('button', { name: 'New chat' }).first().click();
@@ -320,7 +377,13 @@ try {
   const q5 = 'Set the price of Riz Parfumé to 30000';
   script(/price of Riz Parfumé/i, (ctx) => {
     const { json, obs } = ctx;
-    if (!json) return plain(ctx, 'The new price is waiting for your approval.');
+    // The answer is written slowly, so Approve is pressed while it is still
+    // being written: the finished answer must not bring the buttons back.
+    if (!json) {
+      return ctx.promptText.includes('[[NEEDS_TOOLS]]')
+        ? { text: '[[NEEDS_TOOLS]]' }
+        : { text: 'The new price is waiting for your approval. Check the change below, then approve it.', gapMs: 400 };
+    }
     if (!obs) return tool('update_product', { name_match: 'Riz Parfumé', price: 30000 });
     return final('The new price is waiting for your approval.');
   });
@@ -338,6 +401,7 @@ try {
   check('nothing changes before approval', Number(before5[0]?.price) === 20000, before5[0]);
   const approve = page.getByRole('button', { name: /Approve & Run/ }).first();
   if (cardShown) {
+    const statusAtApproval = await lastAnswer().getAttribute('data-message-status');
     await approve.click();
     let after5 = [];
     for (let i = 0; i < 50; i++) {
@@ -353,14 +417,22 @@ try {
     }
     check('the approval card is gone once the change has run', buttonsLeft === 0, await lastAnswer().innerText());
     check('the answer says it was done', /Action executed/i.test(await lastAnswer().innerText()));
+    check('Approve was pressed while the answer was still being written', statusAtApproval === 'streaming', statusAtApproval);
+    const finished5 = await waitForAnswerStatus('completed');
+    const after5Text = await lastAnswer().innerText().catch(() => '');
+    check(
+      '…and once the answer is finished, the card still says it was done, with no buttons',
+      finished5 && (await page.getByRole('button', { name: /Approve & Run/ }).count()) === 0 && /Action executed/i.test(after5Text),
+      after5Text.slice(0, 400)
+    );
     const audit = await db("SELECT count(*)::int AS n FROM products WHERE name = 'Riz Parfumé 25kg' AND price = 30000");
     check('the change ran once', audit[0].n === 1);
   }
 
   // --- 6. own key (BYOK) --------------------------------------------------------------
   console.log('\n[6] Own key (BYOK)');
-  await page.getByRole('button', { name: 'AI Fallback Pool' }).first().click();
-  await page.getByText('AI Providers & Bring Your Own Key (BYOK)').waitFor({ timeout: 10_000 });
+  await page.getByRole('button', { name: 'AI settings', exact: true }).first().click();
+  await page.getByText('AI providers & your own keys').waitFor({ timeout: 10_000 });
   await page.locator('[role="dialog"] button', { hasText: /Anthropic/ }).first().click();
   const keyInput = page.locator('[role="dialog"] input[type="password"]').first();
   await keyInput.fill('sk-ant-api03-revoked-e2e-key');
@@ -400,7 +472,7 @@ try {
   check('saving does not need a second provider call beyond validation', logSince(markSave).filter((e) => e.provider === 'anthropic').length <= 1, logSince(markSave).length);
 
   // Use it: own key only, Anthropic.
-  await page.getByRole('button', { name: 'My API Key (BYOK)' }).click();
+  await page.getByRole('button', { name: 'My own API key' }).click();
   await sleep(400);
   const useBtn = page.getByRole('button', { name: /Use Anthropic|Active provider/ }).first();
   await useBtn.click();
@@ -420,8 +492,8 @@ try {
   );
 
   // Remove it again.
-  await page.getByRole('button', { name: 'AI Fallback Pool' }).first().click();
-  await page.getByText('AI Providers & Bring Your Own Key (BYOK)').waitFor({ timeout: 10_000 });
+  await page.getByRole('button', { name: 'AI settings', exact: true }).first().click();
+  await page.getByText('AI providers & your own keys').waitFor({ timeout: 10_000 });
   await page.locator('[role="dialog"] button', { hasText: /Anthropic/ }).first().click();
   await page.getByRole('button', { name: 'Remove' }).first().click();
   let removed = [];

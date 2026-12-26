@@ -832,6 +832,7 @@ class AIFallbackPool {
         credentialSource: plan.mode,
         error: plan.error,
         errors: [plan.error.userMessage],
+        tier: 3,
       };
     }
 
@@ -846,6 +847,7 @@ class AIFallbackPool {
         credentialSource: plan?.mode || 'platform',
         error: null,
         errors: ['No AI provider credentials configured'],
+        tier: 3,
       };
     }
 
@@ -873,6 +875,7 @@ class AIFallbackPool {
           credentialSource: step.source,
           error: cancelErr,
           errors: [cancelErr.userMessage],
+          tier: 3,
         };
       }
       const limitErr = await this._reservePlanStep(plan, step, stepState);
@@ -883,6 +886,12 @@ class AIFallbackPool {
       }
 
       let emittedText = '';
+      // What the user has actually seen. For a plain answer that is every
+      // chunk; a caller streaming a JSON step shows only part of it (its
+      // reply) and says how much through shownChars.
+      const shownChars = () =>
+        typeof options.shownChars === 'function' ? Number(options.shownChars()) || 0 : emittedText.length;
+      if (typeof options.onAttempt === 'function') options.onAttempt(step);
       const startedAt = Date.now();
       try {
         const res = await stream({
@@ -894,7 +903,7 @@ class AIFallbackPool {
           systemPrompt: options.systemPrompt,
           temperature: options.temperature ?? 0.2,
           maxTokens: options.maxTokens ?? 1200,
-          responseJson: false,
+          responseJson: Boolean(options.responseJson),
           // A long answer may legitimately stream for minutes; the stream's
           // idle timeout (no bytes for 30s) catches a stalled provider instead.
           timeoutMs: options.timeoutMs ?? 180_000,
@@ -930,6 +939,7 @@ class AIFallbackPool {
           truncated: Boolean(res.truncated),
           finishReason: res.finishReason || null,
           failedSteps,
+          tier: step.source === 'platform' ? 1 : 0,
         };
       } catch (err) {
         const normErr = normalizeProviderError(err, {
@@ -940,12 +950,15 @@ class AIFallbackPool {
         await this._settlePlanStep(plan, step, { ok: false, normErr, emittedChars: emittedText.length });
         if (!primaryError) primaryError = normErr;
         this._recordStepFailure(step, normErr);
-        // If user cancelled OR partial chunks were already streamed to client, stop cleanly without mangling output
-        if (normErr.code === ERROR_CODES.CANCELLED || emittedText.length > 0) {
+        // Stop on a cancel, or once the user has seen part of an answer: the
+        // next provider would start it again and garble what is on screen.
+        // Before anything was shown, the next provider gets its turn.
+        const shown = shownChars();
+        if (normErr.code === ERROR_CODES.CANCELLED || shown > 0) {
           return {
             success: false,
             cancelled: normErr.code === ERROR_CODES.CANCELLED,
-            streamInterrupted: emittedText.length > 0 && normErr.code !== ERROR_CODES.CANCELLED,
+            streamInterrupted: shown > 0 && normErr.code !== ERROR_CODES.CANCELLED,
             text: emittedText || null,
             providerId: step.provider,
             provider: step.provider,
@@ -954,6 +967,7 @@ class AIFallbackPool {
             error: normErr,
             errors: [normErr.userMessage],
             failedSteps,
+            tier: 3,
           };
         }
         failedSteps.push(describeFailedStep(step, normErr));
@@ -971,6 +985,7 @@ class AIFallbackPool {
       error: primaryError,
       errors,
       failedSteps,
+      tier: 3,
     };
   }
 

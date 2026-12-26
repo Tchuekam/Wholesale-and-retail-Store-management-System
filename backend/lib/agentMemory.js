@@ -274,10 +274,22 @@ function compactConversationHistory(history = []) {
 function buildSpokenReply(reply, language = 'en') {
   const text = String(reply || '')
     .replace(/```[\s\S]*?```/g, ' ')
+    // Characters escaped so they show as text (\*, \[ …) are read as themselves.
+    .replace(/\\([\\`*_[\]~|<>#-])/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/g, '')
-    .replace(/(?:^|\n)\s*\d+\.\s+/g, ' ')
-    .replace(/[*_`#>|]/g, ' ')
+    // Table separator rows and horizontal rules say nothing.
+    .replace(/^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)*\|?[ \t]*$/gm, '')
+    // A line that ends in a colon introduces a list: end the sentence there,
+    // and read each list item as a sentence of its own.
+    .replace(/:[ \t]*\n/g, '.\n')
+    .replace(/^[ \t]*(?:\d+\.|[-+*])[ \t]+(.*)$/gm, (_, item) => {
+      const t = item.trim();
+      return ` ${/[.!?…]$/.test(t) ? t : `${t}.`}`;
+    })
+    .replace(/[*`~\\]/g, '')
+    .replace(/[_#>|]/g, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
   if (!text) return language === 'fr' ? 'Terminé.' : 'Done.';

@@ -15,6 +15,34 @@ export function GlobalAgentWidget() {
   const location = useLocation();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
+  // On phones and tablets the button would sit on top of whatever row is under
+  // it (a row's Edit or Remove button), so it tucks away while the page
+  // scrolls down and comes back on the way up.
+  const [tucked, setTucked] = useState(false);
+
+  useEffect(() => {
+    setTucked(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    let last = window.scrollY;
+    let frame = 0;
+    const onScroll = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const y = window.scrollY;
+        if (Math.abs(y - last) < 8) return;
+        setTucked(y > last && y > 80);
+        last = y;
+      });
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, []);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -41,10 +69,13 @@ export function GlobalAgentWidget() {
           type="button"
           onClick={() => setOpen(true)}
           aria-label={t('agent.fabLabel')}
-          className="fixed right-4 bottom-24 md:bottom-6 z-40 inline-flex items-center gap-2.5 pl-3 pr-4 py-2.5 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 shadow-lg hover:bg-black dark:hover:bg-white transition active:scale-95 text-xs font-bold"
+          title={t('agent.fabLabel')}
+          className={`fixed right-3 sm:right-4 bottom-24 lg:bottom-6 z-40 inline-flex items-center justify-center gap-2.5 w-12 h-12 sm:w-auto sm:h-auto sm:pl-3 sm:pr-4 sm:py-2.5 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 shadow-lg hover:bg-black dark:hover:bg-white transition duration-200 active:scale-95 text-xs font-bold ${
+            tucked ? 'max-lg:translate-y-28 max-lg:opacity-0 max-lg:pointer-events-none' : ''
+          }`}
         >
-          <span className="magida-orb-sm w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>{t('agent.fabLabel')}</span>
+          <span className="magida-orb-sm w-5 h-5 sm:w-4 sm:h-4 shrink-0" aria-hidden="true" />
+          <span className="hidden sm:inline">{t('agent.fabLabel')}</span>
         </button>
       )}
 
@@ -66,7 +97,7 @@ export function GlobalAgentWidget() {
                 <div className="magida-orb-sm w-7 h-7 shrink-0" aria-hidden="true" />
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-ink-900 dark:text-ink-50 truncate">{t('agent.title')}</div>
-                  <div className="text-[10px] text-stone-400 truncate">Ctrl+K</div>
+                  <div className="hidden sm:block text-[10px] text-stone-400 truncate">Ctrl+K</div>
                 </div>
               </div>
               <div className="flex items-center gap-1 shrink-0">
@@ -77,7 +108,8 @@ export function GlobalAgentWidget() {
                     navigate('/admin/copilot');
                   }}
                   title={t('agent.title')}
-                  className="w-8 h-8 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 flex items-center justify-center hover:bg-stone-200 dark:hover:bg-stone-700 transition"
+                  aria-label={t('agent.title')}
+                  className="w-8 h-8 shrink-0 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 flex items-center justify-center hover:bg-stone-200 dark:hover:bg-stone-700 transition"
                 >
                   <Maximize2 size={14} />
                 </button>
@@ -85,7 +117,7 @@ export function GlobalAgentWidget() {
                   type="button"
                   onClick={() => setOpen(false)}
                   aria-label={t('agent.close')}
-                  className="w-8 h-8 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 flex items-center justify-center hover:bg-stone-200 dark:hover:bg-stone-700 transition"
+                  className="w-8 h-8 shrink-0 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 flex items-center justify-center hover:bg-stone-200 dark:hover:bg-stone-700 transition"
                 >
                   <X size={15} />
                 </button>

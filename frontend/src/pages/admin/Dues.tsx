@@ -516,7 +516,7 @@ export default function Dues() {
 
       {payLinkModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
-          <div className="card max-w-md w-full p-5 space-y-4 text-center">
+          <div className="card max-w-md w-full max-h-[92dvh] overflow-y-auto p-5 space-y-4 text-center">
             <div className="flex items-center justify-between gap-2">
               <div className="text-left min-w-0">
                 <h3 className="font-display font-bold text-base text-ink-900 truncate">
@@ -665,11 +665,13 @@ function KpiCard({
 }) {
   return (
     <div className="card p-4 space-y-1 min-w-0">
-      <div className={`meta-label flex items-center gap-1.5 ${tone === 'danger' ? 'text-danger' : ''}`}>
-        {icon}
-        <span className="truncate">{label}</span>
+      <div className={`meta-label flex items-start gap-1.5 ${tone === 'danger' ? 'text-danger' : ''}`}>
+        <span className="shrink-0 mt-px">{icon}</span>
+        <span className="line-clamp-2">{label}</span>
       </div>
-      <div className={`stat-value truncate ${tone === 'danger' ? '!text-danger' : ''}`}>{value}</div>
+      {/* An amount is never cut short ("3,450,00…" reads as another number):
+          on a narrow phone the currency wraps onto its own line instead. */}
+      <div className={`stat-value break-words max-xs:text-lg ${tone === 'danger' ? '!text-danger' : ''}`}>{value}</div>
       <div className="text-[11px] text-stone-400 tabular-nums truncate">{detail}</div>
     </div>
   );

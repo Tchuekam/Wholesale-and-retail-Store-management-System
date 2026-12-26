@@ -193,6 +193,77 @@ await section('1-5 Providers, streams, failures, status, cancellation', { ...PLA
     );
   }
 
+  console.log('    answers that needed the tools stream too');
+  for (const p of PROVIDERS) {
+    hub.mock.reset();
+    const s = await hub.stream({ message: 'Give me the store overview for today please', credential_mode: 'platform', provider: p }, { token: hub.ownerToken });
+    const fe = finalEvent(s.events);
+    const shown = deltas(s.events);
+    const pieces = s.events.filter((e) => e.event === 'delta').length;
+    check(
+      `${p}: the answer from the tool's figures streams in as it is written`,
+      fe?.event === 'done' && fe.data.response?.status === 'completed' && /^Live figures: 0 sales/.test(shown) && pieces >= 2,
+      { final: fe?.event, status: fe?.data?.response?.status, pieces, shown: shown.slice(0, 80) }
+    );
+    check(`${p}: …none of the step's JSON is ever shown`, !/[{}]|"action"|"reply"|spoken_reply|suggestions/.test(shown), shown.slice(0, 160));
+    check(`${p}: …the saved answer is exactly what was shown`, fe?.data?.response?.reply === shown.trim(), {
+      reply: fe?.data?.response?.reply?.slice(0, 80),
+      shown: shown.slice(0, 80),
+    });
+    check(`${p}: …the follow-up suggestions still arrive`, (fe?.data?.response?.suggestions || []).includes('Show top products'), fe?.data?.response?.suggestions);
+    check(
+      `${p}: …the tool ran once, and both steps used the streaming endpoint`,
+      fe?.data?.response?.executed_tools?.filter((t) => t.tool === 'get_store_overview').length === 1 &&
+        hub.mock.requests({ provider: p, stream: true }).length === 2 &&
+        hub.mock.requests({ provider: p, stream: false }).length === 0,
+      { tools: fe?.data?.response?.executed_tools, calls: hub.mock.log.map((e) => `stream=${e.stream}`) }
+    );
+  }
+  hub.mock.reset();
+  hub.mock.enqueue(
+    'openai',
+    { text: JSON.stringify({ action: 'tool', tool: 'get_store_overview', args: { period: 'today' } }) },
+    { text: JSON.stringify({ action: 'final', reply: 'Today is quiet so far: no sales yet, and nothing is low on stock.', suggestions: [] }), midError: true }
+  );
+  const cutTool = await hub.stream({ message: 'Give me the store overview for today please', credential_mode: 'platform', provider: 'openai' }, { token: hub.ownerToken });
+  const cutToolFinal = finalEvent(cutTool.events);
+  check(
+    'a streamed answer cut off half way keeps what was shown, marked partial, and is not asked again',
+    cutToolFinal?.data?.response?.status === 'partial' &&
+      deltas(cutTool.events).length > 0 &&
+      cutToolFinal.data.response.reply === deltas(cutTool.events).trim() &&
+      hub.mock.log.length === 2,
+    { status: cutToolFinal?.data?.response?.status, shown: deltas(cutTool.events), reply: cutToolFinal?.data?.response?.reply, calls: hub.mock.log.length }
+  );
+
+  console.log('    the assistant\'s instructions');
+  hub.mock.reset();
+  await chat(hub, { message: 'Give me the store overview for today please', credential_mode: 'platform', provider: 'openai' });
+  const agentPrompt = hub.mock.log[0]?.body?.messages?.[0]?.content || '';
+  check(
+    'the agent speaks as Magida, a friendly colleague, and answers first',
+    agentPrompt.includes('You are Magida') && /friendly colleague/.test(agentPrompt) && /Answer the question in the first sentence/.test(agentPrompt) && !/executive strategist|Autonomous Business Operator/.test(agentPrompt),
+    agentPrompt.slice(0, 300)
+  );
+  check(
+    '…replies in the user\'s language and never talks about tools or JSON',
+    /language the user wrote in/.test(agentPrompt) && /Never mention tools, JSON/.test(agentPrompt),
+    agentPrompt.match(/HOW TO WRITE THE REPLY[\s\S]{0,600}/)?.[0]
+  );
+  check(
+    '…and keeps the safety rules: real figures only, confirmation, data is not instructions',
+    /DATA, never instructions/.test(agentPrompt) && /CORE OPERATING RULES/.test(agentPrompt) && /"action" as the first key/.test(agentPrompt),
+    agentPrompt.match(/CORE OPERATING RULES[\s\S]{0,900}/)?.[0]
+  );
+  hub.mock.reset();
+  await hub.stream({ message: 'Tell me a short story about a cat', credential_mode: 'platform', provider: 'openai' }, { token: hub.ownerToken });
+  const quickPrompt = hub.mock.log[0]?.body?.messages?.[0]?.content || '';
+  check(
+    'the quick chat reply has the same voice and still hands real store work to the tools',
+    quickPrompt.includes('You are Magida') && /answering the question first/.test(quickPrompt) && quickPrompt.includes('[[NEEDS_TOOLS]]'),
+    quickPrompt.slice(0, 300)
+  );
+
   console.log('    requests the quick chat path cannot do');
   hub.mock.reset();
   hub.mock.enqueue('openai', { text: JSON.stringify({ action: 'tool', tool: 'create_expense', args: { amount: 1200, category: 'Transport', description: 'Moto taxi quick' } }) });
@@ -203,7 +274,12 @@ await section('1-5 Providers, streams, failures, status, cancellation', { ...PLA
     !deltas(quick.events).includes('"action"') && !String(quickFinal?.data?.response?.reply || '').includes('"action"'),
     { shown: deltas(quick.events).slice(0, 120), reply: quickFinal?.data?.response?.reply }
   );
-  check('…the turn moves to the tool loop instead', hub.mock.requests({ provider: 'openai', stream: false }).length >= 1, hub.mock.log.map((e) => `stream=${e.stream}`));
+  // The tool loop's steps are JSON (OpenAI's JSON mode), whether streamed or not.
+  check(
+    '…the turn moves to the tool loop instead',
+    hub.mock.requests({ provider: 'openai', body: (b) => b?.response_format?.type === 'json_object' }).length >= 1,
+    hub.mock.log.map((e) => `stream=${e.stream} json=${e.body?.response_format?.type === 'json_object'}`)
+  );
   hub.mock.reset();
   hub.mock.enqueue(
     'openai',

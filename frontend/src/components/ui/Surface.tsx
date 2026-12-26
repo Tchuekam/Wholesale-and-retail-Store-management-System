@@ -82,7 +82,9 @@ export function PageHeader({
         <h1 className="page-title truncate">{title}</h1>
         {subtitle && <p className="page-subtitle">{subtitle}</p>}
       </div>
-      {actions && <div className="flex items-center gap-2 shrink-0 flex-wrap">{actions}</div>}
+      {/* max-w-full lets the buttons wrap onto a second row on a narrow screen
+          instead of running past its edge. */}
+      {actions && <div className="flex items-center gap-2 shrink-0 flex-wrap max-w-full">{actions}</div>}
     </div>
   );
 }
