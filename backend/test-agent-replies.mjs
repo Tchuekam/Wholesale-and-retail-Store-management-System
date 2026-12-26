@@ -257,5 +257,104 @@ test('no reply, in either language, uses internal jargon or shows a missing valu
   }
 });
 
+// ---------------------------------------------------------------------------
+// When the AI stops partway through (found live: "Done: discover skills; get
+// proactive intelligence. OpenAI returned an empty response.")
+// ---------------------------------------------------------------------------
+const { SKILL_PACKS } = require('./lib/agentSkillRouter.js');
+const TOOL_NAME = /\b[a-z]+_[a-z_]+\b/;
+const WHY_EN = 'Google Gemini is overloaded or down right now. Try again in a minute.';
+const WHY_FR = 'Google Gemini est surchargé ou indisponible pour le moment. Réessayez dans une minute.';
+
+test('every tool the hub can run says, in words, what it looked at', () => {
+  const hubTools = new Set(['discover_skills']);
+  for (const pack of Object.values(SKILL_PACKS)) for (const t of pack.tools || []) hubTools.add(String(t).match(/^[a-z_]+/)[0]);
+  const missing = [...hubTools].filter((t) => !(t in R.TOOL_TOPIC));
+  assert.deepStrictEqual(missing, [], `tools with no topic: ${missing.join(', ')}`);
+});
+
+test('an answer cut off after reading the shop says what it looked at and why it stopped, with no tool names', () => {
+  const steps = [
+    { tool: 'discover_skills', kind: 'read', facts: null },
+    { tool: 'get_proactive_intelligence', kind: 'read', facts: null },
+    { tool: 'get_reorder_list', kind: 'read', facts: null },
+  ];
+  const en = R.interruptedReply(steps, { isFr: false, currency: 'XAF', why: WHY_EN });
+  assert.ok(/^I looked at the shop’s figures and your stock, but I couldn’t finish the answer\. Google Gemini is overloaded/.test(en), en);
+  assert.ok(!TOOL_NAME.test(en) && !/discover|skills|Done:/.test(en), en);
+  const fr = R.interruptedReply(steps, { isFr: true, currency: 'XAF', why: WHY_FR });
+  assert.ok(/^J’ai consulté les chiffres de la boutique et votre stock, mais je n’ai pas pu terminer la réponse\. Google Gemini est surchargé/.test(fr), fr);
+});
+
+test('…a change already made is stated first, with its figures, so nobody asks for it twice', () => {
+  const steps = [
+    { tool: 'discover_skills', kind: 'read' },
+    { tool: 'create_expense', kind: 'write', facts: R.toolFacts('create_expense', { amount: 2500 }, { status: 'created', expense: { amount: '2500.00', category: 'transport' } }) },
+  ];
+  const en = R.interruptedReply(steps, { isFr: false, currency: 'XAF', why: WHY_EN });
+  assert.ok(en.startsWith('I recorded the expense of **2,500 XAF** (transport).'), en);
+  assert.ok(/The change is saved, so there’s no need to ask for it again\.$/.test(en), en);
+  const fr = R.interruptedReply(steps, { isFr: true, currency: 'XAF', why: WHY_FR });
+  assert.ok(frNum('J’ai enregistré la dépense de **2 500 XAF** (transport).').test(fr), fr);
+  assert.ok(/inutile de la redemander\.$/.test(fr), fr);
+  const two = R.interruptedReply(
+    [
+      { tool: 'update_product', kind: 'write', facts: R.toolFacts('update_product', { price: 21000 }, { product: { name: 'Riz *Parfumé*', price: '21000' } }) },
+      { tool: 'adjust_stock', kind: 'write', facts: R.toolFacts('adjust_stock', {}, { name: 'Savon', delta: -3, new_stock: 12 }) },
+    ],
+    { isFr: false, currency: 'XAF', why: WHY_EN }
+  );
+  assert.ok(two.includes('I updated **Riz \\*Parfumé\\***: its price is now **21,000 XAF**.') && two.includes('I changed the stock of **Savon** by -3; it’s now 12.'), two);
+  assert.ok(/The changes are saved, so there’s no need to ask for them again\.$/.test(two), two);
+});
+
+test('…a calculation that already ran gives its answer even though the AI stopped', () => {
+  const facts = R.toolFacts('calculate_pricing', { cost: 800, target_margin_percent: 25 }, { unit_cost: 800, selling_price: 1066.67, unit_profit: 266.67, margin_percent: 25, currency: 'XAF' });
+  const en = R.interruptedReply([{ tool: 'calculate_pricing', kind: 'read', facts }], { isFr: false, currency: 'XAF', why: WHY_EN });
+  assert.ok(en.startsWith('To make a **25%** margin on a cost of 800 XAF, sell it at **1,067 XAF**: a profit of 267 XAF per unit.'), en);
+  assert.ok(!/no need to ask/.test(en), 'nothing was changed, so nothing is said to be saved');
+  const fr = R.interruptedReply([{ tool: 'calculate_pricing', kind: 'read', facts }], { isFr: true, currency: 'XAF', why: WHY_FR });
+  assert.ok(frNum('Pour une marge de **25 %** sur un coût de 800 XAF, vendez-le **1 067 XAF**').test(fr), fr);
+});
+
+test('steps that failed are explained in words, not as "tool: error"', () => {
+  const en = R.failedStepsReply([{ tool: 'update_product', summary: 'Product not found in this store.' }], [], { isFr: false, currency: 'XAF' });
+  assert.strictEqual(en, 'Something went wrong with your products: Product not found in this store. Try again, or put the request another way.');
+  const fr = R.failedStepsReply([{ tool: 'create_expense', summary: 'Amount must be positive' }], [], { isFr: true, currency: 'XAF' });
+  assert.ok(fr.startsWith('Je n’ai pas réussi sur vos dépenses : Amount must be positive.'), fr);
+  const mixed = R.failedStepsReply(
+    [{ tool: 'adjust_stock', summary: 'Product not found in this store.' }],
+    [{ tool: 'create_customer', kind: 'write', facts: { name: 'Awa Bello' } }],
+    { isFr: false, currency: 'XAF' }
+  );
+  assert.ok(mixed.startsWith('I added the customer **Awa Bello**.\n\nSomething went wrong with your stock'), mixed);
+});
+
+test('basic mode never tells a shop with a connected AI to connect one', () => {
+  const why = 'Google Gemini is getting more requests than this key allows right now. Try again in about 20 seconds.';
+  const open = R.basicModeOpening('Which product sold best this week?', { isFr: false, storeName: 'Boutique', aiUnavailable: why });
+  const note = R.basicModeNote({ isFr: false, aiUnavailable: why });
+  assert.ok(/isn’t answering right now/.test(open) && !/basic mode|connect an AI key/i.test(open + note), open + note);
+  assert.strictEqual(note, why);
+  const file = R.fileReceivedReply('stock.csv', 12, { isFr: true, aiUnavailable: 'Google Gemini est surchargé ou indisponible pour le moment. Réessayez dans une minute.' });
+  assert.ok(/ne répond pas pour le moment/.test(file) && !/ajoutez une clé IA/.test(file), file);
+  // With no AI connected, the advice to connect one stays.
+  assert.ok(/connect an AI key/.test(R.basicModeNote({ isFr: false })));
+});
+
+test('approval, documents and plain endings read as sentences, in both languages', () => {
+  const samples = [
+    R.approvalPendingReply('Change price of "Riz" from 20000 to 30000 XAF', EN),
+    R.approvalPendingReply('Change price of "Riz" from 20000 to 30000 XAF', FR),
+    R.artifactsReadyReply(['Inventory valuation', 'Price list'], EN),
+    R.artifactsReadyReply(['Valorisation du stock'], FR),
+    R.stepsDoneReply(EN),
+    R.stepsDoneReply(FR),
+  ];
+  assert.ok(samples[0].includes('**Approve & Run**') && samples[1].includes('**Approuver et exécuter**'), samples.slice(0, 2).join('\n'));
+  assert.strictEqual(samples[2], 'Here you go: **Inventory valuation** and **Price list**. Download or print it below.');
+  for (const s of samples) assert.ok(!JARGON.test(s) && !/executed actions|Generated /.test(s), s);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

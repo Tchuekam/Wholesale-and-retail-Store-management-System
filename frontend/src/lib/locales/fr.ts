@@ -1954,7 +1954,7 @@ export const fr: Record<keyof typeof en, string> = {
   'agent.byokConnected': 'Clé BYOK active',
   'agent.platformReady': 'Plateforme prête',
   'agent.platformUnavailable': 'Aucune clé plateforme',
-  'agent.fallbackToggleLabel': 'Autoriser le basculement automatique vers d’autres fournisseurs en cas de panne',
+  'agent.fallbackToggleLabel': 'Si l’IA choisie est occupée ou a épuisé son allocation, laisser un autre modèle ou fournisseur répondre',
   'agent.capVision': 'Vision',
   'agent.capStreaming': 'Streaming',
   'agent.capTools': 'Outils',

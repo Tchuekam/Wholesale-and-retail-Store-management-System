@@ -6,7 +6,32 @@ All notable changes to the MAGIDA Supermarket Management System and Point of Sal
 
 ## [Unreleased]
 
-### Every screen on every size, and an assistant that talks like one
+### First live run with Google Gemini: limits read right, and plain replies when the AI stops
+
+Found by running the agent against the real Gemini API with a free-tier key
+(through Google's OpenAI-compatible endpoint; Magida's own Gemini connector
+reads the same error bodies and was fixed the same way, but has not yet been
+run live). Each fix is pinned by `backend/test-ai-errors.mjs`,
+`backend/test-agent-replies.mjs` and sections 1 and 18–20 of
+`backend/test-agent-providers.mjs`, whose simulated Gemini now sends the exact
+error bodies Google sent. A second live run after the fixes answered all eight
+test conversations (English, French and Pidgin, figures, a table, a debt
+follow-up, an expense, a price change and a margin) with none of these faults.
+
+#### Fixed
+- **A used-up daily allowance was reported as "retry in about 60s".** A free-tier Gemini key gets 20 requests a day per model; when they ran out, Google said the allowance resets in about 18 hours, but the hub only looked for a `Retry-After` header (Google sends none) and missed the error inside the array that Google's OpenAI-compatible endpoint wraps it in. The hub now reads Google's quota details: a daily limit says plainly that today's allowance for that model is used up and when it resets; a per-minute limit says how many seconds to wait.
+- **A per-minute limit could lock a model of the shared key for 30 minutes.** Google words every quota error "You exceeded your current quota… Quota exceeded for metric", and the hub took that wording for a daily limit. The model now rests for the wait Google gives, and comes back after it.
+- **One model running out stopped a user's own key.** Google limits each model of a key separately, but with a user's own key only the chosen model was ever tried. When that model has used its allowance or is overloaded ("high demand"), the same key now answers with up to two other models of the same or a lighter class, unless the user picked a model for this message or turned off automatic fallback. A model that has used its daily allowance is not asked again until it resets, and a rejected key is not called again for each of its models.
+- **Robotic replies when the AI stopped partway.** An answer cut off after the hub had already looked things up read "Done: discover skills; get proactive intelligence. OpenAI returned an empty response". It now says, in the user's language, what was looked at or changed (with the figures, and that a change is saved so nobody asks for it twice), gives the result of any calculation that already ran, and why the rest is missing. Failed steps, approvals and documents are described the same way, never with tool names.
+- **Basic mode told shops with a working key to "connect an AI key".** When the connected AI does not answer, the basic answer now says the AI isn't answering right now, and why.
+- **The model asked at every step.** An answer is planned once, and on the shared key a model that had used its day (or was overloaded) in one step of an answer was asked again at each of its next steps. It is now passed over for the rest of the answer.
+- **A slow provider held the user.** Google held one request 89 seconds before answering, and the hub waited, though another model was ready. A model that has not started to answer after `AI_FIRST_RESPONSE_TIMEOUT_MS` (20 s) is now left for the next one; the last option is still waited for.
+- **The hand-over marker was shown.** The quick chat path tells the model to reply `[[NEEDS_TOOLS]]` alone when it needs the shop's data; one model wrote a whole answer and then the marker. The marker is now never shown or saved, wherever it appears: after an answer, it goes with the unfinished sentence that led into it; after a single line ("Sure, I'll log that"), the line stays and the shop's tools answer after it.
+- **French amounts were written the English way** ("47,000 XAF") by the model and in 27 texts the hub writes itself, including the WhatsApp reminder a shop sends a customer, which also gave its date as "2026-12-20". They now read "47 000 XAF" and "arrivé à échéance le 20 décembre 2026".
+- **The assistant guessed the user's gender** ("My sister…" in Pidgin). Its instructions now tell it not to.
+- When another model of the user's own key answers, the answer says so ("gemini-4-hydrogen has used today's allowance, so gemini-3.8-flash answered on the same key"), on every answer while the chosen model rests, not only on the one where it failed. In Auto mode, a key whose model has used its day is no longer described as having "no credit left".
+- The automatic fallback setting now says it covers other models as well as other providers.
+
 
 #### Screens
 Found and pinned by the new layout suite (`test-e2e-responsive.mjs`, in CI), which

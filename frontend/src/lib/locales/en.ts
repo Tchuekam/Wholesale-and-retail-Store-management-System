@@ -1952,7 +1952,7 @@ export const en = {
   'agent.byokConnected': 'BYOK Connected',
   'agent.platformReady': 'Platform Ready',
   'agent.platformUnavailable': 'No Platform Key',
-  'agent.fallbackToggleLabel': 'Allow automatic fallback to other healthy providers if the selected one fails',
+  'agent.fallbackToggleLabel': 'If the chosen AI is busy or has used its allowance, let another model or provider answer',
   'agent.capVision': 'Vision',
   'agent.capStreaming': 'Streaming',
   'agent.capTools': 'Tools',

@@ -458,6 +458,10 @@ async function resolveExecutionPlan({
     (requestedProvider && normalizeProviderId(requestedProvider) !== prefs.preferred_provider ? null : prefs.preferred_model) ||
     null;
   const fallbackEnabled = prefs.fallback_enabled !== false;
+  // The app sends the saved preference with every message; only a model that
+  // differs from it (one pinned to this conversation, say) is forced.
+  const modelForcedForRequest =
+    typeof requestedModel === 'string' && requestedModel.trim() !== '' && requestedModel.trim() !== (prefs.preferred_model || '');
 
   const byokCreds = mode === 'platform' ? [] : await loadDecryptedByokCredentials(storeId, userId);
   const platformPoolEntries = mode === 'byok' ? [] : aiPool.getPlatformEntries({ purpose, routingTier });
@@ -475,25 +479,60 @@ async function resolveExecutionPlan({
     steps.push({ ...step, capabilities: caps });
   };
 
-  const addByokForProvider = (provId, explicitModel = null) => {
-    const matches = byokCreds.filter((c) => c.provider === provId);
+  // When the model asked of a user's own key is busy, retired, or out of its
+  // allowance for the day, the same key can usually still answer with another
+  // model of that provider (on Gemini's free tier every model has a daily
+  // allowance of its own). With fallback on, and no model forced for this one
+  // request, up to two such models follow on the same key, never of a dearer
+  // class than the one asked for. Answer details show which model answered.
+  const TIER_RANK = { fast: 1, balanced: 2, reasoning: 3 };
+  const sameKeyBackupModels = (provId, model) => {
+    if (!fallbackEnabled || modelForcedForRequest) return [];
+    const ceiling = TIER_RANK[getModelCapabilities(provId, model).tier] || TIER_RANK.balanced;
+    const catalogModels = getProviderModels(provId);
+    const preferredOrder =
+      typeof aiPool?.modelOrderFor === 'function' ? aiPool.modelOrderFor(provId, purpose === 'vision' ? 'vision' : 'chat') : [];
+    const out = [];
+    for (const id of [...preferredOrder, ...catalogModels.map((m) => m.id)]) {
+      if (id === model || out.includes(id)) continue;
+      const known = catalogModels.find((m) => m.id === id);
+      if (!known || (TIER_RANK[known.tier] || TIER_RANK.balanced) > ceiling) continue;
+      out.push(id);
+      if (out.length === 2) break;
+    }
+    return out;
+  };
+
+  const byokTargets = (provId, explicitModel = null) => {
     const meta = getProviderMeta(provId);
-    if (!meta) return;
-    for (const c of matches) {
-      const targetModel =
-        explicitModel ||
-        c.defaultModel ||
-        (purpose === 'vision' ? meta.defaultVisionModel : meta.defaultModel);
-      if (!targetModel) continue;
-      pushStep({
-        source: c.source,
-        provider: provId,
-        model: targetModel,
-        apiKey: c.apiKey,
-        keyId: c.keyId,
-        fingerprint: c.fingerprint,
-        label: c.label,
-      });
+    if (!meta) return [];
+    return byokCreds
+      .filter((c) => c.provider === provId)
+      .map((c) => ({
+        c,
+        model: explicitModel || c.defaultModel || (purpose === 'vision' ? meta.defaultVisionModel : meta.defaultModel),
+      }))
+      .filter((t) => t.model);
+  };
+  const byokStep = (c, provId, model, extra = {}) => ({
+    source: c.source,
+    provider: provId,
+    model,
+    apiKey: c.apiKey,
+    keyId: c.keyId,
+    fingerprint: c.fingerprint,
+    label: c.label,
+    ...extra,
+  });
+
+  const addByokForProvider = (provId, explicitModel = null) => {
+    for (const { c, model } of byokTargets(provId, explicitModel)) pushStep(byokStep(c, provId, model));
+  };
+  const addByokBackupsForProvider = (provId, explicitModel = null) => {
+    for (const { c, model } of byokTargets(provId, explicitModel)) {
+      for (const backup of sameKeyBackupModels(provId, model)) {
+        pushStep(byokStep(c, provId, backup, { sameKeyFallbackFor: model }));
+      }
     }
   };
 
@@ -518,6 +557,7 @@ async function resolveExecutionPlan({
   if (mode === 'byok') {
     if (preferredProvider) {
       addByokForProvider(preferredProvider, preferredModel);
+      addByokBackupsForProvider(preferredProvider, preferredModel);
       if (fallbackEnabled) {
         for (const c of byokCreds) {
           if (c.provider !== preferredProvider) addByokForProvider(c.provider, null);
@@ -526,6 +566,9 @@ async function resolveExecutionPlan({
     } else {
       for (const c of byokCreds) {
         addByokForProvider(c.provider, null);
+      }
+      for (const c of byokCreds) {
+        addByokBackupsForProvider(c.provider, null);
       }
     }
     if (steps.length === 0) {
@@ -562,10 +605,12 @@ async function resolveExecutionPlan({
     // mode === 'auto': Prefer user/store BYOK for preferred provider (or any BYOK), then Platform
     if (preferredProvider) {
       addByokForProvider(preferredProvider, preferredModel);
+      addByokBackupsForProvider(preferredProvider, preferredModel);
       addPlatformForProvider(preferredProvider, preferredModel);
     }
     if (fallbackEnabled || !preferredProvider) {
       for (const c of byokCreds) addByokForProvider(c.provider, null);
+      if (!preferredProvider) for (const c of byokCreds) addByokBackupsForProvider(c.provider, null);
       for (const e of platformPoolEntries) pushStep(e);
     }
   }

@@ -676,7 +676,12 @@ Sellers cannot use it.
   the reader's permissions.
 - **Reliability.** Stop and closed connections cancel the provider request; a
   stream that goes silent for `AI_STREAM_IDLE_TIMEOUT_MS` (default 30 s) ends as
-  *partial*, never as a complete answer. Retry sends the same turn again: an answer
+  *partial*, never as a complete answer. A model that has not started to answer
+  after `AI_FIRST_RESPONSE_TIMEOUT_MS` (default 20 s) is left for the next model
+  or key while one remains. Daily and per-minute limits are read from the
+  provider's own answer: a model that has used its day rests until it resets,
+  and a user's own key answers with another of its models meanwhile (unless
+  automatic fallback is off). Retry sends the same turn again: an answer
   that already changed the store is shown again rather than run twice. A user can
   run three answers at once.
 

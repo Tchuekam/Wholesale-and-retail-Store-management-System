@@ -86,6 +86,9 @@ jobs:
           node test-agent-markdown.mjs
           node backend/test-agent-reply-stream.mjs
           node backend/test-agent-replies.mjs
+          # Provider limit errors read right: per day vs per minute, the real
+          # wait, plain words in English and French.
+          node backend/test-ai-errors.mjs
 
       - name: Backend & PostgreSQL 16 Production Audit Suite
         env:

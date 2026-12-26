@@ -16,7 +16,7 @@
  */
 
 const { getProviderMeta, getModelCapabilities, normalizeProviderId } = require('./catalog');
-const { AIProviderError, ERROR_CODES, normalizeProviderError } = require('./errors');
+const { AIProviderError, ERROR_CODES, normalizeProviderError, errorBodyMessage } = require('./errors');
 
 function composeSignal(timeoutMs, externalSignal) {
   const timeoutSignal = AbortSignal.timeout(Math.max(1_000, Number(timeoutMs) || 20_000));
@@ -60,6 +60,27 @@ function toProviderError(err, { provider, model, source, signal }) {
  * How long a stream may go without sending a byte before it counts as stalled.
  * AI_STREAM_IDLE_TIMEOUT_MS overrides the 30 s default (minimum 2 s).
  */
+/**
+ * fetch, giving up when the provider has not started to answer (sent its
+ * response headers) within `firstResponseTimeoutMs`. The pool sets it only
+ * while another model can still answer: a provider that holds requests under
+ * load (seen live: Gemini, 89 s before replying) must not hold the user then.
+ * Once the answer starts, the stream's idle timeout takes over.
+ */
+async function fetchWithFirstResponseDeadline(url, init, firstResponseTimeoutMs) {
+  const ms = Number(firstResponseTimeoutMs);
+  if (!Number.isFinite(ms) || ms <= 0) return fetch(url, init);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => {
+    ctrl.abort(new DOMException(`The provider did not start answering within ${Math.round(ms / 1000)}s (timed out)`, 'TimeoutError'));
+  }, ms);
+  try {
+    return await fetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function streamIdleTimeoutMs() {
   const n = Number.parseInt(String(process.env.AI_STREAM_IDLE_TIMEOUT_MS || ''), 10);
   return Number.isFinite(n) && n >= 2000 ? n : 30_000;
@@ -280,6 +301,7 @@ async function readSseEvents(res, onEvent, signal, { idleTimeoutMs = 30_000 } = 
 // ============================================================================
 
 async function callGemini({
+  firstResponseTimeoutMs = null,
   model,
   apiKey,
   messages,
@@ -325,28 +347,32 @@ async function callGemini({
 
   let res;
   try {
-    res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
+    res = await fetchWithFirstResponseDeadline(
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: composeSignal(googleSearch ? Math.max(timeoutMs, 22_000) : timeoutMs, signal),
       },
-      body: JSON.stringify(body),
-      signal: composeSignal(googleSearch ? Math.max(timeoutMs, 22_000) : timeoutMs, signal),
-    });
+      stream ? firstResponseTimeoutMs : null
+    );
   } catch (err) {
     throw toProviderError(err, { ...errMeta, signal });
   }
 
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
-    const rawMsg = data?.error?.message || data?.error?.status || `HTTP ${res.status}`;
     throw normalizeProviderError(null, {
       provider: 'gemini',
       model,
       status: res.status,
       headers: res.headers,
-      rawMessage: rawMsg,
+      rawMessage: errorBodyMessage(data, `HTTP ${res.status}`),
+      errorBody: data,
       source,
     });
   }
@@ -488,7 +514,8 @@ async function callGeminiVision({
       model,
       status: res.status,
       headers: res.headers,
-      rawMessage: data?.error?.message || data?.error?.status || `HTTP ${res.status}`,
+      rawMessage: errorBodyMessage(data, `HTTP ${res.status}`),
+      errorBody: data,
       source,
     });
   }
@@ -502,6 +529,7 @@ async function callGeminiVision({
 // ============================================================================
 
 async function callAnthropic({
+  firstResponseTimeoutMs = null,
   model,
   apiKey,
   messages,
@@ -551,29 +579,33 @@ async function callAnthropic({
 
   let res;
   try {
-    res = await fetch(meta.baseUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': meta.anthropicVersion,
+    res = await fetchWithFirstResponseDeadline(
+      meta.baseUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': meta.anthropicVersion,
+        },
+        body: JSON.stringify(body),
+        signal: composeSignal(timeoutMs, signal),
       },
-      body: JSON.stringify(body),
-      signal: composeSignal(timeoutMs, signal),
-    });
+      stream ? firstResponseTimeoutMs : null
+    );
   } catch (err) {
     throw toProviderError(err, { ...errMeta, signal });
   }
 
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
-    const rawMsg = data?.error?.message || data?.error?.type || `HTTP ${res.status}`;
     throw normalizeProviderError(null, {
       provider: 'anthropic',
       model,
       status: res.status,
       headers: res.headers,
-      rawMessage: rawMsg,
+      rawMessage: errorBodyMessage(data, `HTTP ${res.status}`),
+      errorBody: data,
       source,
     });
   }
@@ -715,7 +747,8 @@ async function callAnthropicVision({
       model,
       status: res.status,
       headers: res.headers,
-      rawMessage: data?.error?.message || data?.error?.type || `HTTP ${res.status}`,
+      rawMessage: errorBodyMessage(data, `HTTP ${res.status}`),
+      errorBody: data,
       source,
     });
   }
@@ -742,6 +775,7 @@ async function callAnthropicVision({
 // ============================================================================
 
 async function callOpenAICompatible({
+  firstResponseTimeoutMs = null,
   provider,
   model,
   apiKey,
@@ -817,30 +851,34 @@ async function callOpenAICompatible({
 
   let res;
   try {
-    res = await fetch(meta.baseUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-        ...extraHeadersForProvider(meta.id),
-        ...extraHeaders,
+    res = await fetchWithFirstResponseDeadline(
+      meta.baseUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          ...extraHeadersForProvider(meta.id),
+          ...extraHeaders,
+        },
+        body: JSON.stringify(body),
+        signal: composeSignal(timeoutMs, signal),
       },
-      body: JSON.stringify(body),
-      signal: composeSignal(timeoutMs, signal),
-    });
+      stream ? firstResponseTimeoutMs : null
+    );
   } catch (err) {
     throw toProviderError(err, { ...errMeta, signal });
   }
 
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
-    const rawMsg = data?.error?.message || data?.message || `HTTP ${res.status}`;
     throw normalizeProviderError(null, {
       provider: meta.id,
       model,
       status: res.status,
       headers: res.headers,
-      rawMessage: rawMsg,
+      rawMessage: errorBodyMessage(data, `HTTP ${res.status}`),
+      errorBody: data,
       source,
     });
   }
@@ -1006,7 +1044,8 @@ async function callOpenAICompatibleVision({
       model,
       status: res.status,
       headers: res.headers,
-      rawMessage: data?.error?.message || data?.message || `HTTP ${res.status}`,
+      rawMessage: errorBodyMessage(data, `HTTP ${res.status}`),
+      errorBody: data,
       source,
     });
   }

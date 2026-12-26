@@ -22,10 +22,17 @@
  * without reaching into the server:
  *
  *   ...revoked...    rejected key (401, or Gemini's 400 API_KEY_INVALID)
- *   ...quota...      billing quota exhausted
- *   ...ratelimit...  429 with a Retry-After header
+ *   ...quota...      billing quota exhausted (Gemini: the free tier's daily
+ *                    allowance for the model, in the body Google sent a real
+ *                    request on 26 Dec 2026)
+ *   ...ratelimit...  429 with a Retry-After header (Gemini: the per-minute
+ *                    allowance, same body shape, no header, as Google does)
  *   ...down...       upstream outage (5xx / 529)
  *   anything else    a working key
+ *
+ * setModelBehaviour(model, behaviour) gives one model those behaviours (and
+ * 'busy': Gemini's 503 "high demand") whatever the key, the way Google limits
+ * each model of a key separately.
  *
  * and, per request, by a queue of scripted turns (`enqueue`), falling back to a
  * small deterministic "brain" that behaves like an agent model: it asks for a
@@ -49,6 +56,44 @@ function readBody(req) {
 function sendJson(res, status, body, headers = {}) {
   res.writeHead(status, { 'content-type': 'application/json', ...headers });
   res.end(JSON.stringify(body));
+}
+
+/**
+ * Google's quota 429. Per day, this is the body a real free-tier key got on
+ * 26 Dec 2026 (only the model varies); per minute, the same shape with the
+ * per-minute quota id and a short delay. Both say "You exceeded your current
+ * quota"; only the details tell them apart. Google sends no Retry-After header.
+ */
+function geminiQuotaBody(model, scope) {
+  const perDay = scope === 'day';
+  const description = perDay
+    ? 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.'
+    : 'Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.';
+  const limit = perDay ? 20 : 5;
+  const retryIn = perDay ? '18h2m37.466067507s' : '2.1s';
+  return {
+    error: {
+      code: 429,
+      message: `You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: ${limit}, model: ${model}, description: ${description}\nPlease retry in ${retryIn}.`,
+      status: 'RESOURCE_EXHAUSTED',
+      details: [
+        { '@type': 'type.googleapis.com/google.rpc.Help', links: [{ description: 'Learn more about Gemini API quotas', url: 'https://aistudio.google.com/docs/rate-limits' }] },
+        {
+          '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+          violations: [
+            {
+              description,
+              quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+              quotaId: perDay ? 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' : 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier',
+              quotaDimensions: { model, location: 'global' },
+              quotaValue: String(limit),
+            },
+          ],
+        },
+        { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: perDay ? '64957s' : '2s' },
+      ],
+    },
+  };
 }
 
 function keyBehaviour(key) {
@@ -136,6 +181,8 @@ export async function startMockAiProviders() {
   const queues = { openai: [], anthropic: [], gemini: [] };
   const openConnections = new Set();
   let brain = defaultBrain;
+  // Per-model failures, the way a provider limits each model of a key separately.
+  const modelBehaviours = new Map();
 
   async function writeStream(res, provider, model, frames, { gapMs = 15, signalClosed }) {
     for (const f of frames) {
@@ -145,7 +192,8 @@ export async function startMockAiProviders() {
     }
   }
 
-  function providerError(res, provider, behaviour) {
+  function providerError(res, provider, behaviour, model = '') {
+    if (behaviour === 'busy' && provider !== 'gemini') behaviour = 'down';
     if (provider === 'openai') {
       if (behaviour === 'missing' || behaviour === 'revoked') {
         return sendJson(res, 401, { error: { message: 'Incorrect API key provided: sk-****. You can find your API key at https://platform.openai.com/account/api-keys.', type: 'invalid_request_error', param: null, code: 'invalid_api_key' } });
@@ -173,11 +221,10 @@ export async function startMockAiProviders() {
     if (behaviour === 'missing' || behaviour === 'revoked') {
       return sendJson(res, 400, { error: { code: 400, message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT', details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'API_KEY_INVALID', domain: 'googleapis.com' }] } });
     }
-    if (behaviour === 'quota') {
-      return sendJson(res, 429, { error: { code: 429, message: 'You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 50 per day', status: 'RESOURCE_EXHAUSTED' } });
-    }
-    if (behaviour === 'ratelimit') {
-      return sendJson(res, 429, { error: { code: 429, message: 'Resource has been exhausted (e.g. check quota).', status: 'RESOURCE_EXHAUSTED' } }, { 'retry-after': '2' });
+    if (behaviour === 'quota') return sendJson(res, 429, geminiQuotaBody(model, 'day'));
+    if (behaviour === 'ratelimit') return sendJson(res, 429, geminiQuotaBody(model, 'minute'));
+    if (behaviour === 'busy') {
+      return sendJson(res, 503, { error: { code: 503, message: 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', status: 'UNAVAILABLE' } });
     }
     return sendJson(res, 503, { error: { code: 503, message: 'The model is overloaded. Please try again later.', status: 'UNAVAILABLE' } });
   }
@@ -231,13 +278,13 @@ export async function startMockAiProviders() {
     return null;
   }
 
-  function openaiFrames(model, text, { finish = 'stop', includeUsage, midError, truncate }) {
+  function openaiFrames(model, text, { finish = 'stop', includeUsage, midError, truncate, pieces: given }) {
     const id = `chatcmpl-${crypto.randomBytes(6).toString('hex')}`;
     const created = Math.floor(Date.now() / 1000);
     const chunk = (delta, finishReason = null) =>
       `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, system_fingerprint: 'fp_mock', choices: [{ index: 0, delta, logprobs: null, finish_reason: finishReason }] })}\n\n`;
     const frames = [chunk({ role: 'assistant', content: '', refusal: null })];
-    const pieces = chunkText(text);
+    const pieces = given || chunkText(text);
     pieces.forEach((p, i) => {
       frames.push(chunk({ content: p }));
       if (midError && i === 0) frames.push(`data: ${JSON.stringify({ error: { message: 'The server had an error while processing your request.', type: 'server_error', param: null, code: null } })}\n\n`);
@@ -251,14 +298,14 @@ export async function startMockAiProviders() {
     return frames;
   }
 
-  function anthropicFrames(model, text, { finish = 'end_turn', midError, truncate }) {
+  function anthropicFrames(model, text, { finish = 'end_turn', midError, truncate, pieces: given }) {
     const ev = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
     const frames = [
       ev('message_start', { type: 'message_start', message: { id: `msg_${crypto.randomBytes(6).toString('hex')}`, type: 'message', role: 'assistant', content: [], model, stop_reason: null, stop_sequence: null, usage: { input_tokens: 40, output_tokens: 1 } } }),
       ev('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
       ev('ping', { type: 'ping' }),
     ];
-    const pieces = chunkText(text);
+    const pieces = given || chunkText(text);
     pieces.forEach((p, i) => {
       frames.push(ev('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: p } }));
       if (midError && i === 0) frames.push(ev('error', { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }));
@@ -270,12 +317,12 @@ export async function startMockAiProviders() {
     return frames;
   }
 
-  function geminiFrames(model, text, { finish = 'STOP', midError, truncate, thoughts }) {
+  function geminiFrames(model, text, { finish = 'STOP', midError, truncate, thoughts, pieces: given }) {
     // Gemini frames its SSE events with CRLF line endings.
     const ev = (data) => `data: ${JSON.stringify(data)}\r\n\r\n`;
     const frames = [];
     if (thoughts) frames.push(ev({ candidates: [{ content: { parts: [{ text: 'Planning the answer…', thought: true }], role: 'model' }, index: 0 }], modelVersion: model }));
-    const pieces = chunkText(text);
+    const pieces = given || chunkText(text);
     pieces.forEach((p, i) => {
       const last = i === pieces.length - 1 && !midError && !truncate;
       frames.push(ev({
@@ -344,8 +391,9 @@ export async function startMockAiProviders() {
     };
     log.push(entry);
 
-    const behaviour = keyBehaviour(key);
-    if (behaviour !== 'ok') return providerError(res, provider, behaviour);
+    const keyState = keyBehaviour(key);
+    const behaviour = keyState === 'ok' && modelBehaviours.has(model) ? modelBehaviours.get(model) : keyState;
+    if (behaviour !== 'ok') return providerError(res, provider, behaviour, model);
 
     const shapeErr = validateShape(res, provider, body, model, promptText);
     if (shapeErr) return shapeErr();
@@ -432,7 +480,7 @@ export async function startMockAiProviders() {
       'cache-control': 'no-cache',
       connection: 'keep-alive',
     });
-    const opts = { finish: turn.finish, midError: turn.midError, truncate: turn.truncate, thoughts: turn.thoughts, includeUsage: Boolean(body.stream_options?.include_usage) };
+    const opts = { finish: turn.finish, midError: turn.midError, truncate: turn.truncate, thoughts: turn.thoughts, includeUsage: Boolean(body.stream_options?.include_usage), pieces: turn.pieces || null };
     const frames =
       provider === 'openai' ? openaiFrames(model, text, opts) : provider === 'anthropic' ? anthropicFrames(model, text, opts) : geminiFrames(model, text, opts);
     await writeStream(res, provider, model, frames, { gapMs: turn.gapMs ?? 15, signalClosed: () => closed });
@@ -476,10 +524,16 @@ export async function startMockAiProviders() {
     setBrain(fn) {
       brain = fn || defaultBrain;
     },
+    /** Make one model fail ('quota', 'ratelimit', 'busy', 'down'…) on every key; null clears it. */
+    setModelBehaviour(model, behaviour) {
+      if (behaviour) modelBehaviours.set(model, behaviour);
+      else modelBehaviours.delete(model);
+    },
     reset() {
       log.length = 0;
       for (const q of Object.values(queues)) q.length = 0;
       brain = defaultBrain;
+      modelBehaviours.clear();
     },
     requests(filter = {}) {
       return log.filter((e) => Object.entries(filter).every(([k, v]) => (typeof v === 'function' ? v(e[k], e) : e[k] === v)));

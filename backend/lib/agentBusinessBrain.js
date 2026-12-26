@@ -68,6 +68,11 @@ function setSnapshotCache(storeId, data) {
   snapshotCache.set(Number(storeId), { at: now, data });
 }
 
+/** A whole amount written the way the reply's language writes it: 47,000 in English, 47 000 in French. */
+function fmtNum(n, isFr) {
+  return Math.round(Number(n) || 0).toLocaleString(isFr ? 'fr-FR' : 'en-US');
+}
+
 function roundMoney(n) {
   return Math.round((Number(n) || 0) * 100) / 100;
 }
@@ -423,7 +428,7 @@ async function scanProactiveIntelligence(storeId, { language = 'en' } = {}) {
       title: isFr ? `${negMarginR.rows.length} produit(s) vendus à perte` : `${negMarginR.rows.length} SKU(s) priced at or below cost`,
       what_detected: `${names}${negMarginR.rows.length > 3 ? ` (+${negMarginR.rows.length - 3})` : ''}`,
       why_it_matters: isFr ? 'Chaque vente détruit de la trésorerie au lieu de générer de la marge.' : 'Every unit sold actively erodes cash instead of generating gross profit.',
-      financial_impact: `${Math.round(estMonthlyLeak).toLocaleString()} ${cur}`,
+      financial_impact: `${fmtNum(estMonthlyLeak, isFr)} ${cur}`,
       recommended_action: isFr ? 'Diagnostiquer les pertes et préparer une optimisation sécurisée des prix.' : 'Diagnose profit leaks and preview safe price adjustments.',
       executable_prompt: isFr ? 'Trouve les produits qui nous font perdre de l’argent, analyse pourquoi et recommande quoi faire.' : 'Find the products that are losing us money, analyze why, and recommend what to do.',
       auto_fixable: false,
@@ -477,10 +482,10 @@ async function scanProactiveIntelligence(storeId, { language = 'en' } = {}) {
       id: 'customer_debt_risk',
       category: 'finance',
       severity: overdueCount > 0 ? 'high' : 'medium',
-      title: isFr ? `${Math.round(totalDebt).toLocaleString()} ${cur} de créances clients ouvertes` : `${Math.round(totalDebt).toLocaleString()} ${cur} in open customer receivables`,
+      title: isFr ? `${fmtNum(totalDebt, isFr)} ${cur} de créances clients ouvertes` : `${fmtNum(totalDebt, isFr)} ${cur} in open customer receivables`,
       what_detected: isFr ? `${overdueDebtR.rows.length} compte(s), dont ${overdueCount} en retard.` : `${overdueDebtR.rows.length} open account(s), ${overdueCount} past due date.`,
       why_it_matters: isFr ? 'Les créances non recouvrées bloquent la trésorerie d’achat.' : 'Uncollected credit ties up working capital needed for restocking.',
-      financial_impact: `${Math.round(totalDebt).toLocaleString()} ${cur}`,
+      financial_impact: `${fmtNum(totalDebt, isFr)} ${cur}`,
       recommended_action: isFr ? 'Prioriser par risque et générer des relances WhatsApp personnalisées.' : 'Rank debtors by risk and generate personalized WhatsApp reminders.',
       executable_prompt: isFr ? 'Trouve les clients qui nous doivent de l’argent, priorise-les par risque et prépare des relances WhatsApp personnalisées.' : 'Find customers who owe us money, prioritize them by risk, and prepare personalized WhatsApp reminders.',
       auto_fixable: true,
@@ -497,9 +502,9 @@ async function scanProactiveIntelligence(storeId, { language = 'en' } = {}) {
       category: 'finance',
       severity: 'high',
       title: isFr ? `Pic de dépenses (+${pct}% sur 7 jours)` : `Unusual expense spike (+${pct}% vs weekly norm)`,
-      what_detected: `${Math.round(snap.expenses_7d).toLocaleString()} ${cur} in 7d vs ~${Math.round(weeklyBaselineExp).toLocaleString()} ${cur}/wk average.`,
+      what_detected: `${fmtNum(snap.expenses_7d, isFr)} ${cur} in 7d vs ~${fmtNum(weeklyBaselineExp, isFr)} ${cur}/wk average.`,
       why_it_matters: isFr ? 'Des dépenses anormales compriment directement le bénéfice net.' : 'Unexpected operating outflows directly compress net profit.',
-      financial_impact: `+${Math.round(snap.expenses_7d - weeklyBaselineExp).toLocaleString()} ${cur}`,
+      financial_impact: `+${fmtNum(snap.expenses_7d - weeklyBaselineExp, isFr)} ${cur}`,
       recommended_action: isFr ? 'Vérifier les dépenses récentes et les fuites de profit.' : 'Inspect recent expenses and audit profit leaks.',
       executable_prompt: isFr ? 'Analyse pourquoi nos bénéfices baissent et vérifie les dépenses anormales.' : 'Find out why profits dropped and check unusual expenses.',
       auto_fixable: false,
@@ -515,10 +520,10 @@ async function scanProactiveIntelligence(storeId, { language = 'en' } = {}) {
       id: 'abnormal_shrinkage',
       category: 'forensics',
       severity: shrinkEvents >= 3 ? 'high' : 'medium',
-      title: isFr ? `${shrinkEvents} mouvement(s) de perte/casse (${Math.round(shrinkVal).toLocaleString()} ${cur})` : `${shrinkEvents} stock loss/damage movement(s) (${Math.round(shrinkVal).toLocaleString()} ${cur})`,
+      title: isFr ? `${shrinkEvents} mouvement(s) de perte/casse (${fmtNum(shrinkVal, isFr)} ${cur})` : `${shrinkEvents} stock loss/damage movement(s) (${fmtNum(shrinkVal, isFr)} ${cur})`,
       what_detected: shrinkageR.rows.map((r) => `${r.type}: ${r.events}x (${Number(r.units_lost)} u)`).join(', '),
       why_it_matters: isFr ? 'La démarque inconnue réduit la marge sans apparaître dans les dépenses.' : 'Unexplained stock losses erode real profit outside normal expense reports.',
-      financial_impact: `${Math.round(shrinkVal).toLocaleString()} ${cur}`,
+      financial_impact: `${fmtNum(shrinkVal, isFr)} ${cur}`,
       recommended_action: isFr ? 'Auditer l’historique de stock et les journaux d’anomalies.' : 'Audit stock ledger history and loss prevention logs.',
       executable_prompt: isFr ? 'Audite les pertes, casses et mouvements de stock anormaux sur 30 jours.' : 'Audit losses, shrinkage, and abnormal stock movements over the last 30 days.',
       auto_fixable: false,
@@ -570,10 +575,10 @@ async function scanProactiveIntelligence(storeId, { language = 'en' } = {}) {
       id: 'dead_stock_capital',
       category: 'merchandising',
       severity: 'medium',
-      title: isFr ? `${Math.round(lockedCap).toLocaleString()} ${cur} immobilisés en stock dormant` : `${Math.round(lockedCap).toLocaleString()} ${cur} tied up in dead stock`,
+      title: isFr ? `${fmtNum(lockedCap, isFr)} ${cur} immobilisés en stock dormant` : `${fmtNum(lockedCap, isFr)} ${cur} tied up in dead stock`,
       what_detected: `${deadStockR.rows.length} SKU(s) with zero sales in 30d (${deadStockR.rows.slice(0, 2).map((r) => r.name).join(', ')})`,
       why_it_matters: isFr ? 'Ce capital bloqué pourrait financer vos articles les plus rapides.' : 'Immobilized inventory capital could fund faster-turning stock.',
-      financial_impact: `${Math.round(lockedCap).toLocaleString()} ${cur}`,
+      financial_impact: `${fmtNum(lockedCap, isFr)} ${cur}`,
       recommended_action: isFr ? 'Créer un lot promo pour libérer la trésorerie.' : 'Bundle slow movers into a promotional offer to recover cash.',
       executable_prompt: isFr ? 'Propose des lots promotionnels pour liquider le stock dormant.' : 'Identify dead stock and propose promotional bundles to free up cash.',
       auto_fixable: false,
@@ -588,7 +593,7 @@ async function scanProactiveIntelligence(storeId, { language = 'en' } = {}) {
       category: 'growth',
       severity: 'high',
       title: isFr ? `Baisse des ventes (${snap.week_trend_pct}% vs semaine préc.)` : `Declining weekly sales (${snap.week_trend_pct}% WoW)`,
-      what_detected: `${Math.round(snap.revenue_7d).toLocaleString()} ${cur} vs ${Math.round(snap.revenue_prev_7d).toLocaleString()} ${cur}`,
+      what_detected: `${fmtNum(snap.revenue_7d, isFr)} ${cur} vs ${fmtNum(snap.revenue_prev_7d, isFr)} ${cur}`,
       why_it_matters: isFr ? 'Détecter tôt un ralentissement permet d’agir sur les ruptures et clients VIP.' : 'Early detection lets you fix stockouts or re-engage VIP clients quickly.',
       financial_impact: `${snap.week_trend_pct}%`,
       recommended_action: isFr ? 'Lancer un diagnostic mensuel complet.' : 'Run a full business diagnostic to isolate causes.',
@@ -607,7 +612,7 @@ async function scanProactiveIntelligence(storeId, { language = 'en' } = {}) {
       title: isFr ? `${vipChurnR.rows.length} meilleur(s) client(s) achètent moins souvent` : `${vipChurnR.rows.length} strong customer(s) buying less frequently`,
       what_detected: vipChurnR.rows.slice(0, 3).map((c) => `${c.name} (${c.days_since_visit}d)`).join(', '),
       why_it_matters: isFr ? 'Retenir un client fidèle coûte beaucoup moins cher qu’en acquérir un nouveau.' : 'Re-engaging top customers protects core recurring revenue.',
-      financial_impact: `${Math.round(vipChurnR.rows.reduce((s, c) => s + Number(c.total_spent || 0), 0)).toLocaleString()} ${cur} LTV`,
+      financial_impact: `${fmtNum(vipChurnR.rows.reduce((s, c) => s + Number(c.total_spent || 0), 0), isFr)} ${cur} LTV`,
       recommended_action: isFr ? 'Préparer une campagne WhatsApp de réactivation.' : 'Prepare personalized WhatsApp re-engagement outreach.',
       executable_prompt: isFr ? 'Assure-toi que nos meilleurs clients ne manquent pas de leurs produits habituels et prépare une relance.' : 'Make sure our most important customers do not run out of the products they buy regularly.',
       auto_fixable: true,
@@ -788,15 +793,15 @@ async function diagnoseProfitLeaks(args, ctx) {
   if (belowFloorTotal > 0) {
     recommendations.push(
       isFr
-        ? `Renforcer les prix planchers et plafonds de remise (${Math.round(belowFloorTotal).toLocaleString()} ${cur} perdus).`
-        : `Enforce min_price floors & seller discount caps (${Math.round(belowFloorTotal).toLocaleString()} ${cur} lost below floor).`
+        ? `Renforcer les prix planchers et plafonds de remise (${fmtNum(belowFloorTotal, isFr)} ${cur} perdus).`
+        : `Enforce min_price floors & seller discount caps (${fmtNum(belowFloorTotal, isFr)} ${cur} lost below floor).`
     );
   }
   if (shrinkageTotal > 0) {
     recommendations.push(
       isFr
-        ? `Contrôler les pertes/casses de stock (${Math.round(shrinkageTotal).toLocaleString()} ${cur} sur ${days}j).`
-        : `Audit recurring stock damage/loss (${Math.round(shrinkageTotal).toLocaleString()} ${cur} in ${days}d).`
+        ? `Contrôler les pertes/casses de stock (${fmtNum(shrinkageTotal, isFr)} ${cur} sur ${days}j).`
+        : `Audit recurring stock damage/loss (${fmtNum(shrinkageTotal, isFr)} ${cur} in ${days}d).`
     );
   }
 
@@ -819,8 +824,8 @@ async function diagnoseProfitLeaks(args, ctx) {
         title: isFr ? `Audit des fuites de profit (${days}j)` : `Profit Leak Audit (${days}d)`,
         items: [
           { label: 'Money-Losing SKUs', value: '0' },
-          { label: 'Below-Floor Loss', value: `${Math.round(belowFloorTotal).toLocaleString()} ${cur}` },
-          { label: 'Shrinkage Loss', value: `${Math.round(shrinkageTotal).toLocaleString()} ${cur}` },
+          { label: 'Below-Floor Loss', value: `${fmtNum(belowFloorTotal, isFr)} ${cur}` },
+          { label: 'Shrinkage Loss', value: `${fmtNum(shrinkageTotal, isFr)} ${cur}` },
           { label: 'Supplier Hikes', value: String(costHikesR.rows.length) },
         ],
       };
@@ -1001,7 +1006,7 @@ async function buildReplenishmentPlan(args, ctx) {
       it.days_left !== null ? `${it.days_left}d` : 'Low',
       `${it.suggested_qty} ${it.unit}`,
       it.supplier_name,
-      `${Math.round(it.estimated_cost).toLocaleString()} ${cur}`,
+      `${fmtNum(it.estimated_cost, isFr)} ${cur}`,
     ]),
   };
 
@@ -1056,10 +1061,23 @@ async function prioritizeDebtCollection(args, ctx) {
         Math.round(overdue * 2.5 + unpaidRatio * 30 + Math.min(35, Math.log10(Math.max(10, balance)) * 7))
       );
       const riskTier = riskScore >= 70 || overdue >= 14 ? 'High' : riskScore >= 40 || overdue >= 1 ? 'Medium' : 'Normal';
-      const dueStr = row.due_date ? String(row.due_date).slice(0, 10) : (isFr ? 'échéance dépassée' : 'open balance');
+      const dueDay = row.due_date ? String(row.due_date).slice(0, 10) : null;
+      const dueWords = /^\d{4}-\d{2}-\d{2}$/.test(dueDay || '')
+        ? new Date(`${dueDay}T00:00:00Z`).toLocaleDateString(isFr ? 'fr-FR' : 'en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })
+        : null;
+      const ref = row.reference ? (isFr ? ` (réf. ${row.reference})` : ` (ref. ${row.reference})`) : '';
+      const when = !dueWords
+        ? ''
+        : overdue > 0
+          ? isFr
+            ? `, arrivé à échéance le ${dueWords}`
+            : `, which was due on ${dueWords}`
+          : isFr
+            ? `, à régler d’ici le ${dueWords}`
+            : `, due on ${dueWords}`;
       const waText = isFr
-        ? `Bonjour ${row.party_name}, ici ${ctx.store.name}. Petit rappel courtois concernant votre solde ouvert de ${Math.round(balance).toLocaleString()} ${cur}${row.reference ? ` (Réf: ${row.reference})` : ''} (${dueStr}). Merci de nous confirmer votre règlement par espèces, MTN MoMo ou Orange Money.`
-        : `Hello ${row.party_name}, this is ${ctx.store.name}. Friendly reminder regarding your open balance of ${Math.round(balance).toLocaleString()} ${cur}${row.reference ? ` (Ref: ${row.reference})` : ''} (${dueStr}). Please let us know when you can settle via cash, MTN MoMo, or Orange Money. Thank you!`;
+        ? `Bonjour ${row.party_name}, ici ${ctx.store.name}. Petit rappel concernant votre solde de ${fmtNum(balance, true)} ${cur}${ref}${when}. Merci de nous dire quand vous pourrez le régler, en espèces, par MTN MoMo ou par Orange Money.`
+        : `Hello ${row.party_name}, this is ${ctx.store.name}. A friendly reminder about your balance of ${fmtNum(balance, false)} ${cur}${ref}${when}. Please let us know when you can settle it, in cash, by MTN MoMo or by Orange Money. Thank you!`;
 
       return {
         id: row.id,
@@ -1088,7 +1106,7 @@ async function prioritizeDebtCollection(args, ctx) {
     rows: prioritized.slice(0, 10).map((d) => [
       `${d.risk_tier} (${d.risk_score})`,
       d.party_name,
-      `${Math.round(d.balance_due).toLocaleString()} ${cur}`,
+      `${fmtNum(d.balance_due, isFr)} ${cur}`,
       d.overdue_days > 0 ? `${d.overdue_days}d` : 'Current',
       d.whatsapp_url ? 'Ready' : 'No phone',
     ]),
@@ -1209,7 +1227,7 @@ async function optimizeProductPricing(args, ctx) {
       `${c.current_price} ${cur}`,
       `${c.suggested_price} ${cur}`,
       `${c.current_margin_pct}% → ${c.new_margin_pct}%`,
-      `+${Math.round(c.projected_monthly_lift).toLocaleString()} ${cur}`,
+      `+${fmtNum(c.projected_monthly_lift, isFr)} ${cur}`,
     ]),
   };
 

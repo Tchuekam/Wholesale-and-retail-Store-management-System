@@ -53,10 +53,25 @@ function failureWasBilled(normErr, emittedChars = 0) {
 
 /** A short, secret-free record of a candidate that failed before another answered. */
 function describeFailedStep(step, normErr) {
-  return { provider: step.provider, model: step.model, source: step.source, code: normErr?.code || 'unknown' };
+  return { provider: step.provider, model: step.model, source: step.source, code: normErr?.code || 'unknown', quotaScope: normErr?.quotaScope || null };
 }
 
 const DEFAULT_KEYS = [];
+
+/** One model on one key, as a plan step calls it. */
+function planSlotId(step) {
+  return `${step.source || 'platform'}:${step.provider}:${step.fingerprint || step.keyId || ''}:${step.model || '*'}`;
+}
+
+/**
+ * How long a streamed request may wait for the provider to start answering
+ * while another model can still answer. AI_FIRST_RESPONSE_TIMEOUT_MS
+ * overrides the 20 s default (minimum 2 s). The last option is never cut short.
+ */
+function firstResponseTimeoutMs() {
+  const n = Number.parseInt(String(process.env.AI_FIRST_RESPONSE_TIMEOUT_MS || ''), 10);
+  return Number.isFinite(n) && n >= 2000 ? n : 20_000;
+}
 
 const DEFAULT_OPENAI_BACKUP_MODELS = ['gpt-4.1-mini', 'gpt-4o-mini', 'gpt-4.1', 'gpt-4o'];
 const DEFAULT_OPENAI_VISION_MODELS = ['gpt-4.1-mini', 'gpt-4o-mini', 'gpt-4o'];
@@ -238,6 +253,12 @@ class AIFallbackPool {
     this.modelCooldowns = new Map();
     // Per-(provider, fingerprint) cooldown map for BYOK keys so failed BYOK keys aren't hammered
     this.byokCooldowns = new Map();
+    // Why each of those is resting ({ code, quotaScope }), so an answer that
+    // passes one over can still say why.
+    this.byokCooldownWhy = new Map();
+    // The slots (one model on one key) that failed in each answer. A plan is
+    // made once per answer and shared by all of its steps.
+    this._planFailures = new WeakMap();
 
     this.stats = {
       totalRequests: 0,
@@ -334,6 +355,8 @@ class AIFallbackPool {
     });
     this.modelCooldowns.clear();
     this.byokCooldowns.clear();
+    this.byokCooldownWhy.clear();
+    this._planFailures = new WeakMap();
   }
 
   _recordTelemetry({ usage = null, latencyMs = 0, routingTier = 'balanced', promptChars = 0, outputChars = 0 }) {
@@ -448,14 +471,17 @@ class AIFallbackPool {
     const now = Date.now();
     const status = Number(err?.status || 0);
     const msg = redactSecretsFromText(String(err?.message || err || 'Unknown error')).slice(0, 300);
-    const dailyExhausted = /per day|daily|RPD|quota exceeded for metric|insufficient_quota/i.test(msg);
+    // A provider that says which limit it was (Google does) is believed; the
+    // text alone can mislead, since Google words its per-minute limits
+    // "Quota exceeded for metric" too.
+    const dailyExhausted = err?.quotaScope ? err.quotaScope === 'day' : /per day|daily|RPD|insufficient_quota/i.test(msg);
 
     keyState.failures += 1;
     keyState.lastUsed = now;
     keyState.lastError = msg;
 
     let cooldownMs = err?.retryAfterMs || (isRateLimit ? 60_000 : 15_000);
-    if (dailyExhausted) cooldownMs = Math.max(cooldownMs, 30 * 60 * 1000);
+    if (dailyExhausted) cooldownMs = Math.min(Math.max(cooldownMs, 30 * 60 * 1000), 24 * 60 * 60 * 1000);
     if (status === 401 || status === 403) cooldownMs = 15 * 60 * 1000;
 
     if (this.modelCooldowns.size > 2000) {
@@ -496,17 +522,23 @@ class AIFallbackPool {
     const now = Date.now();
     if (this.byokCooldowns.size > 2000) {
       for (const [k, exp] of this.byokCooldowns) {
-        if (exp <= now) this.byokCooldowns.delete(k);
+        if (exp <= now) {
+          this.byokCooldowns.delete(k);
+          this.byokCooldownWhy.delete(k);
+        }
       }
     }
     const key = `${provider}:${fingerprint}:${model || '*'}`;
     const cd =
-      normalizedErr.code === ERROR_CODES.RATE_LIMITED
+      normalizedErr.quotaScope === 'day'
+        ? Math.min(normalizedErr.retryAfterMs || 60 * 60 * 1000, 24 * 60 * 60 * 1000)
+        : normalizedErr.code === ERROR_CODES.RATE_LIMITED
         ? Math.min(normalizedErr.retryAfterMs || 30_000, 120_000)
         : normalizedErr.code === ERROR_CODES.INVALID_KEY || normalizedErr.code === ERROR_CODES.UNAUTHORIZED
         ? 30_000
         : 10_000;
     this.byokCooldowns.set(key, now + cd);
+    this.byokCooldownWhy.set(key, { code: normalizedErr.code, quotaScope: normalizedErr.quotaScope || null });
   }
 
   _buildExtraStates(keys, provider, prefixLen = 8) {
@@ -553,6 +585,11 @@ class AIFallbackPool {
     };
     const raw = purpose === 'vision' ? visionMap[providerId] || [] : textMap[providerId] || [];
     return purpose === 'vision' ? raw : this._rankModelsForTier(raw, routingTier);
+  }
+
+  /** The models this hub tries for a provider, in its order of preference. */
+  modelOrderFor(providerId, purpose = 'chat', routingTier = 'balanced') {
+    return [...this._modelsFor(providerId, purpose, routingTier)];
   }
 
   /**
@@ -629,10 +666,55 @@ class AIFallbackPool {
    * this one request, and must not take a shared developer key away from every
    * other store.
    */
-  _recordStepFailure(step, normErr) {
+  _recordStepFailure(step, normErr, stepState = null, plan = null) {
     if (!normErr || REQUEST_SCOPED_CODES.has(normErr.code)) return;
+    if (plan && typeof plan === 'object') {
+      let failed = this._planFailures.get(plan);
+      if (!failed) this._planFailures.set(plan, (failed = new Set()));
+      failed.add(planSlotId(step));
+    }
+    // A rejected key, or one out of credit, fails the same way on every model:
+    // the rest of this request skips it instead of calling it again.
+    const keyIsDead =
+      normErr.code === ERROR_CODES.INVALID_KEY ||
+      normErr.code === ERROR_CODES.UNAUTHORIZED ||
+      (normErr.code === ERROR_CODES.QUOTA_EXCEEDED && normErr.quotaScope !== 'day');
+    if (keyIsDead && stepState && step.fingerprint) {
+      if (!stepState.deadKeys) stepState.deadKeys = new Set();
+      stepState.deadKeys.add(`${step.provider}:${step.fingerprint}`);
+    }
     if (step.keyState) this._recordFailure(step.keyState, normErr, normErr.isRateLimit, step.model);
     else this._recordByokFailure(step.provider, step.fingerprint, step.model, normErr);
+  }
+
+  /**
+   * Whether a plan step can be passed over without calling the provider, and
+   * why. Returns null to call it; otherwise { code, quotaScope } when the
+   * answer should record why it was passed over (it was not yet told), or
+   * { recorded: true } when an earlier failure in this answer already says so.
+   *
+   * - A key that an earlier step of this call showed is rejected or out of
+   *   credit fails the same way on every model, the last step included.
+   * - The last step is otherwise always tried: the user gets the provider's
+   *   real answer, not silence.
+   * - A shared-key model is passed over only if it failed in an earlier step
+   *   of this same answer and is still resting. One that was resting when the
+   *   plan was made is there on purpose, as its provider's last resort.
+   * - A model of the user's own key that is resting (used up for the day,
+   *   rate-limited…) is passed over while a later option remains.
+   */
+  _skipPlanStep(step, stepState, isLast, plan = null) {
+    if (step.fingerprint && stepState?.deadKeys?.has(`${step.provider}:${step.fingerprint}`)) return { recorded: true };
+    if (isLast) return null;
+    if (step.keyState) {
+      if (!this._planFailures.get(plan)?.has(planSlotId(step))) return null;
+      return this._isSlotAvailable(step.provider, step.keyState, step.model) ? null : { recorded: true };
+    }
+    if (!step.fingerprint) return null;
+    const key = `${step.provider}:${step.fingerprint}:${step.model || '*'}`;
+    if ((this.byokCooldowns.get(key) || 0) <= Date.now()) return null;
+    if (this._planFailures.get(plan)?.has(planSlotId(step))) return { recorded: true };
+    return this.byokCooldownWhy.get(key) || { code: ERROR_CODES.RATE_LIMITED, quotaScope: null };
   }
 
   /**
@@ -692,10 +774,10 @@ class AIFallbackPool {
 
     const errors = [];
     const failedSteps = [];
-    const stepState = { platformLimited: null };
+    const stepState = { platformLimited: null, deadKeys: new Set() };
     let primaryError = null;
 
-    for (const step of steps) {
+    for (const [stepIndex, step] of steps.entries()) {
       if (options.signal?.aborted) {
         const cancelErr = new AIProviderError({
           code: ERROR_CODES.CANCELLED,
@@ -715,6 +797,13 @@ class AIFallbackPool {
           errors: [cancelErr.userMessage],
           tier: 3,
         };
+      }
+      const passOver = this._skipPlanStep(step, stepState, stepIndex === steps.length - 1, plan);
+      if (passOver) {
+        // A model of the user's key that is resting is passed over: the answer
+        // still says why, so the switch is never silent.
+        if (passOver.code) failedSteps.push({ ...describeFailedStep(step, passOver), skipped: true });
+        continue;
       }
 
       const limitErr = await this._reservePlanStep(plan, step, stepState);
@@ -791,7 +880,7 @@ class AIFallbackPool {
             tier: 3,
           };
         }
-        this._recordStepFailure(step, normErr);
+        this._recordStepFailure(step, normErr, stepState, plan);
         failedSteps.push(describeFailedStep(step, normErr));
         errors.push(`${step.provider} [${step.model}]: ${normErr.message}`);
       }
@@ -853,10 +942,10 @@ class AIFallbackPool {
 
     const errors = [];
     const failedSteps = [];
-    const stepState = { platformLimited: null };
+    const stepState = { platformLimited: null, deadKeys: new Set() };
     let primaryError = null;
 
-    for (const step of steps) {
+    for (const [stepIndex, step] of steps.entries()) {
       if (options.signal?.aborted) {
         const cancelErr = new AIProviderError({
           code: ERROR_CODES.CANCELLED,
@@ -878,6 +967,13 @@ class AIFallbackPool {
           tier: 3,
         };
       }
+      const passOver = this._skipPlanStep(step, stepState, stepIndex === steps.length - 1, plan);
+      if (passOver) {
+        // A model of the user's key that is resting is passed over: the answer
+        // still says why, so the switch is never silent.
+        if (passOver.code) failedSteps.push({ ...describeFailedStep(step, passOver), skipped: true });
+        continue;
+      }
       const limitErr = await this._reservePlanStep(plan, step, stepState);
       if (limitErr) {
         if (!primaryError) primaryError = limitErr;
@@ -886,6 +982,10 @@ class AIFallbackPool {
       }
 
       let emittedText = '';
+      // A provider slow to start is left for the next option, if one remains.
+      const laterOption = steps
+        .slice(stepIndex + 1)
+        .some((later, j) => !this._skipPlanStep(later, stepState, stepIndex + 1 + j === steps.length - 1, plan));
       // What the user has actually seen. For a plain answer that is every
       // chunk; a caller streaming a JSON step shows only part of it (its
       // reply) and says how much through shownChars.
@@ -907,6 +1007,7 @@ class AIFallbackPool {
           // A long answer may legitimately stream for minutes; the stream's
           // idle timeout (no bytes for 30s) catches a stalled provider instead.
           timeoutMs: options.timeoutMs ?? 180_000,
+          firstResponseTimeoutMs: laterOption ? firstResponseTimeoutMs() : null,
           signal: options.signal || null,
           source: step.source,
           onDelta: (chunk) => {
@@ -949,7 +1050,7 @@ class AIFallbackPool {
         });
         await this._settlePlanStep(plan, step, { ok: false, normErr, emittedChars: emittedText.length });
         if (!primaryError) primaryError = normErr;
-        this._recordStepFailure(step, normErr);
+        this._recordStepFailure(step, normErr, stepState, plan);
         // Stop on a cancel, or once the user has seen part of an answer: the
         // next provider would start it again and garble what is on screen.
         // Before anything was shown, the next provider gets its turn.
@@ -1207,9 +1308,10 @@ class AIFallbackPool {
     const steps = (plan.steps || []).filter((st) => st.provider === 'gemini' && getModelCapabilities('gemini', st.model).googleSearch);
     if (steps.length === 0) return null;
     const langName = language === 'fr' ? 'French' : 'English';
-    const stepState = { platformLimited: null };
+    const stepState = { platformLimited: null, deadKeys: new Set() };
     for (const step of steps) {
       if (signal?.aborted) return null;
+      if (this._skipPlanStep(step, stepState, true, plan)) continue;
       if (await this._reservePlanStep(plan, step, stepState)) continue;
       try {
         const res = await complete({
@@ -1238,7 +1340,7 @@ class AIFallbackPool {
         const norm = normalizeProviderError(err, { provider: 'gemini', model: step.model, source: step.source });
         await this._settlePlanStep(plan, step, { ok: false, normErr: norm });
         if (norm.code === ERROR_CODES.CANCELLED) return null;
-        this._recordStepFailure(step, norm);
+        this._recordStepFailure(step, norm, stepState, plan);
       }
     }
     return null;
@@ -1426,11 +1528,12 @@ Output JSON only in this format:
       // A resolved plan is the user's routing decision. If it has no
       // vision-capable step (e.g. BYOK-only with a text-only key), the answer is
       // "no vision available", never a quiet detour through the platform keys.
-      const stepState = { platformLimited: null };
+      const stepState = { platformLimited: null, deadKeys: new Set() };
       for (const step of Array.isArray(plan.steps) ? plan.steps : []) {
         const caps = getModelCapabilities(step.provider, step.model);
         if (!caps.vision) continue;
         if (signal?.aborted) return null;
+        if (this._skipPlanStep(step, stepState, true, plan)) continue;
         if (await this._reservePlanStep(plan, step, stepState)) continue;
         try {
           const res = await completeVision({
@@ -1462,7 +1565,7 @@ Output JSON only in this format:
           const norm = normalizeProviderError(err, { provider: step.provider, model: step.model, source: step.source });
           await this._settlePlanStep(plan, step, { ok: false, normErr: norm });
           if (norm.code === ERROR_CODES.CANCELLED) return null;
-          this._recordStepFailure(step, norm);
+          this._recordStepFailure(step, norm, stepState, plan);
         }
       }
       this.stats.localFallback += 1;

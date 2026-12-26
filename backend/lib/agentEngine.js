@@ -62,7 +62,7 @@ const { JWT_SECRET } = require('../middleware/auth');
 const { encryptSecret, decryptSecret } = require('./cryptoSecrets');
 const { resolveExecutionPlan } = require('./ai/credentialStore');
 const { getModelCapabilities, getProviderMeta } = require('./ai/catalog');
-const { ERROR_CODES } = require('./ai/errors');
+const { ERROR_CODES, userMessageFor } = require('./ai/errors');
 const { createReplyStreamExtractor } = require('./ai/replyStream');
 const R = require('./agentReplies');
 const { publishStoreChange } = require('./liveEvents');
@@ -123,6 +123,59 @@ const DIRECT_STREAM_PROBE_CHARS = NEEDS_TOOLS_TOKEN.length;
 function directReplyWantsTools(text) {
   const head = String(text || '').trimStart();
   return looksLikeJsonStep(head) || /^\[\[\s*NEEDS[_ ]TOOLS/i.test(head);
+}
+
+// The token wherever it is: models do not always put it alone at the start
+// (seen live: a whole answer, then "for those live store updates, [[NEEDS_TOOLS]]").
+const NEEDS_TOOLS_ANYWHERE = /\[\[\s*NEEDS[_ ]TOOLS\s*\]\]/i;
+
+/**
+ * Streamed text split into what can be shown now and an end held back
+ * because it could be the start of the token ("[", "[[NEE"…).
+ */
+function splitTokenTail(text) {
+  const s = String(text || '');
+  const open = s.lastIndexOf('[[');
+  if (open !== -1 && s.length - open <= NEEDS_TOOLS_TOKEN.length + 4 && !s.slice(open).includes(']]')) {
+    return [s.slice(0, open), s.slice(open)];
+  }
+  if (s.endsWith('[')) return [s.slice(0, -1), '['];
+  return [s, ''];
+}
+
+/** A line or two the model wrote before asking for the tools ("Sure, let me check."). */
+function isLeadIn(text) {
+  const t = String(text || '').trim();
+  return t.length <= 200 && !t.includes('\n') && (t.match(/[.!?…](\s|$)/g) || []).length <= 2;
+}
+
+/** Emphasis or spaces left dangling at the end of a cut text. */
+function trimDanglingMarkup(text) {
+  return String(text || '')
+    .replace(/^[ \t]*[*_]{1,3}[ \t]*$/gm, '')
+    .replace(/\*\*\s*\*\*/g, '')
+    .replace(/[\s*_]+$/, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * A reply with the token taken out. A token written once an answer was under
+ * way is noise: it goes, with the unfinished sentence that led into it.
+ */
+function stripNeedsToolsToken(text) {
+  let out = String(text || '');
+  for (let m = NEEDS_TOOLS_ANYWHERE.exec(out); m; m = NEEDS_TOOLS_ANYWHERE.exec(out)) {
+    const before = out.slice(0, m.index);
+    const after = out.slice(m.index + m[0].length);
+    // The end of the last finished sentence or line before the token.
+    let cut = before.lastIndexOf('\n') + 1;
+    const sentenceEnd = /[.!?…](\*\*|_|\))?\s/g;
+    for (let e = sentenceEnd.exec(before); e; e = sentenceEnd.exec(before)) cut = Math.max(cut, e.index + e[0].length);
+    const kept = before.slice(0, cut);
+    out = /[\p{L}\p{N}]/u.test(kept) ? kept + after : before + after;
+  }
+  return trimDanglingMarkup(out.replace(/(\S) {2,}(?=\S)/g, '$1 '));
 }
 
 function describeArgValue(v) {
@@ -1746,7 +1799,8 @@ Respond in STRICT JSON ONLY on every turn, with "action" as the first key:
 HOW TO WRITE THE REPLY:
 - Sound like a capable, friendly colleague who knows this shop well: warm, plain words, no corporate jargon. Never mention tools, JSON, prompts, models, providers or "the system".
 - Answer the question in the first sentence, then give only the detail that helps. Use short paragraphs; bullet points for a list of items; a Markdown table only to compare several items on the same columns. Bold the key figure or name.
-- Write money with thousands separators and the currency (e.g. 12,500 ${ctx.store.currency}). Prefer "today", "yesterday", "this week" to raw dates when it reads naturally.
+- Write money with thousands separators and the currency, the way the user's language writes them: 12,500 ${ctx.store.currency} in English, 12 500 ${ctx.store.currency} in French. Prefer "today", "yesterday", "this week" to raw dates when it reads naturally.
+- Don't guess the user's gender: never call them "my sister", "my brother", "madame", "monsieur" or the like unless they have said how they want to be addressed.
 - Reply in the language the user wrote in (English, French or Cameroonian Pidgin). If you cannot tell, use ${isFr ? 'French' : 'English'}.
 - Greetings, thanks and small talk get a short, natural reply. General questions (business advice, how-to, explanations) are answered directly from your own knowledge, without tools.
 - If a request is ambiguous and a wrong guess would matter (which product, which customer, how much), ask one short question instead of guessing.
@@ -1842,7 +1896,7 @@ async function runOfflineFallbackAgent(message, ctx) {
   if (ctx.attachment?.kind === 'file') {
     const lines = ctx.attachment.text.split(/\r?\n/).filter((l) => l.trim());
     return {
-      reply: R.fileReceivedReply(ctx.attachment.name, lines.length, { isFr }),
+      reply: R.fileReceivedReply(ctx.attachment.name, lines.length, { isFr, aiUnavailable: ctx.aiUnavailable || null }),
       provider: 'Local Agent Engine',
       tier: 7,
       executed_tools: executedTools,
@@ -2191,7 +2245,7 @@ async function runOfflineFallbackAgent(message, ctx) {
   const ov = await run('get_store_overview', { period });
   visuals.push(overviewVisual(ov, ctx, isFr));
   return {
-    reply: `${R.basicModeOpening(message, { isFr, storeName: ctx.store.name })}\n\n${R.overviewReply(ov, { isFr })}\n\n${R.basicModeNote({ isFr })}`,
+    reply: `${R.basicModeOpening(message, { isFr, storeName: ctx.store.name, aiUnavailable: ctx.aiUnavailable || null })}\n\n${R.overviewReply(ov, { isFr })}\n\n${R.basicModeNote({ isFr, aiUnavailable: ctx.aiUnavailable || null })}`,
     provider: 'Local Agent Engine',
     tier: 7,
     executed_tools: executedTools,
@@ -2256,6 +2310,9 @@ function createExecutionSession(ctx, workingCtx, { onEvent = null, signal = null
 
   const state = {
     executedTools: [],
+    // What the successful steps did, kept so the turn can still say so in
+    // plain words if the AI stops before writing the answer.
+    toolFacts: [],
     artifacts: [],
     citations: [],
     actions: [],
@@ -2405,6 +2462,7 @@ function createExecutionSession(ctx, workingCtx, { onEvent = null, signal = null
         : result?.status || 'done';
     const status = result?.error ? 'error' : 'ok';
     state.executedTools.push({ tool: name, status, summary });
+    if (status === 'ok') state.toolFacts.push({ tool: name, kind: readOnly ? 'read' : 'write', facts: R.toolFacts(name, safeArgs, result) });
     state.plan.push({ step: state.plan.length + 1, tool: name, status, cached: false, parallel, duration_ms: durationMs, summary });
     emit({ type: 'tool_result', tool: name, status, summary, duration_ms: durationMs });
 
@@ -2914,28 +2972,65 @@ async function runAgentTurnOnce({
 
   const session = createExecutionSession(ctx, workingCtx, { onEvent: emit, signal });
   const llmUsage = { calls: 0, promptTokens: 0, completionTokens: 0 };
-  // Set when the user's own key failed and Auto mode answered with Magida
-  // Managed AI instead, so the switch is shown rather than silent.
+  // Set when the answer did not come from the AI the user chose: their own key
+  // failed and Auto mode answered with Magida Managed AI, or the model they
+  // chose could not answer and another model of the same key did. The switch
+  // is shown rather than silent.
   let credentialNotice = null;
+  // Why a key (in Auto mode) or a model (of the user's own key) did not answer.
+  const KEY_WHY = {
+    quota_exceeded: ['has no credit left', 'n’a plus de crédit'],
+    invalid_key: ['was refused by the provider', 'a été refusée par le fournisseur'],
+    unauthorized: ['was refused by the provider', 'a été refusée par le fournisseur'],
+    rate_limited: ['hit its rate limit', 'a atteint sa limite de débit'],
+    model_unsupported: ['cannot use the chosen model', 'ne peut pas utiliser le modèle choisi'],
+    provider_unavailable: ['got no answer: the provider is busy', 'n’a pas obtenu de réponse : le fournisseur est surchargé'],
+    timeout: ['got no answer in time', 'n’a pas obtenu de réponse à temps'],
+    empty_response: ['got an empty answer', 'a reçu une réponse vide'],
+    network_error: ['could not reach the provider', 'n’a pas pu joindre le fournisseur'],
+  };
+  const MODEL_WHY = {
+    rate_limited: ['is getting too many requests right now', 'reçoit trop de demandes en ce moment'],
+    model_unsupported: ['isn’t available on this key', 'n’est pas disponible avec cette clé'],
+    provider_unavailable: ['is busy right now', 'est surchargé pour le moment'],
+    timeout: ['took too long to answer', 'a mis trop de temps à répondre'],
+    empty_response: ['sent back an empty answer', 'a renvoyé une réponse vide'],
+    network_error: ['could not be reached', 'est injoignable'],
+  };
+  const failureWhy = (f, subject) =>
+    (f.code === 'quota_exceeded' && f.quotaScope === 'day'
+      ? ['has used today’s allowance', 'a épuisé son allocation du jour']
+      : (subject === 'model' ? MODEL_WHY : KEY_WHY)[f.code]) || ['did not answer', 'n’a pas répondu'];
   const noteCredentialFallback = (res) => {
-    if (credentialNotice || res?.credentialSource !== 'platform') return;
-    const byokFailure = (res.failedSteps || []).find((f) => f.source && f.source !== 'platform');
-    if (!byokFailure) return;
-    const name = getProviderMeta(byokFailure.provider)?.name || byokFailure.provider;
-    const why = {
-      quota_exceeded: ['has no credit left', "n'a plus de crédit"],
-      invalid_key: ['was refused by the provider', 'a été refusée par le fournisseur'],
-      unauthorized: ['was refused by the provider', 'a été refusée par le fournisseur'],
-      rate_limited: ['hit its rate limit', 'a atteint sa limite de débit'],
-      model_unsupported: ['cannot use the chosen model', 'ne peut pas utiliser le modèle choisi'],
-    }[byokFailure.code] || ['did not answer', "n'a pas répondu"];
+    if (credentialNotice || !res?.credentialSource) return;
+    const failed = res.failedSteps || [];
+    if (res.credentialSource === 'platform') {
+      const byokFailure = failed.find((f) => f.source && f.source !== 'platform');
+      if (!byokFailure) return;
+      const name = getProviderMeta(byokFailure.provider)?.name || byokFailure.provider;
+      const why = failureWhy(byokFailure, 'key');
+      credentialNotice = {
+        kind: 'byok_fallback',
+        failed_provider: byokFailure.provider,
+        failed_code: byokFailure.code,
+        message: isFr
+          ? `Votre clé ${name} ${why[1]}, donc Magida Managed AI a répondu (mode Auto).`
+          : `Your ${name} key ${why[0]}, so Magida Managed AI answered instead (Auto mode).`,
+      };
+      return;
+    }
+    // The user's own key answered, but with another of its models.
+    const sameKey = failed.find((f) => f.source === res.credentialSource && f.provider === res.providerId && f.model && f.model !== res.model);
+    if (!sameKey) return;
+    const why = failureWhy(sameKey, 'model');
     credentialNotice = {
-      kind: 'byok_fallback',
-      failed_provider: byokFailure.provider,
-      failed_code: byokFailure.code,
+      kind: 'model_fallback',
+      failed_provider: sameKey.provider,
+      failed_code: sameKey.code,
+      failed_model: sameKey.model,
       message: isFr
-        ? `Votre clé ${name} ${why[1]}, donc Magida Managed AI a répondu (mode Auto).`
-        : `Your ${name} key ${why[0]}, so Magida Managed AI answered instead (Auto mode).`,
+        ? `${sameKey.model} ${why[1]}, donc ${res.model} a répondu avec la même clé.`
+        : `${sameKey.model} ${why[0]}, so ${res.model} answered on the same key.`,
     };
   };
   const baselinePrompt = buildDynamicToolBlock(route.selectedPacks);
@@ -2945,6 +3040,9 @@ async function runAgentTurnOnce({
     loadedPacks: route.selectedPacks,
   };
 
+  // The line a plain reply showed before it asked for the tools: the answer
+  // the tools give is added after it, so what was shown and what is saved agree.
+  let directLeadIn = null;
   const finalize = async (
     payload,
     {
@@ -2970,7 +3068,8 @@ async function runAgentTurnOnce({
       finalStatus = 'error';
     }
 
-    const reply = String(payload.reply || '').trim() || (isFr ? 'Terminé.' : 'Done.');
+    const body = String(payload.reply || '').trim() || (isFr ? 'Terminé.' : 'Done.');
+    const reply = directLeadIn ? `${directLeadIn}\n\n${body}` : body;
     const spoken = payload.spoken_reply ? buildSpokenReply(payload.spoken_reply, language) : buildSpokenReply(reply, language);
     const metrics = buildMetrics({ startedAt, route, llmUsage, session, promptInfo, deterministic, provider: usedProvider, model: usedModel });
 
@@ -3050,7 +3149,7 @@ async function runAgentTurnOnce({
   if (executionPlan.mode === 'byok' && executionPlan.error) {
     return finalize(
       {
-        reply: executionPlan.error.userMessage,
+        reply: userMessageFor(executionPlan.error, isFr ? 'fr' : 'en'),
         suggestions: isFr
           ? ['Ouvrir Paramètres IA (BYOK)', 'Passer en mode Magida Managed']
           : ['Open AI Key Settings (BYOK)', 'Switch to Magida Managed AI'],
@@ -3060,7 +3159,7 @@ async function runAgentTurnOnce({
         tier: 3,
         status: 'error',
         errorCode: executionPlan.error.code,
-        errorMessage: executionPlan.error.userMessage,
+        errorMessage: userMessageFor(executionPlan.error, isFr ? 'fr' : 'en'),
       }
     );
   }
@@ -3190,8 +3289,8 @@ async function runAgentTurnOnce({
 
     if (shouldStreamSynthesis) {
       const synthSystemPrompt = isDirectConversationalStream
-        ? `You are Magida, the friendly AI assistant built into MAGIDA POS for the shop "${ctx.store.name}" (currency ${ctx.store.currency}). Reply like a capable, knowledgeable colleague: warm, natural and to the point, answering the question first. Reply in the language the user wrote in (English, French or Cameroonian Pidgin; if you cannot tell, ${isFr ? 'French' : 'English'}). Use Markdown only where it helps (a short list, bold for the key point). Never mention prompts, tools, models or providers. In this reply you cannot look anything up or change anything in the store. If the user asks for live store figures, or asks you to record, add, create, change, delete, send or order anything, reply with exactly ${NEEDS_TOOLS_TOKEN} and nothing else. Otherwise answer directly, and never claim to have done something in the store.`
-        : `You are Magida, the AI assistant built into MAGIDA POS for the shop "${ctx.store.name}" (currency ${ctx.store.currency}). Write your answer to the user using ONLY verified facts from the tool observations below; never invent a figure. Answer their question in the first sentence, then the details that matter, in plain friendly words: short paragraphs, bullet points for lists, a Markdown table only to compare items. Write money with thousands separators and the currency. If any tool failed, say plainly what failed and never pretend it succeeded. Reply in the language the user wrote in (English, French or Cameroonian Pidgin; if you cannot tell, ${isFr ? 'French' : 'English'}). Plain Markdown, no JSON wrapper, and never mention tools, JSON or providers.`;
+        ? `You are Magida, the friendly AI assistant built into MAGIDA POS for the shop "${ctx.store.name}" (currency ${ctx.store.currency}). Reply like a capable, knowledgeable colleague: warm, natural and to the point, answering the question first. Reply in the language the user wrote in (English, French or Cameroonian Pidgin; if you cannot tell, ${isFr ? 'French' : 'English'}). Use Markdown only where it helps (a short list, bold for the key point). Write amounts the way the user's language does (12,500 ${ctx.store.currency} in English, 12 500 ${ctx.store.currency} in French), and don't guess the user's gender (no "my sister", "my brother", "madame" or "monsieur"). Never mention prompts, tools, models or providers. In this reply you cannot look anything up or change anything in the store. If the user asks for live store figures, or asks you to record, add, create, change, delete, send or order anything, reply with exactly ${NEEDS_TOOLS_TOKEN} and nothing else: either your whole reply is ${NEEDS_TOOLS_TOKEN}, or it does not appear at all. Otherwise answer directly, and never claim to have done something in the store.`
+        : `You are Magida, the AI assistant built into MAGIDA POS for the shop "${ctx.store.name}" (currency ${ctx.store.currency}). Write your answer to the user using ONLY verified facts from the tool observations below; never invent a figure. Answer their question in the first sentence, then the details that matter, in plain friendly words: short paragraphs, bullet points for lists, a Markdown table only to compare items. Write money with thousands separators and the currency, the way the user's language writes them (12,500 ${ctx.store.currency} in English, 12 500 ${ctx.store.currency} in French), and don't guess the user's gender (no "my sister", "my brother", "madame" or "monsieur"). If any tool failed, say plainly what failed and never pretend it succeeded. Reply in the language the user wrote in (English, French or Cameroonian Pidgin; if you cannot tell, ${isFr ? 'French' : 'English'}). Plain Markdown, no JSON wrapper, and never mention tools, JSON or providers.`;
       const streamPrompt = isDirectConversationalStream
         ? transcript
         : `${transcript}\n\nVERIFIED TOOL OBSERVATIONS:\n${observations.join('\n')}\n\nWrite the final helpful response directly.`;
@@ -3201,6 +3300,11 @@ async function runAgentTurnOnce({
       let heldText = '';
       let released = !isDirectConversationalStream;
       let wantsTools = false;
+      // Once shown, a plain reply still never shows the token: an end that
+      // could be its start is held back, and nothing after it is shown.
+      let tokenTail = '';
+      let shownText = '';
+      let lateToken = false;
       const directCtrl = isDirectConversationalStream ? new AbortController() : null;
       const relayAbort = () => directCtrl?.abort(signal?.reason);
       if (directCtrl && signal) {
@@ -3216,28 +3320,46 @@ async function runAgentTurnOnce({
           routingTier: route.modelTier === 'reasoning' ? 'reasoning' : 'balanced',
           signal: directCtrl ? directCtrl.signal : signal,
           onDelta: (chunk) => {
-            if (wantsTools) return;
-            if (released) {
+            if (wantsTools || lateToken) return;
+            if (!released) {
+              heldText += chunk;
+              if (heldText.trimStart().length < DIRECT_STREAM_PROBE_CHARS) return;
+              if (directReplyWantsTools(heldText)) {
+                wantsTools = true;
+                directCtrl?.abort(new Error('needs_tools'));
+                return;
+              }
+              released = true;
+              chunk = heldText;
+            }
+            if (!isDirectConversationalStream) {
               streamedAny = true;
               emit({ type: 'delta', text: chunk });
               return;
             }
-            heldText += chunk;
-            if (heldText.trimStart().length < DIRECT_STREAM_PROBE_CHARS) return;
-            if (directReplyWantsTools(heldText)) {
-              wantsTools = true;
-              directCtrl?.abort(new Error('needs_tools'));
-              return;
+            const buf = tokenTail + chunk;
+            const at = buf.search(NEEDS_TOOLS_ANYWHERE);
+            const [show, keep] = at === -1 ? splitTokenTail(buf) : [buf.slice(0, at), ''];
+            tokenTail = keep;
+            if (at !== -1) lateToken = true;
+            if (show) {
+              streamedAny = true;
+              shownText += show;
+              emit({ type: 'delta', text: show });
             }
-            released = true;
-            streamedAny = true;
-            emit({ type: 'delta', text: heldText });
           },
         })
         .finally(() => signal?.removeEventListener?.('abort', relayAbort));
 
-      if (!wantsTools && !released && !signal?.aborted && streamRes.success && directReplyWantsTools(streamRes.text)) {
+      if (!wantsTools && !released && !signal?.aborted && streamRes.success && NEEDS_TOOLS_ANYWHERE.test(streamRes.text)) {
         wantsTools = true;
+      }
+      if (!wantsTools && lateToken && !signal?.aborted && streamRes.success && isLeadIn(shownText)) {
+        // A line, then the token ("Sure, let me check. [[NEEDS_TOOLS]]"): the
+        // request needs the tools. The line stays, and the answer follows it.
+        wantsTools = true;
+        directLeadIn = trimDanglingMarkup(shownText) || null;
+        if (directLeadIn) emit({ type: 'delta', text: '\n\n' });
       }
       if (wantsTools && !signal?.aborted) {
         // The request needs the store's tools: answer it with the tool loop.
@@ -3249,6 +3371,16 @@ async function runAgentTurnOnce({
         // A reply shorter than the probe: show it now.
         streamedAny = true;
         emit({ type: 'delta', text: heldText });
+      }
+      if (tokenTail && !lateToken && !streamRes.cancelled) {
+        // The held-back end was not the token after all.
+        streamedAny = true;
+        emit({ type: 'delta', text: tokenTail });
+      }
+      if (isDirectConversationalStream && streamRes.text && NEEDS_TOOLS_ANYWHERE.test(streamRes.text)) {
+        // A token after an answer was under way is noise: the answer is kept
+        // without it (and without the unfinished sentence leading into it).
+        streamRes.text = stripNeedsToolsToken(streamRes.text);
       }
 
       if (streamRes.cancelled) {
@@ -3392,7 +3524,9 @@ async function runAgentTurnOnce({
       ) {
         return finalize(
           {
-            reply: llm.error?.userMessage || (isFr ? 'Le fournisseur IA a renvoyé une erreur.' : 'The AI provider returned an error.'),
+            reply:
+              userMessageFor(llm.error, isFr ? 'fr' : 'en') ||
+              (isFr ? 'L’IA a renvoyé une erreur. Réessayez dans un instant.' : 'The AI returned an error. Please try again in a moment.'),
             suggestions: isFr
               ? ['Vérifier l’état de l’IA', 'Réessayer']
               : ['Check AI status', 'Try again'],
@@ -3405,12 +3539,17 @@ async function runAgentTurnOnce({
             tier: 3,
             status: 'error',
             errorCode: llm.error?.code || ERROR_CODES.PROVIDER_UNAVAILABLE,
-            errorMessage: llm.error?.userMessage || llm.errors?.[0] || 'AI provider failed',
+            errorMessage: userMessageFor(llm.error, isFr ? 'fr' : 'en') || llm.errors?.[0] || 'AI provider failed',
           }
         );
       }
 
-      const legacy = await runOfflineFallbackAgent(effectiveMsg, ctx);
+      // A connected AI did not answer: basic mode says so and why, instead of
+      // telling the shop to connect a key it already has.
+      const aiUnavailable =
+        userMessageFor(llm.error, isFr ? 'fr' : 'en') ||
+        (isFr ? 'L’IA ne répond pas pour le moment. Réessayez dans une minute.' : 'The AI isn’t answering right now. Try again in a minute.');
+      const legacy = await runOfflineFallbackAgent(effectiveMsg, { ...ctx, aiUnavailable });
       for (const t of legacy.executed_tools || []) session.state.executedTools.push(t);
       for (const a of legacy.artifacts || []) session.state.artifacts.push(a);
       for (const v of legacy.visuals || []) session.state.visuals.push(v);
@@ -3422,7 +3561,7 @@ async function runAgentTurnOnce({
           deterministic: true,
           credentialSource: 'local_fallback',
           errorCode: llm.error?.code || null,
-          errorMessage: llm.error?.userMessage || null,
+          errorMessage: aiUnavailable,
         }
       );
     }
@@ -3533,52 +3672,44 @@ async function runAgentTurnOnce({
     }
   }
 
-  // Honest termination summary — NEVER claim success when tools failed!
+  // Honest termination summary — NEVER claim success when tools failed! In
+  // plain words: what was done (changes first, so nobody asks for them twice),
+  // what a calculation already answered, and why the rest is missing.
   const pc = session.state.pendingConfirmation;
   const failedTools = session.state.executedTools.filter((t) => t.status === 'error');
   const okTools = session.state.executedTools.filter((t) => t.status === 'ok');
+  const okSteps = session.state.toolFacts || [];
+  const lang = isFr ? 'fr' : 'en';
+  const currency = ctx.store?.currency || 'XAF';
 
   let finalReply;
   let finalStatus = 'completed';
   let finalErrCode = lastLlmError?.code || null;
-  let finalErrMsg = lastLlmError?.userMessage || null;
+  let finalErrMsg = userMessageFor(lastLlmError, lang);
 
   if (pc) {
-    finalReply = isFr
-      ? `Action prête pour approbation : ${pc.summary}. Cliquez sur Approuver et exécuter ci-dessous.`
-      : `Action ready for approval: ${pc.summary}. Click Approve & Run below to execute it.`;
+    finalReply = R.approvalPendingReply(pc.summary, { isFr });
   } else if (failedTools.length > 0 && okTools.length === 0) {
     finalStatus = 'error';
     finalErrCode = finalErrCode || 'tool_execution_failed';
-    finalErrMsg = failedTools.map((t) => `${t.tool}: ${t.summary}`).join('; ');
-    finalReply = isFr
-      ? `L’exécution a échoué : ${finalErrMsg}`
-      : `Tool execution failed: ${finalErrMsg}`;
+    finalErrMsg = failedTools.map((t) => t.summary).join('; ');
+    finalReply = R.failedStepsReply(failedTools, [], { isFr, currency });
   } else if (failedTools.length > 0 && okTools.length > 0) {
     finalStatus = 'partial';
-    finalErrMsg = failedTools.map((t) => `${t.tool}: ${t.summary}`).join('; ');
-    finalReply = isFr
-      ? `Exécution partielle (${okTools.length} réussie(s), ${failedTools.length} échouée(s)). Échecs : ${finalErrMsg}`
-      : `Partially completed (${okTools.length} succeeded, ${failedTools.length} failed). Failed steps: ${finalErrMsg}`;
+    finalErrMsg = failedTools.map((t) => t.summary).join('; ');
+    finalReply = R.failedStepsReply(failedTools, okSteps, { isFr, currency });
   } else if (session.state.artifacts.length > 0) {
-    finalReply = `Generated ${session.state.artifacts.map((a) => a.title).join(', ')}. Download or print below.`;
+    finalReply = R.artifactsReadyReply(session.state.artifacts.map((a) => a.title), { isFr });
   } else if (lastLlmError && okTools.length > 0) {
     // Steps ran, then the AI failed before it could sum up: say what was done.
     finalStatus = 'partial';
-    const doneList = okTools
-      .map((t) => (t.summary && !['done', 'ok', 'success'].includes(String(t.summary).toLowerCase()) ? t.summary : String(t.tool).replace(/_/g, ' ')))
-      .join('; ');
-    finalReply = isFr
-      ? `Actions effectuées : ${doneList}. ${lastLlmError.userMessage}`
-      : `Done: ${doneList}. ${lastLlmError.userMessage}`;
+    finalReply = R.interruptedReply(okSteps, { isFr, currency, why: finalErrMsg });
   } else if (lastLlmError) {
     // No provider answered and nothing ran: that is a failure, not a partial answer.
     finalStatus = 'error';
-    finalReply = lastLlmError.userMessage;
+    finalReply = finalErrMsg;
   } else {
-    finalReply = isFr
-      ? 'Terminé. Consultez les actions exécutées ci-dessous.'
-      : 'Done. Check the executed actions below.';
+    finalReply = R.stepsDoneReply({ isFr });
   }
 
   return finalize(

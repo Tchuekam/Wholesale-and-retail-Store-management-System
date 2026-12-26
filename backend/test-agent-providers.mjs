@@ -38,6 +38,16 @@
  *  16  Sessions and roles: missing, forged, expired tokens; sellers
  *  17  A configured model name the provider does not know is skipped after
  *      its first failure, without taking the key out of service
+ *  18  Daily and per-minute limits, read from Google's real error body: a
+ *      user's own key keeps answering with another model of the same key,
+ *      the used-up model is not called again, the reply says plainly when it
+ *      resets (English and French), a rejected key is called once, and a
+ *      per-minute limit rests the model for Google's wait, not 30 minutes
+ *  19  A model slow to start answering (seen live: Gemini, 89 s) is left for
+ *      the next one after AI_FIRST_RESPONSE_TIMEOUT_MS, but the last option is
+ *      waited for
+ *  20  A model that failed in one step of an answer is not asked again in its
+ *      next steps (seen live: a used-up model asked at every step)
  *
  * No real provider is called: this proves the hub's side of each protocol as
  * documented, not that a live provider accepts today's request. One run with
@@ -294,6 +304,57 @@ await section('1-5 Providers, streams, failures, status, cancellation', { ...PLA
     { tools: quickFinal?.data?.response?.executed_tools, status: quickFinal?.data?.response?.status }
   );
   check('…and the hand-over token is never shown', !deltas(quick.events).includes('NEEDS_TOOLS') && !String(quickFinal?.data?.response?.reply || '').includes('NEEDS_TOOLS'), deltas(quick.events).slice(0, 80));
+
+  // Seen live with Gemini: a whole answer, then the token at its end, here
+  // split across stream chunks. It is never shown, and the answer stands.
+  const piecesA = [
+    'Hello! I can help you keep the shop running smoothly.\n\nHere are a few ways I can help:\n* Answer questions about how to use your till\n',
+    '* Offer tips on managing your shop\n\nWhenever you need live figures, just ask—though for those live store updates, **[[NEE',
+    'DS_TOOLS]]**',
+  ];
+  hub.mock.reset();
+  hub.mock.enqueue('openai', { text: piecesA.join(''), pieces: piecesA });
+  quick = await hub.stream({ message: 'Hi! What can you do for my shop?', credential_mode: 'platform', provider: 'openai', client_turn_id: 'turn_token_end_1' }, { token: hub.ownerToken });
+  quickFinal = finalEvent(quick.events);
+  const savedA = String(quickFinal?.data?.response?.reply || '');
+  check(
+    'a hand-over token written at the end of an answer is never shown, and the answer stands without it',
+    quickFinal?.data?.response?.status === 'completed' &&
+      !/\[\[|NEEDS/.test(deltas(quick.events)) &&
+      !/\[\[|NEEDS|\*\*\s*$/.test(savedA) &&
+      savedA.startsWith('Hello! I can help you keep the shop running smoothly.') &&
+      savedA.endsWith('* Offer tips on managing your shop') &&
+      hub.mock.log.length === 1,
+    { shown: deltas(quick.events).slice(-120), saved: savedA.slice(-120), calls: hub.mock.log.length }
+  );
+  const savedRowA = (await hub.db("SELECT content FROM agent_messages WHERE client_turn_id = 'turn_token_end_1' AND role = 'assistant'")).rows[0];
+  check('…in the saved conversation too', savedRowA?.content === savedA, savedRowA?.content?.slice(-80));
+
+  // A line, then the token: the request needs the tools. The line stays and
+  // the answer follows it, so what was shown is what is saved.
+  hub.mock.reset();
+  hub.mock.enqueue(
+    'openai',
+    { text: 'Sure, I’ll log that for you. [[NEEDS_TOOLS]]', pieces: ['Sure, I’ll log ', 'that for you. [[NEEDS', '_TOOLS]]'] },
+    { text: JSON.stringify({ action: 'tool', tool: 'create_expense', args: { amount: 1300, category: 'Transport', description: 'Moto taxi lead-in' } }) }
+  );
+  quick = await hub.stream({ message: 'Log 1300 for a moto taxi', credential_mode: 'platform', provider: 'openai' }, { token: hub.ownerToken });
+  quickFinal = finalEvent(quick.events);
+  const savedLead = String(quickFinal?.data?.response?.reply || '');
+  const norm = (t) => t.replace(/[ \t]+\n/g, '\n').trim();
+  check(
+    'a line before the token is kept, and the tools then make the change once',
+    savedLead.startsWith('Sure, I’ll log that for you.\n\n') &&
+      savedLead.length > 'Sure, I’ll log that for you.\n\n'.length &&
+      quickFinal?.data?.response?.executed_tools?.some((t) => t.tool === 'create_expense' && t.status === 'ok') &&
+      (await countExpenses(hub, 'Moto taxi lead-in')) === 1,
+    { saved: savedLead.slice(0, 160), tools: quickFinal?.data?.response?.executed_tools, status: quickFinal?.data?.response?.status }
+  );
+  check(
+    '…the token is never shown, and the answer shown is the answer saved',
+    !/\[\[|NEEDS/.test(deltas(quick.events) + savedLead) && norm(deltas(quick.events)) === norm(savedLead),
+    { shown: deltas(quick.events).slice(0, 160), saved: savedLead.slice(0, 160) }
+  );
   hub.mock.reset();
   quick = await hub.stream({ message: 'Tell me a short story about a parrot', credential_mode: 'platform', provider: 'openai' }, { token: hub.ownerToken });
   check('ordinary questions still stream straight away, in one call', finalEvent(quick.events)?.data?.response?.status === 'completed' && hub.mock.log.length === 1 && deltas(quick.events).startsWith('Streaming answer about'), {
@@ -560,8 +621,12 @@ await section('6-8 Duplicates, outside content, history', { OPENAI_API_KEYS: PLA
   const midBody = { message: 'Please log an expense of 700 for a bus ticket', credential_mode: 'platform', provider: 'openai', client_turn_id: 'turn_mid_1', conversation_id: 'conv_mid_1' };
   const mid = await chat(hub, midBody);
   check(
-    'when the AI fails after a change was made, the answer is partial and says what was done',
-    mid.body.status === 'partial' && /^Done: /.test(mid.body.reply || '') && mid.body.executed_tools?.some((t) => t.tool === 'create_expense' && t.status === 'ok'),
+    'when the AI fails after a change was made, the answer is partial and says, in words, what was done and that it is saved',
+    mid.body.status === 'partial' &&
+      /^I recorded the expense of \*\*700 XAF\*\* \(Transport\)\./.test(mid.body.reply || '') &&
+      /The change is saved, so there’s no need to ask for it again\.$/.test(mid.body.reply || '') &&
+      !/\b[a-z]+_[a-z_]+\b|Done:/.test(mid.body.reply || '') &&
+      mid.body.executed_tools?.some((t) => t.tool === 'create_expense' && t.status === 'ok'),
     { status: mid.body.status, reply: mid.body.reply }
   );
   hub.mock.reset();
@@ -972,6 +1037,211 @@ await section(
     check('…on the streaming route too', finalEvent(s.events)?.data?.response?.status === 'completed' && hub.mock.log.every((e) => e.model === 'gemini-2.5-flash-lite'), hub.mock.log.map((e) => e.model));
     const st = await hub.api('/agent/status', { token: hub.ownerToken });
     check('the key itself stays healthy', st.body.gemini?.healthy === true && st.body.gemini?.healthyKeys === 1, st.body.gemini);
+  }
+);
+
+await section(
+  '18 Daily and per-minute limits',
+  { GEMINI_API_KEYS: PLATFORM.GEMINI_API_KEYS, GEMINI_MODEL: 'gemini-4-hydrogen', GEMINI_BACKUP_MODELS: 'gemini-3.8-flash' },
+  async (hub) => {
+    const T = hub.ownerToken;
+    const USER_KEY = 'AIza-user-gemini-daily-1';
+    const ask = (message, extra = {}) => chat(hub, { message, credential_mode: 'byok', provider: 'gemini', ...extra });
+    const saved = await hub.api('/agent/credentials/gemini', { method: 'PUT', token: T, body: { api_key: USER_KEY, validate: false } });
+    check('a user Gemini key is saved', saved.status === 200, saved.body);
+
+    // Google limits each model of a key separately: the default one has used
+    // its free daily allowance, the others have not.
+    hub.mock.reset();
+    hub.mock.setModelBehaviour('gemini-4-hydrogen', 'quota');
+    let r = await ask('What is the capital of Cameroon?');
+    check(
+      'a user key whose model has used its daily allowance answers with another model of the same key',
+      r.body.status === 'completed' &&
+        r.body.model === 'gemini-3.8-flash' &&
+        r.body.credential_source === 'user_byok' &&
+        hub.mock.requests({ model: 'gemini-4-hydrogen' }).length === 1 &&
+        hub.mock.log.every((e) => e.key === USER_KEY),
+      { status: r.body.status, model: r.body.model, src: r.body.credential_source, calls: hub.mock.log.map((e) => `${e.model}:${e.key}`) }
+    );
+    check(
+      '…and the answer says which model answered and why, without a key',
+      r.body.credential_notice?.kind === 'model_fallback' &&
+        r.body.credential_notice.message === 'gemini-4-hydrogen has used today’s allowance, so gemini-3.8-flash answered on the same key.' &&
+        !JSON.stringify(r.body).includes(USER_KEY),
+      r.body.credential_notice
+    );
+
+    hub.mock.reset();
+    hub.mock.setModelBehaviour('gemini-4-hydrogen', 'quota');
+    r = await ask('And what about Nigeria?');
+    check(
+      'the used-up model is not called again on the next turn',
+      r.body.status === 'completed' && hub.mock.requests({ model: 'gemini-4-hydrogen' }).length === 0,
+      hub.mock.log.map((e) => e.model)
+    );
+    check(
+      '…and that answer still says which model answered and why, so the switch is never silent',
+      r.body.credential_notice?.kind === 'model_fallback' &&
+        r.body.credential_notice.message === 'gemini-4-hydrogen has used today’s allowance, so gemini-3.8-flash answered on the same key.',
+      r.body.credential_notice
+    );
+
+    // With automatic fallback off, the user gets Google's answer, read right.
+    await hub.api('/agent/preferences', { method: 'PUT', token: T, body: { fallback_enabled: false } });
+    hub.mock.reset();
+    hub.mock.setModelBehaviour('gemini-4-hydrogen', 'quota');
+    r = await ask('What is the capital of Ghana?');
+    check(
+      'with automatic fallback off, the reply says the daily allowance is used up and when it resets',
+      r.body.status === 'error' &&
+        r.body.error_code === 'quota_exceeded' &&
+        /^You've used today's free Google Gemini allowance for gemini-4-hydrogen\. It resets in about 18 hours\./.test(r.body.reply || '') &&
+        !/rate-limit|60s|billing balance/i.test(r.body.reply || '') &&
+        hub.mock.log.length === 1,
+      { status: r.body.status, code: r.body.error_code, reply: r.body.reply, calls: hub.mock.log.map((e) => e.model) }
+    );
+    hub.mock.reset();
+    hub.mock.setModelBehaviour('gemini-4-hydrogen', 'quota');
+    r = await ask('Quelle est la capitale du Ghana ?', { language: 'fr' });
+    check(
+      '…in French for a French conversation',
+      r.body.status === 'error' && /^Vous avez utilisé l’allocation gratuite du jour de Google Gemini pour gemini-4-hydrogen\. Elle se renouvelle dans environ 18 heures\./.test(r.body.reply || ''),
+      r.body.reply
+    );
+    await hub.api('/agent/preferences', { method: 'PUT', token: T, body: { fallback_enabled: true } });
+
+    // A rejected key fails the same way on every model: one call, not three.
+    await hub.api('/agent/credentials/gemini', { method: 'PUT', token: T, body: { api_key: 'AIza-user-gemini-revoked-9', validate: false } });
+    hub.mock.reset();
+    r = await ask('What is the capital of Senegal?');
+    check(
+      'a rejected key is called once, not again for each other model',
+      r.body.status === 'error' && ['invalid_key', 'unauthorized'].includes(r.body.error_code) && hub.mock.log.length === 1,
+      { status: r.body.status, code: r.body.error_code, calls: hub.mock.log.map((e) => e.model) }
+    );
+    await hub.api('/agent/credentials/gemini', { method: 'DELETE', token: T });
+
+    // The shared key: a per-minute limit rests the model for Google's wait (2s
+    // here), where the old reading ("Quota exceeded for metric") meant 30 min.
+    const platformAsk = (message) => chat(hub, { message, credential_mode: 'platform', provider: 'gemini' });
+    hub.mock.reset();
+    hub.mock.setModelBehaviour('gemini-4-hydrogen', 'ratelimit');
+    r = await platformAsk('What is the capital of Mali?');
+    check(
+      'the shared key: a per-minute limit on one model is answered by the next model',
+      r.body.status === 'completed' && r.body.model === 'gemini-3.8-flash' && hub.mock.requests({ model: 'gemini-4-hydrogen' }).length === 1,
+      { status: r.body.status, model: r.body.model, calls: hub.mock.log.map((e) => e.model) }
+    );
+    await sleep(2600);
+    hub.mock.reset();
+    r = await platformAsk('What is the capital of Niger?');
+    check(
+      '…and that model is back once Google’s wait has passed',
+      r.body.status === 'completed' && r.body.model === 'gemini-4-hydrogen' && hub.mock.log[0]?.model === 'gemini-4-hydrogen',
+      { status: r.body.status, model: r.body.model, calls: hub.mock.log.map((e) => e.model) }
+    );
+
+    // A model overloaded right now ("high demand", seen live) is skipped too.
+    hub.mock.reset();
+    hub.mock.setModelBehaviour('gemini-4-hydrogen', 'busy');
+    r = await platformAsk('What is the capital of Chad?');
+    check(
+      'a model under "high demand" is answered by the next model, with no error shown',
+      r.body.status === 'completed' && r.body.model === 'gemini-3.8-flash' && !r.body.error_code,
+      { status: r.body.status, model: r.body.model, code: r.body.error_code }
+    );
+  }
+);
+
+await section(
+  '19 Slow providers and multi-step answers',
+  {
+    GEMINI_API_KEYS: PLATFORM.GEMINI_API_KEYS,
+    GEMINI_MODEL: 'gemini-4-hydrogen',
+    GEMINI_BACKUP_MODELS: 'gemini-3.8-flash,gemini-3.5-flash-lite',
+    AI_FIRST_RESPONSE_TIMEOUT_MS: '2000',
+  },
+  async (hub) => {
+    // The first model holds the request (3.5 s before it starts): it is left
+    // after 2 s, and the next one answers.
+    hub.mock.reset();
+    hub.mock.enqueue('gemini', { text: 'Late answer from the first model.', delayMs: 3500 }, { text: 'Answer from the second model.' });
+    const t0 = Date.now();
+    const s1 = await hub.stream({ message: 'Tell me a short story about a parrot', credential_mode: 'platform', provider: 'gemini' }, { token: hub.ownerToken });
+    const took = Date.now() - t0;
+    const r1 = finalEvent(s1.events)?.data?.response || {};
+    check(
+      'a model slow to start is left for the next one after the first-response limit',
+      r1.status === 'completed' && r1.model === 'gemini-3.8-flash' && r1.reply === 'Answer from the second model.' && took < 3400 && hub.mock.log[0]?.model === 'gemini-4-hydrogen',
+      { status: r1.status, model: r1.model, took, calls: hub.mock.log.map((e) => e.model) }
+    );
+    check('…and the slow start is not shown or saved', !/Late answer/.test(deltas(s1.events) + (r1.reply || '')), deltas(s1.events));
+
+    // With only one option left, a slow start is waited for: a late answer
+    // beats none.
+    await hub.api('/agent/preferences', { method: 'PUT', token: hub.ownerToken, body: { fallback_enabled: false } });
+    await hub.api('/agent/credentials/gemini', { method: 'PUT', token: hub.ownerToken, body: { api_key: 'AIza-user-gemini-slow-1', validate: false } });
+    hub.mock.reset();
+    hub.mock.enqueue('gemini', { text: 'Worth the wait.', delayMs: 2600 });
+    const s2 = await hub.stream({ message: 'Tell me a short story about a goat', credential_mode: 'byok', provider: 'gemini' }, { token: hub.ownerToken });
+    const r2 = finalEvent(s2.events)?.data?.response || {};
+    check(
+      'the last option is never cut short',
+      r2.status === 'completed' && r2.reply === 'Worth the wait.' && hub.mock.log.length === 1,
+      { status: r2.status, reply: r2.reply, calls: hub.mock.log.map((e) => e.model) }
+    );
+    await hub.api('/agent/credentials/gemini', { method: 'DELETE', token: hub.ownerToken });
+    await hub.api('/agent/preferences', { method: 'PUT', token: hub.ownerToken, body: { fallback_enabled: true } });
+
+  }
+);
+
+await section(
+  '20 Multi-step answers',
+  { GEMINI_API_KEYS: PLATFORM.GEMINI_API_KEYS, GEMINI_MODEL: 'gemini-4-hydrogen', GEMINI_BACKUP_MODELS: 'gemini-3.8-flash,gemini-3.5-flash-lite' },
+  async (hub) => {
+    // One answer, several steps, one plan: two of the three models have used
+    // their day. Whatever order the answer tries them in, neither may be
+    // asked again in a later step of the same answer.
+    hub.mock.reset();
+    hub.mock.setModelBehaviour('gemini-3.8-flash', 'quota');
+    hub.mock.setModelBehaviour('gemini-3.5-flash-lite', 'quota');
+    hub.mock.enqueue('gemini', { text: JSON.stringify({ action: 'tool', tool: 'create_expense', args: { amount: 900, category: 'Transport', description: 'Moto taxi steps' } }) });
+    const r = await chat(hub, { message: 'Please log an expense of 900 for a moto taxi', credential_mode: 'platform', provider: 'gemini' });
+    const usedUp = hub.mock.log.filter((e) => e.model !== 'gemini-4-hydrogen').map((e) => e.model);
+    check(
+      'a model used up in one step of an answer is not asked again in its next steps',
+      r.body.status === 'completed' &&
+        r.body.executed_tools?.some((t) => t.tool === 'create_expense' && t.status === 'ok') &&
+        (await countExpenses(hub, 'Moto taxi steps')) === 1 &&
+        usedUp.length >= 1 &&
+        new Set(usedUp).size === usedUp.length &&
+        hub.mock.requests({ model: 'gemini-4-hydrogen' }).length >= 2,
+      { status: r.body.status, calls: hub.mock.log.map((e) => e.model), tools: r.body.executed_tools }
+    );
+
+    // Seen live: the French WhatsApp reminder the hub writes for a customer
+    // read "votre solde ouvert de 35,000 XAF (2026-12-20)".
+    const dueDay = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10);
+    const made = await hub.api('/dues', {
+      method: 'POST',
+      token: hub.ownerToken,
+      body: { due_type: 'receivable', party_name: 'Paul Kamga', party_phone: '677112233', total_amount: 45000, amount_paid: 10000, reference: 'FACT-17', due_date: dueDay },
+    });
+    hub.mock.reset();
+    hub.mock.enqueue('gemini', { text: JSON.stringify({ action: 'tool', tool: 'prioritize_debt_collection', args: {} }) });
+    const fr = await chat(hub, { message: 'Qui dois-je relancer en premier pour les dettes ?', credential_mode: 'platform', provider: 'gemini', language: 'fr' });
+    const seen = hub.mock.log.map((e) => JSON.stringify(e.body)).join('\n');
+    const words = new Date(`${dueDay}T00:00:00Z`).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+    check(
+      'the French reminder the hub writes for a customer has French amounts and its date in words',
+      made.status < 300 &&
+        fr.body.executed_tools?.some((t) => t.tool === 'prioritize_debt_collection' && t.status === 'ok') &&
+        seen.includes(`votre solde de 35\u202f000 XAF (réf. FACT-17), arrivé à échéance le ${words}.`) &&
+        !seen.includes('35,000'),
+      { made: made.status, tools: fr.body.executed_tools, sample: (seen.match(/Bonjour Paul Kamga[^"\\]{0,220}/) || [])[0] }
+    );
   }
 );
 

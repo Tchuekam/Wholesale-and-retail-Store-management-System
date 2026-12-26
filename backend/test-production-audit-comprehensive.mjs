@@ -1271,7 +1271,7 @@ try {
       assert.strictEqual(res.status, 200);
       assert.strictEqual(res.data.status, 'error');
       assert.strictEqual(res.data.error_code, 'rate_limited');
-      assert.ok(res.data.reply.includes('42s'), 'Should surface parsed Retry-After duration to user');
+      assert.ok(/\b42 seconds\b/.test(res.data.reply), 'Should surface parsed Retry-After duration to user');
     });
   });
 
